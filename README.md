@@ -12,7 +12,7 @@ SubMeshPack (`SMP4`) is a `#![no_std]` + `alloc` Rust codec for GLB meshes and f
 
 - **`sub-meshpack-ffi`** (`libsub_meshpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`). It ships `include/sub_meshpack.h`, ELF SONAME `libsub_meshpack.so.0`, and pkg-config metadata.
 
-- **`sub-meshpack-wasm`** (`sub_meshpack_wasm`): `wasm-bindgen` encoder and decoder backed by the `no_std` core, exposing both full GLB rebuild (`decode_smp`) and direct typed-array primitive extraction (`decode_smp_header_json`, `decode_smp_prim_buffers`).
+- **`sub-meshpack-wasm`** (`sub_meshpack_wasm`): `wasm-bindgen` encoder and decoder backed by the `no_std` core, exposing both full GLB rebuild (`decode_smp`) and fast zero-rebuild typed-array primitive extraction (`SmpDecoder`, `decode_smp_header_json`, `decode_smp_prim_buffers`).
 
 The codec is original Rust code. It does not wrap meshoptimizer, Draco, or zstd as the codec core.
 
@@ -116,6 +116,7 @@ Exported `wasm-bindgen` entry points:
 - `decode_smp(bytes: Uint8Array) -> Uint8Array` (full GLB rebuild)
 - `decode_smp_header_json(bytes: Uint8Array) -> string` (instant header inspection)
 - `decode_smp_prim_buffers(bytes: Uint8Array, prim_idx: number) -> object` (zero-rebuild typed arrays: `Float32Array`, `Uint32Array`, `Uint16Array`, `Uint8Array`, `Int16Array`, `Int8Array` ready for direct Three.js / WebGPU `BufferGeometry` ingestion)
+- `new SmpDecoder(bytes: Uint8Array)` (stateful handle that copies `.smp` bytes into WASM memory and pre-indexes all primitive byte ranges once, exposing `header_json()`, `prim_count()`, `decode_prim_buffers(prim_idx)`, and `decode_glb()`)
 
 ## Debian Packages
 
@@ -127,16 +128,14 @@ Release tags build three Debian packages with `packaging/build-debs.sh`:
 
 ## Benchmarks (synthetic meshes)
 
-Measured with `sub-meshpack measure` in release mode (`linux-amd64`, `RAYON_NUM_THREADS=4`) on two synthetic glTF 2.0 scenes (curved 100k-triangle manifold torus and a 96-primitive multi-material architectural scene):
+Measured in release mode (`lto="thin"`, `linux-amd64`, `RAYON_NUM_THREADS=4` for 4T) and Node v22 WebAssembly (`wasm-opt -O3`) on two synthetic glTF 2.0 scenes (a 100k-triangle manifold and a 96-primitive synthetic architectural room):
 
-| Synthetic scene | Profile | Raw GLB | zstd-19 (mesh) | SMP4 mesh | SMP4 total | Ratio (vs raw) | Index B/tri | Decode mesh (4T) | Max pos error | Max normal error |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Manifold torus (1 prim, 100,352 tris) | default (`pos16`, `oct10`, `auto`) | 2,409,432 B | 752,591 B | 132,154 B | 132,892 B | 18.13x | 0.1484 | 3.82 ms | 0.000059 m | 0.156 deg |
-| Manifold torus (1 prim, 100,352 tris) | `--meshlets` (`pos16`, `oct10`) | 2,409,432 B | 752,591 B | 206,580 B | 207,318 B | 11.62x | 0.7016 | 4.61 ms | 0.000059 m | 0.156 deg |
-| Architectural scene (96 prims, 228,528 tris, 8 mats) | `--pos-bits 14 --normal-bits 8` (`auto`) | 5,641,436 B | 978,242 B | 384,603 B | 393,610 B | 14.33x | 0.2358 | 2.76 ms | 0.000269 m | 0.451 deg |
-| Architectural scene (96 prims, 228,528 tris, 8 mats) | `--pos-bits 14 --normal-bits 8 --meshlets --global-grid` | 5,641,436 B | 978,242 B | 555,379 B | 564,386 B | 10.00x | 0.7731 | 2.53 ms | 0.000272 m | 0.451 deg |
+| Synthetic scene | Profile | Raw GLB | SMP4 total | Ratio | Encode (1T / 4T) | Decode mesh (1T / 4T) | Unpack GLB (1T / 4T) | WASM (`decode_smp` / `SmpDecoder`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 100k-tri manifold (1 prim, 100,352 tris) | default (`pos16`, `oct10`, `auto`) | 2.22 MB | 236,040 B | 9.42x | 15.98 / 10.06 ms | 2.70 / 2.38 ms | 2.81 / 2.47 ms | 4.48 / 4.10 ms |
+| 96-prim architectural room (96 prims, 228,096 tris) | `--pos-bits 14 --normal-bits 8` (`auto`) | 5.31 MB | 217,295 B | 24.42x | 27.19 / 7.16 ms | 5.25 / 1.70 ms | 6.08 / 2.22 ms | 9.31 / 8.49 ms |
 
-Recoil rANS 16-split decode achieves `8.5x` speedup over single-split decode (`16.4 ms -> 1.9 ms` on a 3.9 MB stream at 4 threads).
+4 MiB Recoil rANS decode throughput: `912 MiB/s` (`S=1`) and `924 MiB/s` (`S=16`) single-threaded native, `3,534 MiB/s` (`S=16`) at 4 threads, and `690 MiB/s` (`S=1`) / `603 MiB/s` (`S=16`) in Node v22 WASM.
 
 ## License
 

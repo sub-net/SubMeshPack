@@ -499,11 +499,16 @@ fn read_accessor(
     } else if start > bin.len() {
         return Err("acc range");
     }
-    let mut out = Vec::with_capacity(total_bytes);
-    for i in 0..count_u {
-        let a = start + i * stride;
-        out.extend_from_slice(&bin[a..a + packed]);
-    }
+    let out = if stride == packed {
+        bin[start..start + total_bytes].to_vec()
+    } else {
+        let mut out = Vec::with_capacity(total_bytes);
+        for i in 0..count_u {
+            let a = start + i * stride;
+            out.extend_from_slice(&bin[a..a + packed]);
+        }
+        out
+    };
     Ok(AccessorData {
         bytes: out,
         count,

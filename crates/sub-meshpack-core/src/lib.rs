@@ -23,10 +23,11 @@ pub mod rans;
 
 pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
 pub use codec::{
-    compare_quant, crc32c, decode, decode_smp_header, decode_smp_prim_buffers, decode_with_scene,
-    encode, encode_with_options, read_header, DecodedMesh, EncodeOptions, HeaderInfo, QuantError,
-    SmpHeader, FLAG_GLOBAL_GRID, FLAG_HAS_SCENE, FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED,
-    HEADER_LEN, MAGIC, VERSION,
+    compare_quant, crc32c, decode, decode_smp_header, decode_smp_prim_buffers,
+    decode_smp_prim_buffers_at, decode_with_scene, encode, encode_with_options,
+    index_prim_offsets, read_header, DecodedMesh, DecodedPrimBuffers, EncodeOptions, HeaderInfo,
+    QuantError, SmpHeader, FLAG_GLOBAL_GRID, FLAG_HAS_SCENE, FLAG_RECOIL_SPLITS,
+    FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN, MAGIC, VERSION,
 };
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;
@@ -509,6 +510,19 @@ mod tests {
         let prim1 = decode_smp_prim_buffers(&smp, 1).expect("prim 1");
         assert!(decode_smp_prim_buffers(&smp, 2).is_err());
 
+        // Pre-indexed offset decode matches bit-for-bit and rejects bad bounds.
+        let offsets = index_prim_offsets(&smp).expect("index_prim_offsets");
+        assert_eq!(offsets.len(), 2);
+        let prim0_at =
+            decode_smp_prim_buffers_at(&smp, offsets[0].0, offsets[0].1).expect("prim0_at");
+        let prim1_at =
+            decode_smp_prim_buffers_at(&smp, offsets[1].0, offsets[1].1).expect("prim1_at");
+        assert_eq!(prim0_at.attrs[0].bytes, full.prims[0].attrs[0].bytes);
+        assert_eq!(prim1_at.attrs[0].bytes, full.prims[1].attrs[0].bytes);
+        assert_eq!(prim1_at.indices, full.prims[1].indices);
+        assert!(decode_smp_prim_buffers_at(&smp, offsets[0].1, offsets[0].0).is_err());
+        assert!(decode_smp_prim_buffers_at(&smp, offsets[0].0, smp.len() + 1).is_err());
+
         assert_eq!(prim0.attrs[0].bytes, full.prims[0].attrs[0].bytes);
         assert_eq!(prim1.attrs[0].bytes, full.prims[1].attrs[0].bytes);
         assert_eq!(prim1.indices, full.prims[1].indices);
@@ -724,6 +738,61 @@ mod tests {
                 colors[i]
             );
         }
+    }
+
+    #[test]
+    fn write_glb_minimal_and_position_only_bounds() {
+        let pos = f32_bytes(&[-1.5, 0.25, 2.0, 3.0, -2.0, 0.5, 0.0, 4.5, -3.0]);
+        let norm = f32_bytes(&[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+        let uv = f32_bytes(&[0.0, 0.0, 1.0, 0.0, 0.5, 1.0]);
+        let idx = vec![0u8, 1, 2];
+        let mesh = make_mesh_from_prims(vec![PrimMesh {
+            vertex_count: 3,
+            index_count: 3,
+            index_comp_type: 5121,
+            mode: 4,
+            attrs: vec![
+                AttrStream {
+                    name: String::from("POSITION"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: 3,
+                    bytes: pos,
+                },
+                AttrStream {
+                    name: String::from("NORMAL"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: 3,
+                    bytes: norm,
+                },
+                AttrStream {
+                    name: String::from("TEXCOORD_0"),
+                    comp_type: 5126,
+                    ncomp: 2,
+                    normalized: false,
+                    count: 3,
+                    bytes: uv,
+                },
+            ],
+            indices: idx,
+        }]);
+        let smp = encode(&mesh).expect("encode minimal");
+        let dec = decode(&smp).expect("decode minimal");
+        let glb = write_glb(&dec).expect("write_glb minimal");
+        let parsed = parse_glb(&glb).expect("reparse minimal glb");
+        let err = compare_quant(&mesh, &DecodedMesh { prims: parsed.prims, scene: None }).unwrap();
+        assert!(err.counts_ok && err.indices_ok && err.int_attrs_ok);
+
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let root = json::parse_json(&glb[20..20 + jlen]).expect("parse out json");
+        let accs = root.get("accessors").and_then(json::Json::as_arr).unwrap();
+        // POSITION accessor has min/max; NORMAL and TEXCOORD_0 omit them per glTF 2.0 spec.
+        assert!(accs[0].get("min").is_some() && accs[0].get("max").is_some());
+        assert!(accs[1].get("min").is_none() && accs[1].get("max").is_none());
+        assert!(accs[2].get("min").is_none() && accs[2].get("max").is_none());
     }
 
     #[test]

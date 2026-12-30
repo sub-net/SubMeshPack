@@ -2,15 +2,17 @@
 //!
 //! Backed by the `#![no_std]` + `alloc` core. Supports both full glTF 2.0 GLB
 //! reconstruction (`decode_smp`) and fast zero-rebuild typed-array primitive
-//! extraction (`decode_smp_header_json`, `decode_smp_prim_buffers`).
+//! extraction (`SmpDecoder`, `decode_smp_header_json`, `decode_smp_prim_buffers`).
 
 #![forbid(unsafe_code)]
 
-use js_sys::{Float32Array, Int16Array, Int8Array, Object, Reflect, Uint16Array, Uint32Array, Uint8Array};
+use js_sys::{
+    Float32Array, Int16Array, Int8Array, Object, Reflect, Uint16Array, Uint32Array, Uint8Array,
+};
 use sub_meshpack_core::{
-    decode_smp_header, decode_smp_prim_buffers as core_decode_prim, pack_glb,
-    pack_glb_with_options, unpack_glb, AttrStream, EncodeOptions, IndexMode, NormalPrecision,
-    MAGIC,
+    decode_smp_header, decode_smp_prim_buffers as core_decode_prim, decode_smp_prim_buffers_at,
+    index_prim_offsets, pack_glb, pack_glb_with_options, unpack_glb, AttrStream, EncodeOptions,
+    IndexMode, NormalPrecision, PrimMesh, SmpHeader, MAGIC,
 };
 use wasm_bindgen::prelude::*;
 
@@ -60,13 +62,9 @@ pub fn decode_smp(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     unpack_glb(bytes).map_err(JsValue::from_str)
 }
 
-/// Inspect an `SMP4` header without decoding mesh or scene payloads.
-/// Returns a JSON string with header metadata.
-#[wasm_bindgen]
-pub fn decode_smp_header_json(bytes: &[u8]) -> Result<String, JsValue> {
-    let hdr = decode_smp_header(bytes).map_err(JsValue::from_str)?;
+fn format_header_json(hdr: &SmpHeader) -> String {
     let magic = core::str::from_utf8(MAGIC).unwrap_or("SMP4");
-    Ok(format!(
+    format!(
         "{{\"magic\":\"{}\",\"version\":{},\"flags\":{},\"hasScene\":{},\"sceneJsonCompressed\":{},\"globalGrid\":{},\"recoilSplits\":{},\"posBits\":{},\"normalBits\":{},\"nprims\":{},\"meshLen\":{},\"sceneLen\":{},\"headerCrc32\":{}}}",
         magic,
         hdr.version,
@@ -81,7 +79,15 @@ pub fn decode_smp_header_json(bytes: &[u8]) -> Result<String, JsValue> {
         hdr.mesh_len,
         hdr.scene_len,
         hdr.header_crc32,
-    ))
+    )
+}
+
+/// Inspect an `SMP4` header without decoding mesh or scene payloads.
+/// Returns a JSON string with header metadata.
+#[wasm_bindgen]
+pub fn decode_smp_header_json(bytes: &[u8]) -> Result<String, JsValue> {
+    let hdr = decode_smp_header(bytes).map_err(JsValue::from_str)?;
+    Ok(format_header_json(&hdr))
 }
 
 fn set_prop(obj: &Object, key: &str, val: &JsValue) -> Result<(), JsValue> {
@@ -90,55 +96,65 @@ fn set_prop(obj: &Object, key: &str, val: &JsValue) -> Result<(), JsValue> {
 }
 
 fn attr_to_typed_array(attr: &AttrStream) -> Result<JsValue, JsValue> {
+    let bytes = &attr.bytes;
     match attr.comp_type {
         5126 => {
-            if !attr.bytes.len().is_multiple_of(4) {
+            if !bytes.len().is_multiple_of(4) {
                 return Err(JsValue::from_str("f32 align"));
             }
-            let vals: Vec<f32> = attr
-                .bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Ok(Float32Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes.as_slice());
+            Ok(Float32Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                (bytes.len() / 4) as u32,
+            )
+            .into())
         }
         5125 => {
-            if !attr.bytes.len().is_multiple_of(4) {
+            if !bytes.len().is_multiple_of(4) {
                 return Err(JsValue::from_str("u32 align"));
             }
-            let vals: Vec<u32> = attr
-                .bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Ok(Uint32Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes.as_slice());
+            Ok(Uint32Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                (bytes.len() / 4) as u32,
+            )
+            .into())
         }
         5123 => {
-            if !attr.bytes.len().is_multiple_of(2) {
+            if !bytes.len().is_multiple_of(2) {
                 return Err(JsValue::from_str("u16 align"));
             }
-            let vals: Vec<u16> = attr
-                .bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            Ok(Uint16Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes.as_slice());
+            Ok(Uint16Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                (bytes.len() / 2) as u32,
+            )
+            .into())
         }
         5122 => {
-            if !attr.bytes.len().is_multiple_of(2) {
+            if !bytes.len().is_multiple_of(2) {
                 return Err(JsValue::from_str("i16 align"));
             }
-            let vals: Vec<i16> = attr
-                .bytes
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            Ok(Int16Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes.as_slice());
+            Ok(Int16Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                (bytes.len() / 2) as u32,
+            )
+            .into())
         }
-        5121 => Ok(Uint8Array::from(&attr.bytes[..]).into()),
+        5121 => Ok(Uint8Array::from(bytes.as_slice()).into()),
         5120 => {
-            let vals: Vec<i8> = attr.bytes.iter().map(|&b| b as i8).collect();
-            Ok(Int8Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes.as_slice());
+            Ok(Int8Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                bytes.len() as u32,
+            )
+            .into())
         }
         _ => Err(JsValue::from_str("ctype")),
     }
@@ -152,35 +168,31 @@ fn indices_to_typed_array(bytes: &[u8], comp_type: u32) -> Result<JsValue, JsVal
             if !bytes.len().is_multiple_of(2) {
                 return Err(JsValue::from_str("u16 idx align"));
             }
-            let vals: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            Ok(Uint16Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes);
+            Ok(Uint16Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                (bytes.len() / 2) as u32,
+            )
+            .into())
         }
         5125 => {
             if !bytes.len().is_multiple_of(4) {
                 return Err(JsValue::from_str("u32 idx align"));
             }
-            let vals: Vec<u32> = bytes
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Ok(Uint32Array::from(&vals[..]).into())
+            let u8_arr = Uint8Array::from(bytes);
+            Ok(Uint32Array::new_with_byte_offset_and_length(
+                &u8_arr.buffer(),
+                u8_arr.byte_offset(),
+                (bytes.len() / 4) as u32,
+            )
+            .into())
         }
         _ => Err(JsValue::from_str("idx comp_type")),
     }
 }
 
-/// Zero-rebuild primitive buffer decoder for direct Three.js / WebGPU `BufferGeometry` ingestion.
-///
-/// Decodes only primitive `prim_idx` and returns a JS object:
-/// `{ vertexCount, indexCount, indexCompType, mode, indices, attributes }`, where
-/// `indices` is `Uint8Array | Uint16Array | Uint32Array | null` and each entry in
-/// `attributes[name]` is `{ array, itemSize, normalized, componentType, count }`.
-#[wasm_bindgen]
-pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<JsValue, JsValue> {
-    let prim = core_decode_prim(bytes, prim_idx).map_err(JsValue::from_str)?;
+fn prim_to_js(prim: &PrimMesh) -> Result<JsValue, JsValue> {
     let root = Object::new();
     set_prop(&root, "vertexCount", &JsValue::from(prim.vertex_count))?;
     set_prop(&root, "indexCount", &JsValue::from(prim.index_count))?;
@@ -204,4 +216,69 @@ pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<JsValue, J
     set_prop(&root, "attributes", &attrs_obj.into())?;
 
     Ok(root.into())
+}
+
+/// Zero-rebuild primitive buffer decoder for direct Three.js / WebGPU `BufferGeometry` ingestion.
+///
+/// Decodes only primitive `prim_idx` and returns a JS object:
+/// `{ vertexCount, indexCount, indexCompType, mode, indices, attributes }`, where
+/// `indices` is `Uint8Array | Uint16Array | Uint32Array | null` and each entry in
+/// `attributes[name]` is `{ array, itemSize, normalized, componentType, count }`.
+#[wasm_bindgen]
+pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<JsValue, JsValue> {
+    let prim = core_decode_prim(bytes, prim_idx).map_err(JsValue::from_str)?;
+    prim_to_js(&prim)
+}
+
+/// Stateful `SMP4` decoder that copies the `.smp` buffer into WASM linear memory
+/// and pre-indexes all primitive byte ranges once on construction.
+///
+/// Prefer `SmpDecoder` over repeated [`decode_smp_prim_buffers`] calls when
+/// extracting multiple primitives from the same `.smp` file.
+#[wasm_bindgen]
+pub struct SmpDecoder {
+    bytes: Vec<u8>,
+    header: SmpHeader,
+    offsets: Vec<(usize, usize)>,
+}
+
+#[wasm_bindgen]
+impl SmpDecoder {
+    /// Parse the `SMP4` header and pre-index all primitive byte offsets once.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<SmpDecoder, JsValue> {
+        let header = decode_smp_header(bytes).map_err(JsValue::from_str)?;
+        let offsets = index_prim_offsets(bytes).map_err(JsValue::from_str)?;
+        Ok(Self {
+            bytes: bytes.to_vec(),
+            header,
+            offsets,
+        })
+    }
+
+    /// Return header metadata as a JSON string.
+    pub fn header_json(&self) -> String {
+        format_header_json(&self.header)
+    }
+
+    /// Return the total number of primitives in the `SMP4` stream.
+    pub fn prim_count(&self) -> u32 {
+        self.header.nprims
+    }
+
+    /// Decode primitive `prim_idx` in O(1) directly from its pre-indexed byte range.
+    pub fn decode_prim_buffers(&self, prim_idx: u32) -> Result<JsValue, JsValue> {
+        let &(start, end) = self
+            .offsets
+            .get(prim_idx as usize)
+            .ok_or_else(|| JsValue::from_str("prim index"))?;
+        let prim =
+            decode_smp_prim_buffers_at(&self.bytes, start, end).map_err(JsValue::from_str)?;
+        prim_to_js(&prim)
+    }
+
+    /// Unpack the stored `SMP4` stream into a reconstructed glTF 2.0 GLB.
+    pub fn decode_glb(&self) -> Result<Vec<u8>, JsValue> {
+        unpack_glb(&self.bytes).map_err(JsValue::from_str)
+    }
 }

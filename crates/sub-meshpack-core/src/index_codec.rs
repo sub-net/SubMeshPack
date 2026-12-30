@@ -25,7 +25,6 @@ const COMP_U16: u32 = 5123;
 const COMP_U32: u32 = 5125;
 const DRAW_TRIANGLES: u32 = 4;
 
-const PREALLOC_CAP: usize = 1 << 18;
 const BRANCH_SLOTS: usize = 8;
 const CMD_RESTART: u8 = 14;
 
@@ -85,12 +84,83 @@ fn comp_max_val(comp_type: u32) -> Result<u32, &'static str> {
     }
 }
 
+trait RawIndexFmt {
+    const ELEM_SIZE: usize;
+    const TRI_BYTES: usize;
+
+    fn write_one(dst: &mut [u8], v: u32);
+    fn write_tri(dst: &mut [u8], a: u32, b: u32, c: u32);
+}
+
+struct FmtU8;
+impl RawIndexFmt for FmtU8 {
+    const ELEM_SIZE: usize = 1;
+    const TRI_BYTES: usize = 3;
+
+    #[inline(always)]
+    fn write_one(dst: &mut [u8], v: u32) {
+        dst[0] = v as u8;
+    }
+
+    #[inline(always)]
+    fn write_tri(dst: &mut [u8], a: u32, b: u32, c: u32) {
+        dst.copy_from_slice(&[a as u8, b as u8, c as u8]);
+    }
+}
+
+struct FmtU16;
+impl RawIndexFmt for FmtU16 {
+    const ELEM_SIZE: usize = 2;
+    const TRI_BYTES: usize = 6;
+
+    #[inline(always)]
+    fn write_one(dst: &mut [u8], v: u32) {
+        dst.copy_from_slice(&(v as u16).to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn write_tri(dst: &mut [u8], a: u32, b: u32, c: u32) {
+        let [a0, a1] = (a as u16).to_le_bytes();
+        let [b0, b1] = (b as u16).to_le_bytes();
+        let [c0, c1] = (c as u16).to_le_bytes();
+        dst.copy_from_slice(&[a0, a1, b0, b1, c0, c1]);
+    }
+}
+
+struct FmtU32;
+impl RawIndexFmt for FmtU32 {
+    const ELEM_SIZE: usize = 4;
+    const TRI_BYTES: usize = 12;
+
+    #[inline(always)]
+    fn write_one(dst: &mut [u8], v: u32) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn write_tri(dst: &mut [u8], a: u32, b: u32, c: u32) {
+        let a_b = a.to_le_bytes();
+        let b_b = b.to_le_bytes();
+        let c_b = c.to_le_bytes();
+        dst.copy_from_slice(&[
+            a_b[0], a_b[1], a_b[2], a_b[3], b_b[0], b_b[1], b_b[2], b_b[3], c_b[0], c_b[1], c_b[2],
+            c_b[3],
+        ]);
+    }
+}
+
 #[inline]
-fn push_raw_index(raw: &mut Vec<u8>, comp_type: u32, v: u32) {
-    match comp_type {
-        COMP_U8 => raw.push(v as u8),
-        COMP_U16 => raw.extend_from_slice(&(v as u16).to_le_bytes()),
-        _ => raw.extend_from_slice(&v.to_le_bytes()),
+fn resolve_max_val(comp_max: u32, vertex_bound: Option<u32>, count: usize) -> Result<u32, &'static str> {
+    match vertex_bound {
+        None => Ok(comp_max),
+        Some(0) => {
+            if count > 0 {
+                Err("idx range")
+            } else {
+                Ok(comp_max)
+            }
+        }
+        Some(vc) => Ok(comp_max.min(vc - 1)),
     }
 }
 
@@ -210,8 +280,19 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     let mut last_v = 0u32;
 
     let mut cmds = Vec::with_capacity(ntris);
-    let mut aux_nibbles: Vec<u8> = Vec::new();
+    let mut aux_packed: Vec<u8> = Vec::new();
+    let mut aux_count = 0usize;
     let mut miss_u32s: Vec<u32> = Vec::new();
+
+    let mut push_aux = |slot: u8| {
+        if (aux_count & 1) == 0 {
+            aux_packed.push(slot & 0x0F);
+        } else {
+            let last = aux_packed.len() - 1;
+            aux_packed[last] |= (slot & 0x0F) << 4;
+        }
+        aux_count += 1;
+    };
 
     for tri in indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
@@ -238,7 +319,7 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
             let v2_kind = if v2 == next_v {
                 0usize
             } else if let Some(slot) = find_in_vert_fifo(&vert_fifo, vhead, v2) {
-                aux_nibbles.push(slot);
+                push_aux(slot);
                 1usize
             } else {
                 let zz_v0 = zigzag_i32(v2.wrapping_sub(v0) as i32);
@@ -266,7 +347,7 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
                 let k = if x == next_v {
                     0u8
                 } else if let Some(slot) = find_in_vert_fifo(&vert_fifo, vhead, x) {
-                    aux_nibbles.push(slot);
+                    push_aux(slot);
                     1u8
                 } else {
                     let zz_next = zigzag_i32(x.wrapping_sub(next_v) as i32);
@@ -295,24 +376,14 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
         }
     }
 
-    let mut payload = Vec::with_capacity(ntris + aux_nibbles.len() / 2 + miss_u32s.len() * 2 + 16);
+    let mut payload = Vec::with_capacity(ntris + aux_packed.len() + miss_u32s.len() * 2 + 16);
 
     // Commands stream: raw (0) or Recoil rANS (1).
     write_rans_or_raw(&cmds, recoil, &mut payload);
 
     // Aux nibbles: nibble-packed (low nibble first), with optional rANS when aux_count >= 128.
-    let aux_count = aux_nibbles.len();
     write_u32_le(&mut payload, aux_count as u32);
     if aux_count > 0 {
-        let packed_len = aux_count.div_ceil(2);
-        let mut aux_packed = vec![0u8; packed_len];
-        for (idx, &nib) in aux_nibbles.iter().enumerate() {
-            if (idx & 1) == 0 {
-                aux_packed[idx >> 1] = nib & 0x0F;
-            } else {
-                aux_packed[idx >> 1] |= (nib & 0x0F) << 4;
-            }
-        }
         if aux_count >= 128 {
             write_rans_or_raw(&aux_packed, recoil, &mut payload);
         } else {
@@ -328,47 +399,15 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     payload
 }
 
-fn decode_fifo_hwm(
-    payload: &[u8],
-    comp_type: u32,
+fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
+    cmds: &[u8],
+    aux_packed: &[u8],
+    aux_count: usize,
+    miss_u32s: &[u32],
+    max_val: u32,
     count: usize,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
-    let elem_size = comp_elem_size(comp_type)?;
-    let max_val = comp_max_val(comp_type)?;
-    if count == 0 || !count.is_multiple_of(3) {
-        return Err("idx fifo count");
-    }
-    let raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
-    let ntris = count / 3;
-
-    let mut pos = 0usize;
-    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris)?;
-    let cmds = cmds_buf.as_slice();
-
-    let aux_count = read_u32_le(payload, &mut pos)? as usize;
-    if aux_count > count {
-        return Err("idx aux count");
-    }
-    let aux_buf = if aux_count > 0 {
-        let aux_packed_len = aux_count.div_ceil(2);
-        read_rans_or_raw(payload, &mut pos, aux_packed_len)?
-    } else {
-        ByteStream::Borrowed(&[])
-    };
-    let aux_packed = aux_buf.as_slice();
-    if (aux_count & 1) == 1 && (aux_packed[aux_packed.len() - 1] >> 4) != 0 {
-        return Err("idx aux pad");
-    }
-
-    let miss_count = read_u32_le(payload, &mut pos)? as usize;
-    if miss_count > count {
-        return Err("idx miss count");
-    }
-    let miss_u32s = decode_u32s_at(payload, &mut pos, miss_count)?;
-    if pos != payload.len() {
-        return Err("idx trailing");
-    }
-
+    let miss_count = miss_u32s.len();
     let mut edge_fifo = [(0u32, 0u32); 16];
     let mut ehead = 0usize;
     let mut vert_fifo = [0u32; 16];
@@ -378,8 +417,13 @@ fn decode_fifo_hwm(
     let mut aux_idx = 0usize;
     let mut miss_idx = 0usize;
 
-    let mut indices = Vec::with_capacity(count.min(PREALLOC_CAP));
-    let mut raw = Vec::with_capacity(raw_bytes_len.min(1 << 20));
+    let mut raw = vec![0u8; count * F::ELEM_SIZE];
+    let mut indices = if NEED_U32 {
+        vec![0u32; count]
+    } else {
+        Vec::new()
+    };
+    let mut idx_iter = indices.chunks_exact_mut(3);
 
     let read_aux = |aux_idx: &mut usize| -> Result<usize, &'static str> {
         let idx = *aux_idx;
@@ -392,7 +436,7 @@ fn decode_fifo_hwm(
         Ok(usize::from(nib))
     };
 
-    for &cmd in cmds {
+    for (&cmd, rdst) in cmds.iter().zip(raw.chunks_exact_mut(F::TRI_BYTES)) {
         let (a, b, c) = if cmd < 192 {
             let v2_kind = cmd & 3;
             let t = cmd >> 2;
@@ -412,18 +456,12 @@ fn decode_fifo_hwm(
                     vert_fifo[(vhead - 1 - s) & 15]
                 }
                 2 => {
-                    if miss_idx >= miss_count {
-                        return Err("idx miss eof");
-                    }
-                    let zz = miss_u32s[miss_idx];
+                    let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
                     miss_idx += 1;
                     v0.wrapping_add(unzigzag_u32(zz) as u32)
                 }
                 _ => {
-                    if miss_idx >= miss_count {
-                        return Err("idx miss eof");
-                    }
-                    let zz = miss_u32s[miss_idx];
+                    let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
                     miss_idx += 1;
                     v1.wrapping_add(unzigzag_u32(zz) as u32)
                 }
@@ -456,18 +494,12 @@ fn decode_fifo_hwm(
                         vert_fifo[(vhead - 1 - s) & 15]
                     }
                     2 => {
-                        if miss_idx >= miss_count {
-                            return Err("idx miss eof");
-                        }
-                        let zz = miss_u32s[miss_idx];
+                        let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
                         miss_idx += 1;
                         next_v.wrapping_add(unzigzag_u32(zz) as u32)
                     }
                     _ => {
-                        if miss_idx >= miss_count {
-                            return Err("idx miss eof");
-                        }
-                        let zz = miss_u32s[miss_idx];
+                        let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
                         miss_idx += 1;
                         last_v.wrapping_add(unzigzag_u32(zz) as u32)
                     }
@@ -488,15 +520,17 @@ fn decode_fifo_hwm(
             (a, b, c)
         };
 
-        if a > max_val || b > max_val || c > max_val {
+        if a.max(b).max(c) > max_val {
             return Err("idx range");
         }
-        indices.push(a);
-        indices.push(b);
-        indices.push(c);
-        push_raw_index(&mut raw, comp_type, a);
-        push_raw_index(&mut raw, comp_type, b);
-        push_raw_index(&mut raw, comp_type, c);
+        F::write_tri(rdst, a, b, c);
+        if NEED_U32 {
+            if let Some(idst) = idx_iter.next() {
+                idst[0] = a;
+                idst[1] = b;
+                idst[2] = c;
+            }
+        }
     }
 
     if aux_idx != aux_count || miss_idx != miss_count {
@@ -504,6 +538,74 @@ fn decode_fifo_hwm(
     }
 
     Ok((raw, indices))
+}
+
+fn decode_fifo_hwm(
+    payload: &[u8],
+    comp_type: u32,
+    count: usize,
+    vertex_bound: Option<u32>,
+    need_u32: bool,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    let elem_size = comp_elem_size(comp_type)?;
+    let comp_max = comp_max_val(comp_type)?;
+    if count == 0 || !count.is_multiple_of(3) {
+        return Err("idx fifo count");
+    }
+    let _raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
+    let ntris = count / 3;
+
+    let mut pos = 0usize;
+    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris)?;
+    let cmds = cmds_buf.as_slice();
+
+    let aux_count = read_u32_le(payload, &mut pos)? as usize;
+    if aux_count > count {
+        return Err("idx aux count");
+    }
+    let aux_buf = if aux_count > 0 {
+        let aux_packed_len = aux_count.div_ceil(2);
+        read_rans_or_raw(payload, &mut pos, aux_packed_len)?
+    } else {
+        ByteStream::Borrowed(&[])
+    };
+    let aux_packed = aux_buf.as_slice();
+    if (aux_count & 1) == 1 && (aux_packed[aux_packed.len() - 1] >> 4) != 0 {
+        return Err("idx aux pad");
+    }
+
+    let miss_count = read_u32_le(payload, &mut pos)? as usize;
+    if miss_count > count {
+        return Err("idx miss count");
+    }
+    let miss_u32s = decode_u32s_at(payload, &mut pos, miss_count)?;
+    if pos != payload.len() {
+        return Err("idx trailing");
+    }
+
+    let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
+
+    match (comp_type, need_u32) {
+        (COMP_U8, false) => {
+            decode_fifo_hwm_loop::<FmtU8, false>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
+        }
+        (COMP_U8, true) => {
+            decode_fifo_hwm_loop::<FmtU8, true>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
+        }
+        (COMP_U16, false) => {
+            decode_fifo_hwm_loop::<FmtU16, false>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
+        }
+        (COMP_U16, true) => {
+            decode_fifo_hwm_loop::<FmtU16, true>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
+        }
+        (COMP_U32, false) => {
+            decode_fifo_hwm_loop::<FmtU32, false>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
+        }
+        (COMP_U32, true) => {
+            decode_fifo_hwm_loop::<FmtU32, true>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
+        }
+        _ => Err("idx comp_type"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,26 +624,48 @@ fn encode_delta(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     payload
 }
 
+fn decode_delta_loop<F: RawIndexFmt, const NEED_U32: bool>(
+    deltas: &mut [u32],
+    max_val: u32,
+) -> Result<Vec<u8>, &'static str> {
+    let mut raw = vec![0u8; deltas.len() * F::ELEM_SIZE];
+    let mut prev = 0u32;
+    for (slot, rdst) in deltas.iter_mut().zip(raw.chunks_exact_mut(F::ELEM_SIZE)) {
+        prev = prev.wrapping_add(unzigzag_u32(*slot) as u32);
+        if prev > max_val {
+            return Err("idx range");
+        }
+        if NEED_U32 {
+            *slot = prev;
+        }
+        F::write_one(rdst, prev);
+    }
+    Ok(raw)
+}
+
 fn decode_delta(
     payload: &[u8],
     comp_type: u32,
     count: usize,
+    vertex_bound: Option<u32>,
+    need_u32: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
-    let max_val = comp_max_val(comp_type)?;
-    let raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
-    let deltas = decode_u32s(payload, count)?;
-    let mut indices = Vec::with_capacity(count.min(PREALLOC_CAP));
-    let mut raw = Vec::with_capacity(raw_bytes_len.min(1 << 20));
-    let mut prev = 0u32;
-    for d in deltas {
-        prev = prev.wrapping_add(unzigzag_u32(d) as u32);
-        if prev > max_val {
-            return Err("idx range");
-        }
-        indices.push(prev);
-        push_raw_index(&mut raw, comp_type, prev);
-    }
+    let comp_max = comp_max_val(comp_type)?;
+    let _raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
+    let mut deltas = decode_u32s(payload, count)?;
+    let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
+
+    let raw = match (comp_type, need_u32) {
+        (COMP_U8, false) => decode_delta_loop::<FmtU8, false>(&mut deltas, max_val)?,
+        (COMP_U8, true) => decode_delta_loop::<FmtU8, true>(&mut deltas, max_val)?,
+        (COMP_U16, false) => decode_delta_loop::<FmtU16, false>(&mut deltas, max_val)?,
+        (COMP_U16, true) => decode_delta_loop::<FmtU16, true>(&mut deltas, max_val)?,
+        (COMP_U32, false) => decode_delta_loop::<FmtU32, false>(&mut deltas, max_val)?,
+        (COMP_U32, true) => decode_delta_loop::<FmtU32, true>(&mut deltas, max_val)?,
+        _ => return Err("idx comp_type"),
+    };
+    let indices = if need_u32 { deltas } else { Vec::new() };
     Ok((raw, indices))
 }
 
@@ -553,8 +677,8 @@ fn decode_delta(
 /// Key is `((u as usize) << 6) | (v as usize)` in `0..4096`.
 struct MeshletEdgeMap {
     head: Vec<u16>,
-    gen: Vec<u32>,
-    cur_gen: u32,
+    gen: Vec<u16>,
+    cur_gen: u16,
     next: [u16; MAX_MESHLET_TRIS * 3],
     tri: [u8; MAX_MESHLET_TRIS * 3],
     opp: [u8; MAX_MESHLET_TRIS * 3],
@@ -562,10 +686,11 @@ struct MeshletEdgeMap {
 }
 
 impl MeshletEdgeMap {
-    fn new() -> Self {
+    fn with_max_verts(max_verts: usize) -> Self {
+        let cap = max_verts.clamp(1, MAX_MESHLET_VERTS) << 6;
         Self {
-            head: vec![u16::MAX; 4096],
-            gen: vec![0u32; 4096],
+            head: vec![u16::MAX; cap],
+            gen: vec![0u16; cap],
             cur_gen: 0,
             next: [u16::MAX; MAX_MESHLET_TRIS * 3],
             tri: [0u8; MAX_MESHLET_TRIS * 3],
@@ -991,6 +1116,55 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
     let (d2g, tri_dense) = compact_vertex_ids(indices);
     let ucount = d2g.len();
 
+    // Fast path: primitive already fits inside a single meshlet (<= 64 verts, <= 126 tris).
+    // Skip CSR adjacency construction and greedy partitioning entirely.
+    if ntris <= MAX_MESHLET_TRIS && ucount <= MAX_MESHLET_VERTS {
+        let mut m_verts: Vec<u32> = (0..ucount as u32).collect();
+        let m_tris: Vec<u32> = (0..ntris as u32).collect();
+        let mut v_local_id = vec![0u8; ucount];
+        let mut edge_map = MeshletEdgeMap::with_max_verts(ucount);
+        let mut hdr_vcounts = Vec::with_capacity(1);
+        let mut hdr_tcounts = Vec::with_capacity(1);
+        let mut meshlet_bases = Vec::with_capacity(1);
+        let mut meshlet_gaps = Vec::with_capacity(ucount.saturating_sub(1));
+        let mut prev_base = 0u32;
+        let mut cmds = Vec::with_capacity(ntris);
+        let mut local_deltas = Vec::with_capacity(ntris / 2 + 16);
+        let mut emitted_indices = Vec::with_capacity(indices.len());
+
+        encode_one_meshlet_strips(
+            &mut m_verts,
+            &m_tris,
+            &tri_dense,
+            &d2g,
+            &mut v_local_id,
+            &mut edge_map,
+            &mut hdr_vcounts,
+            &mut hdr_tcounts,
+            &mut meshlet_bases,
+            &mut meshlet_gaps,
+            &mut prev_base,
+            &mut cmds,
+            &mut local_deltas,
+            &mut emitted_indices,
+        );
+
+        let hdr_bytes = [hdr_vcounts[0], hdr_tcounts[0]];
+        let mut payload = Vec::with_capacity(ntris + 64);
+        write_u32_le(&mut payload, 1);
+        payload.push(0);
+        write_u32_le(&mut payload, 2);
+        payload.extend_from_slice(&hdr_bytes);
+        encode_u32s_with_recoil(&meshlet_bases, &mut payload, recoil);
+        encode_u32s_with_recoil(&meshlet_gaps, &mut payload, recoil);
+        write_rans_or_raw(&cmds, recoil, &mut payload);
+        write_u32_le(&mut payload, local_deltas.len() as u32);
+        if !local_deltas.is_empty() {
+            write_rans_or_raw(&local_deltas, recoil, &mut payload);
+        }
+        return (payload, emitted_indices);
+    }
+
     // Build CSR vertex-to-triangle adjacency over dense vertices `0..ucount`.
     let mut deg = vec![0u32; ucount];
     let mut total_adj = 0usize;
@@ -1021,7 +1195,8 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
     }
 
     let mut live_deg = deg;
-    let mut v_first = v_off[..ucount].to_vec();
+    fill.copy_from_slice(&v_off[..ucount]);
+    let mut v_first = fill;
     let mut v_cursor = v_first.clone();
     let mut tri_emitted = vec![false; ntris];
     let mut remaining_tris = ntris;
@@ -1040,7 +1215,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
     let mut m_tris: Vec<u32> = Vec::with_capacity(MAX_MESHLET_TRIS);
     let mut cand_tris: Vec<u32> = Vec::with_capacity(256);
 
-    let mut edge_map = MeshletEdgeMap::new();
+    let mut edge_map = MeshletEdgeMap::with_max_verts(ucount);
     let mut hdr_vcounts: Vec<u8> = Vec::new();
     let mut hdr_tcounts: Vec<u8> = Vec::new();
     let mut meshlet_bases: Vec<u32> = Vec::new();
@@ -1170,6 +1345,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
         while m_tris.len() < MAX_MESHLET_TRIS {
             let mut best_cand_pos = None;
             let mut best_score = i64::MIN;
+            let m_vlen = m_verts.len();
             let mut ci = 0usize;
             while ci < cand_tris.len() {
                 let ti = cand_tris[ci] as usize;
@@ -1177,30 +1353,53 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                     cand_tris.swap_remove(ci);
                     continue;
                 }
-                let (uv, n) = tri_unique_verts(tri_dense[ti]);
+                let t = tri_dense[ti];
                 let mut new_v = 0usize;
                 let mut oldest = u8::MAX;
                 let mut finishes = 0i64;
                 let mut max_span = 0u32;
-                for &dv in &uv[..n] {
-                    let vi = dv as usize;
-                    if v_in_meshlet[vi] == cur_gen {
-                        let ord = v_local_order[vi];
-                        if ord < oldest {
-                            oldest = ord;
+                let [ta, tb, tc_v] = t;
+                if ta != tb && tb != tc_v && ta != tc_v {
+                    for dv in [ta, tb, tc_v] {
+                        let vi = dv as usize;
+                        if v_in_meshlet[vi] == cur_gen {
+                            let ord = v_local_order[vi];
+                            if ord < oldest {
+                                oldest = ord;
+                            }
+                            if live_deg[vi] == 1 {
+                                finishes += 1;
+                            }
+                        } else {
+                            new_v += 1;
+                            let span = dv.abs_diff(min_dense_v);
+                            if span > max_span {
+                                max_span = span;
+                            }
                         }
-                        if live_deg[vi] == 1 {
-                            finishes += 1;
-                        }
-                    } else {
-                        new_v += 1;
-                        let span = dv.abs_diff(min_dense_v);
-                        if span > max_span {
-                            max_span = span;
+                    }
+                } else {
+                    let (uv, n) = tri_unique_verts(t);
+                    for &dv in &uv[..n] {
+                        let vi = dv as usize;
+                        if v_in_meshlet[vi] == cur_gen {
+                            let ord = v_local_order[vi];
+                            if ord < oldest {
+                                oldest = ord;
+                            }
+                            if live_deg[vi] == 1 {
+                                finishes += 1;
+                            }
+                        } else {
+                            new_v += 1;
+                            let span = dv.abs_diff(min_dense_v);
+                            if span > max_span {
+                                max_span = span;
+                            }
                         }
                     }
                 }
-                if m_verts.len() + new_v <= MAX_MESHLET_VERTS {
+                if m_vlen + new_v <= MAX_MESHLET_VERTS {
                     let base = match new_v {
                         0 => 4_000_000i64,
                         1 => 2_000_000i64,
@@ -1216,8 +1415,12 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                         best_score = score;
                         best_cand_pos = Some(ci);
                     }
+                    ci += 1;
+                } else {
+                    // |M union T| is monotonically non-decreasing as vertices are added to M,
+                    // so a triangle exceeding MAX_MESHLET_VERTS now can never fit this meshlet.
+                    cand_tris.swap_remove(ci);
                 }
-                ci += 1;
             }
 
             if let Some(cpos) = best_cand_pos {
@@ -1372,17 +1575,181 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
     (payload, emitted_indices)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
+    vcounts: &[u8],
+    tcounts: &[u8],
+    bases: &[u32],
+    gaps: &[u32],
+    cmds: &[u8],
+    local_deltas: &[u8],
+    max_val: u32,
+    ntris: usize,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    let num_meshlets = vcounts.len();
+    let count = ntris * 3;
+    let mut raw = vec![0u8; count * F::ELEM_SIZE];
+    let mut indices = if NEED_U32 {
+        vec![0u32; count]
+    } else {
+        Vec::new()
+    };
+    let mut raw_tris = raw.chunks_exact_mut(F::TRI_BYTES);
+    let mut idx_tris = indices.chunks_exact_mut(3);
+
+    let mut local_verts = [0u32; MAX_MESHLET_VERTS];
+    let mut prev_base = 0u32;
+    let mut gap_idx = 0usize;
+    let mut cmd_idx = 0usize;
+    let mut delta_idx = 0usize;
+
+    for m in 0..num_meshlets {
+        let vc_u8 = vcounts[m];
+        let vc = usize::from(vc_u8);
+        let tc = usize::from(tcounts[m]);
+
+        let base = prev_base.wrapping_add(unzigzag_u32(bases[m]) as u32);
+        if base > max_val {
+            return Err("idx range");
+        }
+        prev_base = base;
+        let mut g = base;
+        local_verts[0] = g;
+        for dst in &mut local_verts[1..vc] {
+            g = g
+                .checked_add(1)
+                .and_then(|v| v.checked_add(gaps[gap_idx]))
+                .ok_or("idx meshlet gap overflow")?;
+            gap_idx += 1;
+            if g > max_val {
+                return Err("idx range");
+            }
+            *dst = g;
+        }
+
+        let mut branch_edges = [(0u8, 0u8); BRANCH_SLOTS];
+        let mut bhead = 0usize;
+        let mut has_prev = false;
+        let mut p0 = 0u8;
+        let mut p1 = 0u8;
+        let mut p2 = 0u8;
+        let mut last_side = false;
+
+        let m_cmds = &cmds[cmd_idx..cmd_idx + tc];
+        cmd_idx += tc;
+
+        for &cmd in m_cmds {
+            match cmd {
+                0..=5 => {
+                    if !has_prev {
+                        return Err("idx meshlet strip");
+                    }
+                    let is_flip = cmd < 3;
+                    let sub = if is_flip { cmd } else { cmd - 3 };
+                    let chosen_side = if is_flip { !last_side } else { last_side };
+                    let (e0, e1, pred, unused) = if chosen_side {
+                        (p0, p2, p0, (p2, p1))
+                    } else {
+                        (p2, p1, p1, (p0, p2))
+                    };
+                    let v = match sub {
+                        0 => (pred + 1) & 63,
+                        1 => pred.wrapping_sub(1) & 63,
+                        _ => {
+                            let d = *local_deltas
+                                .get(delta_idx)
+                                .ok_or("idx meshlet delta eof")?;
+                            delta_idx += 1;
+                            pred.wrapping_add(d) & 63
+                        }
+                    };
+                    if v >= vc_u8 {
+                        return Err("idx meshlet vert");
+                    }
+                    branch_edges[bhead & (BRANCH_SLOTS - 1)] = unused;
+                    bhead += 1;
+                    p0 = e0;
+                    p1 = e1;
+                    p2 = v;
+                    last_side = chosen_side;
+                }
+                6..=13 => {
+                    let s = usize::from(cmd - 6);
+                    if s >= bhead.min(BRANCH_SLOTS) {
+                        return Err("idx meshlet branch");
+                    }
+                    let (e0, e1) = branch_edges[(bhead - 1 - s) & (BRANCH_SLOTS - 1)];
+                    let d = *local_deltas
+                        .get(delta_idx)
+                        .ok_or("idx meshlet delta eof")?;
+                    delta_idx += 1;
+                    let v = e0.wrapping_add(d) & 63;
+                    if v >= vc_u8 {
+                        return Err("idx meshlet vert");
+                    }
+                    p0 = e0;
+                    p1 = e1;
+                    p2 = v;
+                    last_side = false;
+                    has_prev = true;
+                }
+                CMD_RESTART => {
+                    let Some(&[a, db, dc]) = local_deltas.get(delta_idx..delta_idx + 3) else {
+                        return Err("idx meshlet delta eof");
+                    };
+                    delta_idx += 3;
+                    let b = a.wrapping_add(db) & 63;
+                    let c = a.wrapping_add(dc) & 63;
+                    if a >= vc_u8 || b >= vc_u8 || c >= vc_u8 {
+                        return Err("idx meshlet vert");
+                    }
+                    branch_edges[bhead & (BRANCH_SLOTS - 1)] = (b, a);
+                    bhead += 1;
+                    p0 = a;
+                    p1 = b;
+                    p2 = c;
+                    last_side = false;
+                    has_prev = true;
+                }
+                _ => return Err("idx meshlet cmd"),
+            }
+
+            let ga = local_verts[(p0 & 63) as usize];
+            let gb = local_verts[(p1 & 63) as usize];
+            let gc = local_verts[(p2 & 63) as usize];
+            if let Some(rdst) = raw_tris.next() {
+                F::write_tri(rdst, ga, gb, gc);
+            }
+            if NEED_U32 {
+                if let Some(idst) = idx_tris.next() {
+                    idst[0] = ga;
+                    idst[1] = gb;
+                    idst[2] = gc;
+                }
+            }
+        }
+    }
+
+    if delta_idx != local_deltas.len() || gap_idx != gaps.len() || cmd_idx != ntris {
+        return Err("idx unused");
+    }
+
+    Ok((raw, indices))
+}
+
 fn decode_meshlet_strip(
     payload: &[u8],
     comp_type: u32,
     count: usize,
+    vertex_bound: Option<u32>,
+    need_u32: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
-    let max_val = comp_max_val(comp_type)?;
+    let comp_max = comp_max_val(comp_type)?;
     if count == 0 || !count.is_multiple_of(3) {
         return Err("idx meshlet count");
     }
-    let raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
+    let _raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
     let ntris = count / 3;
 
     let mut pos = 0usize;
@@ -1436,147 +1803,75 @@ fn decode_meshlet_strip(
     if pos != payload.len() {
         return Err("idx trailing");
     }
-
-    let mut indices = Vec::with_capacity(count.min(PREALLOC_CAP));
-    let mut raw = Vec::with_capacity(raw_bytes_len.min(1 << 20));
-    let mut local_verts = [0u32; MAX_MESHLET_VERTS];
-    let mut prev_base = 0u32;
-    let mut gap_idx = 0usize;
-    let mut cmd_idx = 0usize;
-    let mut delta_idx = 0usize;
-
-    let read_delta = |delta_idx: &mut usize| -> Result<u8, &'static str> {
-        let i = *delta_idx;
-        if i >= delta_count {
-            return Err("idx meshlet delta eof");
-        }
-        *delta_idx = i + 1;
-        let d = local_deltas[i];
-        if d >= 64 {
-            return Err("idx meshlet delta");
-        }
-        Ok(d)
-    };
-
-    for m in 0..num_meshlets {
-        let vc = usize::from(vcounts[m]);
-        let tc = usize::from(tcounts[m]);
-
-        let base = prev_base.wrapping_add(unzigzag_u32(bases[m]) as u32);
-        if base > max_val {
-            return Err("idx range");
-        }
-        prev_base = base;
-        let mut g = base;
-        local_verts[0] = g;
-        for dst in &mut local_verts[1..vc] {
-            g = g
-                .checked_add(1)
-                .and_then(|v| v.checked_add(gaps[gap_idx]))
-                .ok_or("idx meshlet gap overflow")?;
-            gap_idx += 1;
-            if g > max_val {
-                return Err("idx range");
-            }
-            *dst = g;
-        }
-
-        let mut branch_edges = [(0u8, 0u8); BRANCH_SLOTS];
-        let mut bhead = 0usize;
-        let mut has_prev = false;
-        let mut p0 = 0u8;
-        let mut p1 = 0u8;
-        let mut p2 = 0u8;
-        let mut last_side = false;
-
-        for _ in 0..tc {
-            let cmd = cmds[cmd_idx];
-            cmd_idx += 1;
-            match cmd {
-                0..=5 => {
-                    if !has_prev {
-                        return Err("idx meshlet strip");
-                    }
-                    let is_flip = cmd < 3;
-                    let sub = if is_flip { cmd } else { cmd - 3 };
-                    let chosen_side = if is_flip { !last_side } else { last_side };
-                    let (e0, e1, pred, unused) = if chosen_side {
-                        (p0, p2, p0, (p2, p1))
-                    } else {
-                        (p2, p1, p1, (p0, p2))
-                    };
-                    let v = match sub {
-                        0 => (pred + 1) & 63,
-                        1 => pred.wrapping_sub(1) & 63,
-                        _ => {
-                            let d = read_delta(&mut delta_idx)?;
-                            pred.wrapping_add(d) & 63
-                        }
-                    };
-                    if usize::from(v) >= vc {
-                        return Err("idx meshlet vert");
-                    }
-                    branch_edges[bhead & (BRANCH_SLOTS - 1)] = unused;
-                    bhead += 1;
-                    p0 = e0;
-                    p1 = e1;
-                    p2 = v;
-                    last_side = chosen_side;
-                }
-                6..=13 => {
-                    let s = usize::from(cmd - 6);
-                    if s >= bhead.min(BRANCH_SLOTS) {
-                        return Err("idx meshlet branch");
-                    }
-                    let (e0, e1) = branch_edges[(bhead - 1 - s) & (BRANCH_SLOTS - 1)];
-                    let d = read_delta(&mut delta_idx)?;
-                    let v = e0.wrapping_add(d) & 63;
-                    if usize::from(v) >= vc {
-                        return Err("idx meshlet vert");
-                    }
-                    p0 = e0;
-                    p1 = e1;
-                    p2 = v;
-                    last_side = false;
-                    has_prev = true;
-                }
-                CMD_RESTART => {
-                    let a = read_delta(&mut delta_idx)?;
-                    let db = read_delta(&mut delta_idx)?;
-                    let dc = read_delta(&mut delta_idx)?;
-                    let b = a.wrapping_add(db) & 63;
-                    let c = a.wrapping_add(dc) & 63;
-                    if usize::from(a) >= vc || usize::from(b) >= vc || usize::from(c) >= vc {
-                        return Err("idx meshlet vert");
-                    }
-                    branch_edges[bhead & (BRANCH_SLOTS - 1)] = (b, a);
-                    bhead += 1;
-                    p0 = a;
-                    p1 = b;
-                    p2 = c;
-                    last_side = false;
-                    has_prev = true;
-                }
-                _ => return Err("idx meshlet cmd"),
-            }
-
-            let ga = local_verts[p0 as usize];
-            let gb = local_verts[p1 as usize];
-            let gc = local_verts[p2 as usize];
-            indices.push(ga);
-            indices.push(gb);
-            indices.push(gc);
-            push_raw_index(&mut raw, comp_type, ga);
-            push_raw_index(&mut raw, comp_type, gb);
-            push_raw_index(&mut raw, comp_type, gc);
-        }
+    if local_deltas.iter().any(|&d| d >= 64) {
+        return Err("idx meshlet delta");
     }
 
-    if delta_idx != delta_count || gap_idx != gap_count || cmd_idx != ntris {
-        return Err("idx unused");
-    }
+    let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
 
-    Ok((raw, indices))
+    match (comp_type, need_u32) {
+        (COMP_U8, false) => decode_meshlet_strip_loop::<FmtU8, false>(
+            vcounts,
+            tcounts,
+            &bases,
+            &gaps,
+            cmds,
+            local_deltas,
+            max_val,
+            ntris,
+        ),
+        (COMP_U8, true) => decode_meshlet_strip_loop::<FmtU8, true>(
+            vcounts,
+            tcounts,
+            &bases,
+            &gaps,
+            cmds,
+            local_deltas,
+            max_val,
+            ntris,
+        ),
+        (COMP_U16, false) => decode_meshlet_strip_loop::<FmtU16, false>(
+            vcounts,
+            tcounts,
+            &bases,
+            &gaps,
+            cmds,
+            local_deltas,
+            max_val,
+            ntris,
+        ),
+        (COMP_U16, true) => decode_meshlet_strip_loop::<FmtU16, true>(
+            vcounts,
+            tcounts,
+            &bases,
+            &gaps,
+            cmds,
+            local_deltas,
+            max_val,
+            ntris,
+        ),
+        (COMP_U32, false) => decode_meshlet_strip_loop::<FmtU32, false>(
+            vcounts,
+            tcounts,
+            &bases,
+            &gaps,
+            cmds,
+            local_deltas,
+            max_val,
+            ntris,
+        ),
+        (COMP_U32, true) => decode_meshlet_strip_loop::<FmtU32, true>(
+            vcounts,
+            tcounts,
+            &bases,
+            &gaps,
+            cmds,
+            local_deltas,
+            max_val,
+            ntris,
+        ),
+        _ => Err("idx comp_type"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,13 +1909,27 @@ pub fn encode_indices_with_options(
             IndexMode::Auto => {
                 let fifo = encode_fifo_hwm(&indices, recoil);
                 let delta = encode_delta(&indices, recoil);
-                let (meshlet, emitted) = encode_meshlet_strip(&indices, recoil);
-                if meshlet.len() <= fifo.len() && meshlet.len() <= delta.len() {
-                    Ok((IDX_MESHLET_STRIP, meshlet, emitted))
-                } else if fifo.len() <= delta.len() {
-                    Ok((IDX_FIFO_HWM, fifo, indices))
+                let best_fast_len = fifo.len().min(delta.len());
+                let ntris = indices.len() / 3;
+                // Skip full meshlet strip partitioning when a fast stream is already
+                // smaller than the 31-byte minimum meshlet framing or <= 0.35 B/tri.
+                let skip_meshlet =
+                    best_fast_len < 31 || (best_fast_len as u64) * 20 <= (ntris as u64) * 7;
+                if skip_meshlet {
+                    if fifo.len() <= delta.len() {
+                        Ok((IDX_FIFO_HWM, fifo, indices))
+                    } else {
+                        Ok((IDX_DELTA, delta, indices))
+                    }
                 } else {
-                    Ok((IDX_DELTA, delta, indices))
+                    let (meshlet, emitted) = encode_meshlet_strip(&indices, recoil);
+                    if meshlet.len() <= fifo.len() && meshlet.len() <= delta.len() {
+                        Ok((IDX_MESHLET_STRIP, meshlet, emitted))
+                    } else if fifo.len() <= delta.len() {
+                        Ok((IDX_FIFO_HWM, fifo, indices))
+                    } else {
+                        Ok((IDX_DELTA, delta, indices))
+                    }
                 }
             }
         }
@@ -1647,12 +1956,13 @@ pub fn encode_indices(
     Ok((codec, payload))
 }
 
-/// Decode an encoded index payload back into both raw glTF bytes and `Vec<u32>`.
-pub fn decode_indices(
+fn decode_indices_inner(
     codec: u8,
     payload: &[u8],
     comp_type: u32,
     count: u32,
+    vertex_bound: Option<u32>,
+    need_u32: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let count_usize = count as usize;
     if count_usize > MAX_ELEMS {
@@ -1665,11 +1975,55 @@ pub fn decode_indices(
             }
             Ok((Vec::new(), Vec::new()))
         }
-        IDX_FIFO_HWM => decode_fifo_hwm(payload, comp_type, count_usize),
-        IDX_DELTA => decode_delta(payload, comp_type, count_usize),
-        IDX_MESHLET_STRIP => decode_meshlet_strip(payload, comp_type, count_usize),
+        IDX_FIFO_HWM => decode_fifo_hwm(payload, comp_type, count_usize, vertex_bound, need_u32),
+        IDX_DELTA => decode_delta(payload, comp_type, count_usize, vertex_bound, need_u32),
+        IDX_MESHLET_STRIP => {
+            decode_meshlet_strip(payload, comp_type, count_usize, vertex_bound, need_u32)
+        }
         _ => Err("idx codec"),
     }
+}
+
+/// Decode an encoded index payload into raw glTF bytes and optionally `Vec<u32>`
+/// (returns an empty `Vec<u32>` when `need_u32` is `false`).
+pub fn decode_indices_with_u32(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    count: u32,
+    need_u32: bool,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    decode_indices_inner(codec, payload, comp_type, count, None, need_u32)
+}
+
+/// Decode an encoded index payload while validating every index `< vertex_count`
+/// inside the decode loop, returning an empty `Vec<u32>` when `need_u32` is `false`.
+pub fn decode_indices_bounded(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    count: u32,
+    vertex_count: u32,
+    need_u32: bool,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    decode_indices_inner(
+        codec,
+        payload,
+        comp_type,
+        count,
+        Some(vertex_count),
+        need_u32,
+    )
+}
+
+/// Decode an encoded index payload back into both raw glTF bytes and `Vec<u32>`.
+pub fn decode_indices(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    count: u32,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    decode_indices_with_u32(codec, payload, comp_type, count, true)
 }
 
 #[inline]
@@ -1713,98 +2067,322 @@ fn edge_hash(lo: u32, hi: u32) -> usize {
     (lo.wrapping_mul(0x9E37_79B1) ^ hi.wrapping_mul(0x85EB_CA6B)) as usize & 4095
 }
 
-#[inline(always)]
-fn insert_edge(cache: &mut [(u32, u32, u32)], p: u32, q: u32, opp: u32) {
-    if p != q && opp != p && opp != q {
+trait EdgeCache {
+    fn lookup(&self, lo: u32, hi: u32) -> Option<u32>;
+    fn insert(&mut self, p: u32, q: u32, opp: u32);
+}
+
+struct NoEdgeCache;
+impl EdgeCache for NoEdgeCache {
+    #[inline(always)]
+    fn lookup(&self, _lo: u32, _hi: u32) -> Option<u32> {
+        None
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, _p: u32, _q: u32, _opp: u32) {}
+}
+
+/// Exact open-addressed emulation of the 4096-slot direct-mapped edge cache for
+/// small primitives: keyed by the exact 12-bit `edge_hash(lo, hi) & 4095` slot so
+/// collision evictions stay 100% bit-exact with the full 4096-entry table.
+#[derive(Clone, Copy)]
+struct SmallEdgeEntry {
+    slot_h: u32,
+    lo: u32,
+    hi: u32,
+    opp: u32,
+}
+
+const EMPTY_SMALL_EDGE: SmallEdgeEntry = SmallEdgeEntry {
+    slot_h: u32::MAX,
+    lo: 0,
+    hi: 0,
+    opp: 0,
+};
+
+struct SmallEdgeCache<'a> {
+    table: &'a mut [SmallEdgeEntry],
+}
+
+impl EdgeCache for SmallEdgeCache<'_> {
+    #[inline(always)]
+    fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
+        let h = edge_hash(lo, hi) as u32;
+        let mask = self.table.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let e = self.table[idx];
+            if e.slot_h == h {
+                return if e.lo == lo && e.hi == hi {
+                    Some(e.opp)
+                } else {
+                    None
+                };
+            }
+            if e.slot_h == u32::MAX {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, p: u32, q: u32, opp: u32) {
+        if p == q || opp == p || opp == q {
+            return;
+        }
         let (lo, hi) = if p < q { (p, q) } else { (q, p) };
-        cache[edge_hash(lo, hi)] = (lo, hi, opp);
+        let h = edge_hash(lo, hi) as u32;
+        let mask = self.table.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let sh = self.table[idx].slot_h;
+            if sh == h || sh == u32::MAX {
+                self.table[idx] = SmallEdgeEntry {
+                    slot_h: h,
+                    lo,
+                    hi,
+                    opp,
+                };
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 }
 
-/// Build a deterministic $O(T + V)$ spatial prediction plan over indexed triangles (`mode == 4`).
+struct FullEdgeCache {
+    table: Vec<(u32, u32, u32)>,
+}
+
+impl FullEdgeCache {
+    fn new() -> Self {
+        Self {
+            table: vec![(u32::MAX, u32::MAX, u32::MAX); 4096],
+        }
+    }
+}
+
+impl EdgeCache for FullEdgeCache {
+    #[inline(always)]
+    fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
+        let (clo, chi, copp) = self.table[edge_hash(lo, hi)];
+        if clo == lo && chi == hi {
+            Some(copp)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, p: u32, q: u32, opp: u32) {
+        if p != q && opp != p && opp != q {
+            let (lo, hi) = if p < q { (p, q) } else { (q, p) };
+            self.table[edge_hash(lo, hi)] = (lo, hi, opp);
+        }
+    }
+}
+
+#[inline(always)]
+fn para_or_mid<C: EdgeCache>(cache: &C, u: u32, v: u32, w: u32) -> PredOp {
+    if u != v {
+        let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+        if let Some(opp) = cache.lookup(lo, hi) {
+            return PredOp {
+                dst: w,
+                kind: 3,
+                a: u,
+                b: v,
+                c: opp,
+            };
+        }
+    }
+    PredOp {
+        dst: w,
+        kind: 2,
+        a: u,
+        b: v,
+        c: 0,
+    }
+}
+
+fn build_pred_plan_with_cache<C: EdgeCache>(
+    indices: &[u32],
+    v_count: usize,
+    cache: &mut C,
+) -> PredPlan {
+    let mut seen = vec![false; v_count];
+    let mut ops = Vec::with_capacity(v_count);
+
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (tri[0], tri[1], tri[2]);
+        let (au, bu, cu) = (a as usize, b as usize, c as usize);
+
+        // (u = a, v = b, w = c)
+        if !seen[cu] {
+            let su = seen[au];
+            let sv = seen[bu];
+            let op = if su && sv {
+                para_or_mid(cache, a, b, c)
+            } else if su {
+                PredOp {
+                    dst: c,
+                    kind: 1,
+                    a,
+                    b: 0,
+                    c: 0,
+                }
+            } else if sv {
+                PredOp {
+                    dst: c,
+                    kind: 1,
+                    a: b,
+                    b: 0,
+                    c: 0,
+                }
+            } else {
+                PredOp {
+                    dst: c,
+                    kind: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                }
+            };
+            seen[cu] = true;
+            ops.push(op);
+        }
+
+        // (u = b, v = c, w = a): seen[cu] is guaranteed true.
+        if !seen[au] {
+            let op = if seen[bu] {
+                para_or_mid(cache, b, c, a)
+            } else {
+                PredOp {
+                    dst: a,
+                    kind: 1,
+                    a: c,
+                    b: 0,
+                    c: 0,
+                }
+            };
+            seen[au] = true;
+            ops.push(op);
+        }
+
+        // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
+        if !seen[bu] {
+            let op = para_or_mid(cache, c, a, b);
+            seen[bu] = true;
+            ops.push(op);
+        }
+
+        if ops.len() == v_count {
+            return PredPlan { ops };
+        }
+
+        cache.insert(a, b, c);
+        cache.insert(b, c, a);
+        cache.insert(c, a, b);
+    }
+
+    for (v, &was_seen) in seen.iter().enumerate() {
+        if !was_seen {
+            ops.push(PredOp {
+                dst: v as u32,
+                kind: 0,
+                a: 0,
+                b: 0,
+                c: 0,
+            });
+        }
+    }
+
+    PredPlan { ops }
+}
+
+/// Build a fast neighbor-only spatial prediction plan over indexed triangles (`mode == 4`).
 ///
-/// Returns `None` if `vertex_count == 0`, `indices` is empty or not a multiple of 3,
-/// `vertex_count > MAX_ELEMS`, or any index is `>= vertex_count`.
-pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
+/// Produces bit-exact `(dst, kind >= 1, a)` matching [`build_pred_plan`] without allocating
+/// or hashing the parallelogram edge cache, suitable for `OCT_PRED_NEIGHBOR`,
+/// `ATTR_QUANT16_PALETTE`, and `ATTR_INT_DELTA`.
+pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     let v_count = vertex_count as usize;
     if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
     {
         return None;
     }
-    for &idx in indices {
-        if idx >= vertex_count {
-            return None;
-        }
+    if indices.iter().any(|&idx| idx >= vertex_count) {
+        return None;
     }
 
     let mut seen = vec![false; v_count];
     let mut ops = Vec::with_capacity(v_count);
-    let mut edge_cache = vec![(u32::MAX, u32::MAX, u32::MAX); 4096];
 
     for tri in indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
-        for (u, v, w) in [(a, b, c), (b, c, a), (c, a, b)] {
-            if !seen[w as usize] {
-                let su = seen[u as usize];
-                let sv = seen[v as usize];
-                let op = if su && sv {
-                    let mut para = None;
-                    if u != v {
-                        let (lo, hi) = if u < v { (u, v) } else { (v, u) };
-                        let (clo, chi, copp) = edge_cache[edge_hash(lo, hi)];
-                        if clo == lo && chi == hi && copp < vertex_count && seen[copp as usize] {
-                            para = Some(copp);
-                        }
-                    }
-                    if let Some(opp) = para {
-                        PredOp {
-                            dst: w,
-                            kind: 3,
-                            a: u,
-                            b: v,
-                            c: opp,
-                        }
-                    } else {
-                        PredOp {
-                            dst: w,
-                            kind: 2,
-                            a: u,
-                            b: v,
-                            c: 0,
-                        }
-                    }
-                } else if su {
-                    PredOp {
-                        dst: w,
-                        kind: 1,
-                        a: u,
-                        b: 0,
-                        c: 0,
-                    }
-                } else if sv {
-                    PredOp {
-                        dst: w,
-                        kind: 1,
-                        a: v,
-                        b: 0,
-                        c: 0,
-                    }
-                } else {
-                    PredOp {
-                        dst: w,
-                        kind: 0,
-                        a: 0,
-                        b: 0,
-                        c: 0,
-                    }
-                };
-                seen[w as usize] = true;
-                ops.push(op);
-            }
+        let (au, bu, cu) = (a as usize, b as usize, c as usize);
+
+        // (u = a, v = b, w = c)
+        if !seen[cu] {
+            let op = if seen[au] {
+                PredOp {
+                    dst: c,
+                    kind: 1,
+                    a,
+                    b: 0,
+                    c: 0,
+                }
+            } else if seen[bu] {
+                PredOp {
+                    dst: c,
+                    kind: 1,
+                    a: b,
+                    b: 0,
+                    c: 0,
+                }
+            } else {
+                PredOp {
+                    dst: c,
+                    kind: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                }
+            };
+            seen[cu] = true;
+            ops.push(op);
         }
-        insert_edge(&mut edge_cache, a, b, c);
-        insert_edge(&mut edge_cache, b, c, a);
-        insert_edge(&mut edge_cache, c, a, b);
+
+        // (u = b, v = c, w = a): seen[cu] is guaranteed true.
+        if !seen[au] {
+            let pred_a = if seen[bu] { b } else { c };
+            seen[au] = true;
+            ops.push(PredOp {
+                dst: a,
+                kind: 1,
+                a: pred_a,
+                b: 0,
+                c: 0,
+            });
+        }
+
+        // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
+        if !seen[bu] {
+            seen[bu] = true;
+            ops.push(PredOp {
+                dst: b,
+                kind: 1,
+                a: c,
+                b: 0,
+                c: 0,
+            });
+        }
+
+        if ops.len() == v_count {
+            return Some(PredPlan { ops });
+        }
     }
 
     for (v, &was_seen) in seen.iter().enumerate() {
@@ -1820,6 +2398,48 @@ pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     }
 
     Some(PredPlan { ops })
+}
+
+/// Build a deterministic $O(T + V)$ spatial prediction plan over indexed triangles (`mode == 4`).
+///
+/// Returns `None` if `vertex_count == 0`, `indices` is empty or not a multiple of 3,
+/// `vertex_count > MAX_ELEMS`, or any index is `>= vertex_count`.
+pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
+    let v_count = vertex_count as usize;
+    if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
+    {
+        return None;
+    }
+    if indices.iter().any(|&idx| idx >= vertex_count) {
+        return None;
+    }
+
+    let ntris = indices.len() / 3;
+    let plan = if ntris == 1 {
+        let mut cache = NoEdgeCache;
+        build_pred_plan_with_cache(indices, v_count, &mut cache)
+    } else if ntris <= 5 {
+        let mut buf = [EMPTY_SMALL_EDGE; 32];
+        let mut cache = SmallEdgeCache { table: &mut buf };
+        build_pred_plan_with_cache(indices, v_count, &mut cache)
+    } else if ntris <= 21 {
+        let mut buf = [EMPTY_SMALL_EDGE; 128];
+        let mut cache = SmallEdgeCache { table: &mut buf };
+        build_pred_plan_with_cache(indices, v_count, &mut cache)
+    } else if ntris <= 42 {
+        let mut buf = [EMPTY_SMALL_EDGE; 256];
+        let mut cache = SmallEdgeCache { table: &mut buf };
+        build_pred_plan_with_cache(indices, v_count, &mut cache)
+    } else if ntris <= 170 {
+        let mut buf = vec![EMPTY_SMALL_EDGE; 1024];
+        let mut cache = SmallEdgeCache { table: &mut buf };
+        build_pred_plan_with_cache(indices, v_count, &mut cache)
+    } else {
+        let mut cache = FullEdgeCache::new();
+        build_pred_plan_with_cache(indices, v_count, &mut cache)
+    };
+
+    Some(plan)
 }
 
 #[cfg(test)]
@@ -2424,5 +3044,177 @@ mod tests {
         assert!(build_pred_plan(&[0, 1], 8).is_none());
         assert!(build_pred_plan(&[], 8).is_none());
         assert!(build_pred_plan(&[0, 1, 2], 0).is_none());
+        assert!(build_pred_plan_neighbor(&[0, 1, 8], 8).is_none());
+        assert!(build_pred_plan_neighbor(&[0, 1], 8).is_none());
+        assert!(build_pred_plan_neighbor(&[], 8).is_none());
+        assert!(build_pred_plan_neighbor(&[0, 1, 2], 0).is_none());
+    }
+
+    #[test]
+    fn pred_plan_neighbor_and_tiered_cache_exact_parity() {
+        fn ref_build_pred_plan(indices: &[u32], vertex_count: u32) -> PredPlan {
+            let v_count = vertex_count as usize;
+            let mut seen = vec![false; v_count];
+            let mut ops = Vec::with_capacity(v_count);
+            let mut edge_cache = vec![(u32::MAX, u32::MAX, u32::MAX); 4096];
+
+            for tri in indices.chunks_exact(3) {
+                let (a, b, c) = (tri[0], tri[1], tri[2]);
+                for (u, v, w) in [(a, b, c), (b, c, a), (c, a, b)] {
+                    if !seen[w as usize] {
+                        let su = seen[u as usize];
+                        let sv = seen[v as usize];
+                        let op = if su && sv {
+                            let mut para = None;
+                            if u != v {
+                                let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+                                let (clo, chi, copp) = edge_cache[edge_hash(lo, hi)];
+                                if clo == lo && chi == hi && copp < vertex_count && seen[copp as usize] {
+                                    para = Some(copp);
+                                }
+                            }
+                            if let Some(opp) = para {
+                                PredOp { dst: w, kind: 3, a: u, b: v, c: opp }
+                            } else {
+                                PredOp { dst: w, kind: 2, a: u, b: v, c: 0 }
+                            }
+                        } else if su {
+                            PredOp { dst: w, kind: 1, a: u, b: 0, c: 0 }
+                        } else if sv {
+                            PredOp { dst: w, kind: 1, a: v, b: 0, c: 0 }
+                        } else {
+                            PredOp { dst: w, kind: 0, a: 0, b: 0, c: 0 }
+                        };
+                        seen[w as usize] = true;
+                        ops.push(op);
+                    }
+                }
+                for (p, q, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
+                    if p != q && opp != p && opp != q {
+                        let (lo, hi) = if p < q { (p, q) } else { (q, p) };
+                        edge_cache[edge_hash(lo, hi)] = (lo, hi, opp);
+                    }
+                }
+            }
+            for (v, &was_seen) in seen.iter().enumerate() {
+                if !was_seen {
+                    ops.push(PredOp { dst: v as u32, kind: 0, a: 0, b: 0, c: 0 });
+                }
+            }
+            PredPlan { ops }
+        }
+
+        let assert_plans = |indices: &[u32], vcount: u32| {
+            let expected = ref_build_pred_plan(indices, vcount);
+            let actual = build_pred_plan(indices, vcount).unwrap();
+            assert_eq!(actual, expected);
+
+            let nbr = build_pred_plan_neighbor(indices, vcount).unwrap();
+            assert_eq!(nbr.ops.len(), expected.ops.len());
+            for (n, e) in nbr.ops.iter().zip(expected.ops.iter()) {
+                assert_eq!(n.dst, e.dst);
+                assert_eq!(n.kind >= 1, e.kind >= 1);
+                if e.kind >= 1 {
+                    assert_eq!(n.a, e.a);
+                }
+            }
+        };
+
+        // Sweep every tiered edge_cache boundary (1, 2, 5, 6, 21, 22, 42, 43, 85, 170, 171, 300).
+        let big_grid = make_grid_tris(20, 20); // 800 tris, 441 verts
+        for ntris in [1usize, 2, 5, 6, 21, 22, 42, 43, 85, 170, 171, 300] {
+            assert_plans(&big_grid[..ntris * 3], 441);
+        }
+
+        // Degenerate, duplicate, non-manifold, and unreferenced vertices.
+        let tricky = vec![
+            0, 1, 2, 2, 1, 3, 4, 4, 5, 6, 6, 6, 0, 1, 7, 7, 0, 8, 9, 10, 9,
+        ];
+        assert_plans(&tricky, 14);
+
+        // Explicit 12-bit edge_hash collision inside the smallest (ntris <= 5) stack cache:
+        // find a distinct edge (p, q) whose edge_hash(p, q) == edge_hash(0, 1).
+        let target_h = edge_hash(0, 1);
+        let mut coll = None;
+        'outer: for p in 4u32..500 {
+            for q in (p + 1)..500 {
+                if edge_hash(p, q) == target_h {
+                    coll = Some((p, q));
+                    break 'outer;
+                }
+            }
+        }
+        let (cp, cq) = coll.expect("12-bit hash collision exists");
+        let vcount = cq + 3;
+        // Tri 0 inserts edge (0, 1) -> opp 2; Tri 1 inserts colliding (cp, cq) -> evicts (0, 1);
+        // Tri 2 queries (0, 1) for new vertex 3 and must fall back to kind=2 (not kind=3).
+        let coll_tris = vec![0, 1, 2, cp, cq, cq + 1, 1, 0, 3];
+        assert_plans(&coll_tris, vcount);
+    }
+
+    #[test]
+    fn decode_indices_with_u32_and_bounded_all_codecs_and_types() {
+        let tris_u8 = vec![0u8, 1, 2, 2, 1, 3, 3, 1, 4, 4, 2, 0];
+        let tris_u16: Vec<u16> = make_grid_tris(6, 6).into_iter().map(|v| v as u16).collect();
+        let tris_u32 = make_grid_tris(8, 8);
+        let recoil = RecoilConfig::auto();
+
+        let cases: Vec<(u32, Vec<u8>, u32, u32)> = vec![
+            (COMP_U8, tris_u8.clone(), tris_u8.len() as u32, 5),
+            (COMP_U16, pack_u16(&tris_u16), tris_u16.len() as u32, 49),
+            (COMP_U32, pack_u32(&tris_u32), tris_u32.len() as u32, 81),
+        ];
+
+        for (comp_type, raw, count, vcount) in cases {
+            for mode in [IndexMode::FifoOnly, IndexMode::Meshlets] {
+                let (codec, payload, emitted) =
+                    encode_indices_with_options(&raw, comp_type, DRAW_TRIANGLES, mode, recoil)
+                        .unwrap();
+                let (r_full, idx_full) =
+                    decode_indices_with_u32(codec, &payload, comp_type, count, true).unwrap();
+                assert_eq!(idx_full, emitted);
+
+                let (r_no, idx_no) =
+                    decode_indices_with_u32(codec, &payload, comp_type, count, false).unwrap();
+                assert_eq!(r_no, r_full);
+                assert!(idx_no.is_empty());
+
+                let (r_b, idx_b) =
+                    decode_indices_bounded(codec, &payload, comp_type, count, vcount, false)
+                        .unwrap();
+                assert_eq!(r_b, r_full);
+                assert!(idx_b.is_empty());
+
+                assert!(
+                    decode_indices_bounded(codec, &payload, comp_type, count, vcount - 1, false)
+                        .is_err()
+                );
+                assert!(
+                    decode_indices_bounded(codec, &payload, comp_type, count, 0, true).is_err()
+                );
+            }
+
+            // Also check IDX_DELTA via non-triangle draw mode (LINES = 1).
+            let (codec, payload, emitted) =
+                encode_indices_with_options(&raw, comp_type, 1, IndexMode::Auto, recoil).unwrap();
+            assert_eq!(codec, IDX_DELTA);
+            let (r_full, idx_full) =
+                decode_indices_bounded(codec, &payload, comp_type, count, vcount, true).unwrap();
+            assert_eq!(r_full, raw);
+            assert_eq!(idx_full, emitted);
+            let (r_no, idx_no) =
+                decode_indices_bounded(codec, &payload, comp_type, count, vcount, false).unwrap();
+            assert_eq!(r_no, raw);
+            assert!(idx_no.is_empty());
+            assert!(
+                decode_indices_bounded(codec, &payload, comp_type, count, vcount - 1, false)
+                    .is_err()
+            );
+            assert!(decode_indices_bounded(codec, &payload, comp_type, count, 0, false).is_err());
+        }
+
+        // IDX_EMPTY with vertex_count = 0 must succeed.
+        let (re, ie) = decode_indices_bounded(IDX_EMPTY, &[], 0, 0, 0, false).unwrap();
+        assert!(re.is_empty() && ie.is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Rebuild a glTF 2.0 GLB from decoded mesh primitives and optional full scene skeleton.
 
 use crate::codec::DecodedMesh;
-use crate::glb::{comp_type_size, f32s, AttrStream, PrimMesh, SceneSkeleton};
+use crate::glb::{comp_type_size, AttrStream, PrimMesh, SceneSkeleton};
 use crate::json::{parse_json, write_json, Json};
 use alloc::format;
 use alloc::string::String;
@@ -23,8 +23,8 @@ struct Accessor {
     count: u32,
     ty: &'static str,
     normalized: bool,
-    min: Option<Vec<f32>>,
-    max: Option<Vec<f32>>,
+    ncomp: u8,
+    bounds: Option<([f32; 4], [f32; 4])>,
 }
 
 /// Serialize reconstructed primitives (and full scene skeleton when present) into a GLB container.
@@ -55,25 +55,23 @@ fn write_glb_with_scene(
         .and_then(Json::as_arr)
         .ok_or("scene accessors")?
         .len();
-    if root
-        .get("bufferViews")
-        .and_then(Json::as_arr)
-        .is_none()
-    {
-        return Err("scene views");
-    }
+    let extra_bvs: usize = prims
+        .iter()
+        .map(|p| p.attrs.len() + usize::from(p.index_count > 0))
+        .sum();
+    root.get_mut("bufferViews")
+        .and_then(Json::as_arr_mut)
+        .ok_or("scene views")?
+        .reserve(extra_bvs);
 
-    let mut bin = Vec::with_capacity(
-        scene
-            .other_bin
-            .len()
-            .saturating_add(scene.image_bin.len())
-            .saturating_add(16),
-    );
-    bin.extend_from_slice(&scene.other_bin);
-    pad4(&mut bin);
-    bin.extend_from_slice(&scene.image_bin);
-    pad4(&mut bin);
+    // Track exact BIN chunk offsets without building an intermediate `bin` Vec;
+    // bytes are streamed straight into the single pre-sized GLB output buffer below.
+    let mut bin_cursor = align4(scene.other_bin.len())?;
+    bin_cursor = align4(
+        bin_cursor
+            .checked_add(scene.image_bin.len())
+            .ok_or("bin overflow")?,
+    )?;
 
     let mut used_accs = vec![false; acc_count];
 
@@ -99,7 +97,9 @@ fn write_glb_with_scene(
             if attr.bytes.len() != expect {
                 return Err("attr bytes");
             }
-            let bounds = if attr.comp_type == 5126 && attr.count > 0 {
+            // glTF 2.0 requires `min`/`max` on `POSITION` accessors only; remove any stale
+            // bounds on other float attributes without scanning them.
+            let bounds = if attr.comp_type == 5126 && attr.count > 0 && attr.name == "POSITION" {
                 Some(component_bounds(
                     &attr.bytes,
                     attr.ncomp as usize,
@@ -109,7 +109,8 @@ fn write_glb_with_scene(
                 None
             };
 
-            let new_bv = append_scene_bv(&mut root, &mut bin, &attr.bytes, ARRAY_BUFFER)?;
+            let new_bv =
+                append_scene_bv(&mut root, &mut bin_cursor, attr.bytes.len(), ARRAY_BUFFER)?;
             let target_acc = claim_or_clone_accessor(
                 &mut root,
                 &mut used_accs,
@@ -135,8 +136,9 @@ fn write_glb_with_scene(
             }
             acc_obj.remove_key("sparse");
             if let Some((min, max)) = bounds {
-                acc_obj.set_key("min", f32s_to_json_arr(&min));
-                acc_obj.set_key("max", f32s_to_json_arr(&max));
+                let nc = attr.ncomp as usize;
+                acc_obj.set_key("min", f32s_to_json_arr(&min[..nc]));
+                acc_obj.set_key("max", f32s_to_json_arr(&max[..nc]));
             } else if attr.comp_type == 5126 {
                 acc_obj.remove_key("min");
                 acc_obj.remove_key("max");
@@ -154,7 +156,12 @@ fn write_glb_with_scene(
             if prim.indices.len() != expect {
                 return Err("idx bytes");
             }
-            let new_bv = append_scene_bv(&mut root, &mut bin, &prim.indices, ELEMENT_ARRAY_BUFFER)?;
+            let new_bv = append_scene_bv(
+                &mut root,
+                &mut bin_cursor,
+                prim.indices.len(),
+                ELEMENT_ARRAY_BUFFER,
+            )?;
             let target_acc = claim_or_clone_accessor(
                 &mut root,
                 &mut used_accs,
@@ -179,22 +186,46 @@ fn write_glb_with_scene(
         }
     }
 
+    let bin_len = bin_cursor;
     let buffers = root
         .get_mut("buffers")
         .and_then(Json::as_arr_mut)
         .ok_or("scene buffers")?;
     if let Some(buf0) = buffers.first_mut() {
-        buf0.set_key("byteLength", Json::Num(bin.len() as f64));
+        buf0.set_key("byteLength", Json::Num(bin_len as f64));
     } else {
         buffers.push(Json::Obj(vec![(
             String::from("byteLength"),
-            Json::Num(bin.len() as f64),
+            Json::Num(bin_len as f64),
         )]));
     }
 
-    let mut json_str = String::new();
+    let mut json_str = String::with_capacity(
+        scene
+            .template_json
+            .len()
+            .saturating_add(extra_bvs.saturating_mul(72)),
+    );
     write_json(&root, &mut json_str);
-    Ok(wrap_glb(json_str.as_bytes(), &bin))
+
+    let (mut out, expected_total) = start_glb_buffer(json_str.as_bytes(), bin_len)?;
+    out.extend_from_slice(&scene.other_bin);
+    pad4(&mut out);
+    out.extend_from_slice(&scene.image_bin);
+    pad4(&mut out);
+    for prim in prims {
+        for attr in &prim.attrs {
+            pad4(&mut out);
+            out.extend_from_slice(&attr.bytes);
+        }
+        if prim.index_count > 0 {
+            pad4(&mut out);
+            out.extend_from_slice(&prim.indices);
+        }
+    }
+    pad4(&mut out);
+    debug_assert_eq!(out.len(), expected_total);
+    Ok(out)
 }
 
 fn collect_prim_locs(root: &Json) -> Result<Vec<(usize, usize)>, &'static str> {
@@ -217,13 +248,13 @@ fn collect_prim_locs(root: &Json) -> Result<Vec<(usize, usize)>, &'static str> {
 
 fn append_scene_bv(
     root: &mut Json,
-    bin: &mut Vec<u8>,
-    bytes: &[u8],
+    bin_cursor: &mut usize,
+    byte_len: usize,
     target: u32,
 ) -> Result<usize, &'static str> {
-    pad4(bin);
-    let offset = bin.len();
-    bin.extend_from_slice(bytes);
+    *bin_cursor = align4(*bin_cursor)?;
+    let offset = *bin_cursor;
+    *bin_cursor = bin_cursor.checked_add(byte_len).ok_or("bin overflow")?;
     let bvs = root
         .get_mut("bufferViews")
         .and_then(Json::as_arr_mut)
@@ -232,7 +263,7 @@ fn append_scene_bv(
     bvs.push(Json::Obj(vec![
         (String::from("buffer"), Json::Num(0.0)),
         (String::from("byteOffset"), Json::Num(offset as f64)),
-        (String::from("byteLength"), Json::Num(bytes.len() as f64)),
+        (String::from("byteLength"), Json::Num(byte_len as f64)),
         (String::from("target"), Json::Num(target as f64)),
     ]));
     Ok(idx)
@@ -289,27 +320,45 @@ fn f32s_to_json_arr(vals: &[f32]) -> Json {
 }
 
 fn write_glb_minimal(prims: &[PrimMesh]) -> Result<Vec<u8>, &'static str> {
-    let mut bin = Vec::new();
-    let mut views = Vec::new();
-    let mut accessors = Vec::new();
-    let mut prims_json = Vec::new();
+    let mut bin_cursor = 0usize;
+    let total_views: usize = prims
+        .iter()
+        .map(|p| p.attrs.len() + usize::from(p.index_count > 0))
+        .sum();
+    let mut views = Vec::with_capacity(total_views);
+    let mut accessors = Vec::with_capacity(total_views);
+    let mut prims_json = Vec::with_capacity(prims.len());
 
     for prim in prims {
         prims_json.push(write_primitive_minimal(
             prim,
-            &mut bin,
+            &mut bin_cursor,
             &mut views,
             &mut accessors,
         )?);
     }
 
-    let json = assemble_json(&prims_json, &views, &accessors, bin.len());
-    Ok(wrap_glb(json.as_bytes(), &bin))
+    let bin_len = bin_cursor;
+    let json = assemble_json(&prims_json, &views, &accessors, bin_len);
+    let (mut out, expected_total) = start_glb_buffer(json.as_bytes(), bin_len)?;
+    for prim in prims {
+        for attr in &prim.attrs {
+            pad4(&mut out);
+            out.extend_from_slice(&attr.bytes);
+        }
+        if prim.index_count > 0 {
+            pad4(&mut out);
+            out.extend_from_slice(&prim.indices);
+        }
+    }
+    pad4(&mut out);
+    debug_assert_eq!(out.len(), expected_total);
+    Ok(out)
 }
 
 fn write_primitive_minimal(
     prim: &PrimMesh,
-    bin: &mut Vec<u8>,
+    bin_cursor: &mut usize,
     views: &mut Vec<View>,
     accessors: &mut Vec<Accessor>,
 ) -> Result<String, &'static str> {
@@ -324,7 +373,7 @@ fn write_primitive_minimal(
         if i > 0 {
             attr_json.push(',');
         }
-        let acc = push_attr(attr, bin, views, accessors)?;
+        let acc = push_attr(attr, bin_cursor, views, accessors)?;
         attr_json.push('"');
         attr_json.push_str(&escape_json(&attr.name));
         attr_json.push_str("\":");
@@ -342,7 +391,7 @@ fn write_primitive_minimal(
         ));
     }
 
-    let idx_acc = push_indices(prim, bin, views, accessors)?;
+    let idx_acc = push_indices(prim, bin_cursor, views, accessors)?;
     Ok(format!(
         "{{\"attributes\":{attr_json},\"indices\":{idx_acc},\"mode\":{}}}",
         prim.mode
@@ -370,7 +419,7 @@ fn index_width(comp_type: u32) -> Result<usize, &'static str> {
 
 fn push_attr(
     attr: &AttrStream,
-    bin: &mut Vec<u8>,
+    bin_cursor: &mut usize,
     views: &mut Vec<View>,
     accessors: &mut Vec<Accessor>,
 ) -> Result<usize, &'static str> {
@@ -383,13 +432,16 @@ fn push_attr(
     if attr.bytes.len() != expect {
         return Err("attr bytes");
     }
-    let (min, max) = if attr.comp_type == 5126 && attr.count > 0 {
-        let (lo, hi) = component_bounds(&attr.bytes, attr.ncomp as usize, attr.count as usize)?;
-        (Some(lo), Some(hi))
+    let bounds = if attr.comp_type == 5126 && attr.count > 0 && attr.name == "POSITION" {
+        Some(component_bounds(
+            &attr.bytes,
+            attr.ncomp as usize,
+            attr.count as usize,
+        )?)
     } else {
-        (None, None)
+        None
     };
-    let view = append_view(bin, &attr.bytes, ARRAY_BUFFER, views);
+    let view = append_view(bin_cursor, attr.bytes.len(), ARRAY_BUFFER, views)?;
     let acc = accessors.len();
     accessors.push(Accessor {
         view,
@@ -397,15 +449,15 @@ fn push_attr(
         count: attr.count,
         ty,
         normalized: attr.normalized,
-        min,
-        max,
+        ncomp: attr.ncomp,
+        bounds,
     });
     Ok(acc)
 }
 
 fn push_indices(
     prim: &PrimMesh,
-    bin: &mut Vec<u8>,
+    bin_cursor: &mut usize,
     views: &mut Vec<View>,
     accessors: &mut Vec<Accessor>,
 ) -> Result<usize, &'static str> {
@@ -416,7 +468,7 @@ fn push_indices(
     if prim.indices.len() != expect {
         return Err("idx bytes");
     }
-    let view = append_view(bin, &prim.indices, ELEMENT_ARRAY_BUFFER, views);
+    let view = append_view(bin_cursor, prim.indices.len(), ELEMENT_ARRAY_BUFFER, views)?;
     let acc = accessors.len();
     accessors.push(Accessor {
         view,
@@ -424,55 +476,139 @@ fn push_indices(
         count: prim.index_count,
         ty: "SCALAR",
         normalized: false,
-        min: None,
-        max: None,
+        ncomp: 1,
+        bounds: None,
     });
     Ok(acc)
 }
 
-fn append_view(bin: &mut Vec<u8>, bytes: &[u8], target: u32, views: &mut Vec<View>) -> usize {
-    pad4(bin);
-    let offset = bin.len();
-    bin.extend_from_slice(bytes);
+fn append_view(
+    bin_cursor: &mut usize,
+    byte_len: usize,
+    target: u32,
+    views: &mut Vec<View>,
+) -> Result<usize, &'static str> {
+    *bin_cursor = align4(*bin_cursor)?;
+    let offset = *bin_cursor;
+    *bin_cursor = bin_cursor.checked_add(byte_len).ok_or("bin overflow")?;
     let index = views.len();
     views.push(View {
         offset,
-        length: bytes.len(),
+        length: byte_len,
         target,
     });
-    index
+    Ok(index)
 }
 
+/// Zero-allocation in-place component bounds over little-endian `f32` bytes.
 fn component_bounds(
     bytes: &[u8],
     ncomp: usize,
     count: usize,
-) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
-    let vals = f32s(bytes)?;
-    let expect = ncomp.checked_mul(count).ok_or("bounds")?;
-    if vals.len() != expect {
+) -> Result<([f32; 4], [f32; 4]), &'static str> {
+    if ncomp == 0 || ncomp > 4 {
         return Err("bounds");
     }
-    let mut min = Vec::with_capacity(ncomp);
-    let mut max = Vec::with_capacity(ncomp);
-    for c in 0..ncomp {
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        for i in 0..count {
-            let v = vals[i * ncomp + c];
-            if v < lo {
-                lo = v;
+    let expect = ncomp
+        .checked_mul(count)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("bounds")?;
+    if bytes.len() != expect {
+        return Err("bounds");
+    }
+    if count == 0 {
+        return Ok(([0.0; 4], [0.0; 4]));
+    }
+    let mut min = [f32::INFINITY; 4];
+    let mut max = [f32::NEG_INFINITY; 4];
+    match ncomp {
+        3 => {
+            let (mut lo0, mut lo1, mut lo2) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let (mut hi0, mut hi1, mut hi2) =
+                (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for chunk in bytes.chunks_exact(12) {
+                let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let z = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                if x < lo0 {
+                    lo0 = x;
+                }
+                if x > hi0 {
+                    hi0 = x;
+                }
+                if y < lo1 {
+                    lo1 = y;
+                }
+                if y > hi1 {
+                    hi1 = y;
+                }
+                if z < lo2 {
+                    lo2 = z;
+                }
+                if z > hi2 {
+                    hi2 = z;
+                }
             }
-            if v > hi {
-                hi = v;
+            min[0] = lo0;
+            min[1] = lo1;
+            min[2] = lo2;
+            max[0] = hi0;
+            max[1] = hi1;
+            max[2] = hi2;
+        }
+        2 => {
+            let (mut lo0, mut lo1) = (f32::INFINITY, f32::INFINITY);
+            let (mut hi0, mut hi1) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for chunk in bytes.chunks_exact(8) {
+                let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                if x < lo0 {
+                    lo0 = x;
+                }
+                if x > hi0 {
+                    hi0 = x;
+                }
+                if y < lo1 {
+                    lo1 = y;
+                }
+                if y > hi1 {
+                    hi1 = y;
+                }
+            }
+            min[0] = lo0;
+            min[1] = lo1;
+            max[0] = hi0;
+            max[1] = hi1;
+        }
+        4 => {
+            for chunk in bytes.chunks_exact(16) {
+                for c in 0..4 {
+                    let o = c * 4;
+                    let v = f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+                    if v < min[c] {
+                        min[c] = v;
+                    }
+                    if v > max[c] {
+                        max[c] = v;
+                    }
+                }
             }
         }
-        if count == 0 {
-            lo = 0.0;
-            hi = 0.0;
+        _ => {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for chunk in bytes.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+            min[0] = lo;
+            max[0] = hi;
         }
-        min.push(lo);
-        max.push(hi);
     }
     Ok((min, max))
 }
@@ -521,11 +657,12 @@ fn accessor_json(acc: &Accessor) -> String {
     if acc.normalized {
         s.push_str(",\"normalized\":true");
     }
-    if let (Some(min), Some(max)) = (&acc.min, &acc.max) {
+    if let Some((min, max)) = &acc.bounds {
+        let nc = acc.ncomp as usize;
         s.push_str(",\"min\":");
-        s.push_str(&f32_array(min));
+        s.push_str(&f32_array(&min[..nc]));
         s.push_str(",\"max\":");
-        s.push_str(&f32_array(max));
+        s.push_str(&f32_array(&max[..nc]));
     }
     s.push('}');
     s
@@ -567,33 +704,56 @@ fn escape_json(name: &str) -> String {
     out
 }
 
-fn wrap_glb(json: &[u8], bin: &[u8]) -> Vec<u8> {
+/// Allocate the exact-sized GLB output buffer and emit the 12-byte GLB header,
+/// padded JSON chunk, and BIN chunk header so BIN payloads can be streamed directly.
+fn start_glb_buffer(json: &[u8], bin_len: usize) -> Result<(Vec<u8>, usize), &'static str> {
     let json_pad = pad_len(json.len());
-    let bin_pad = pad_len(bin.len());
-    let json_chunk = json.len() + json_pad;
-    let bin_chunk = bin.len() + bin_pad;
-    let total = 12 + 8 + json_chunk + 8 + bin_chunk;
+    let bin_pad = pad_len(bin_len);
+    let json_chunk = json.len().checked_add(json_pad).ok_or("glb overflow")?;
+    let bin_chunk = bin_len.checked_add(bin_pad).ok_or("glb overflow")?;
+    let total = 12usize
+        .checked_add(8)
+        .and_then(|v| v.checked_add(json_chunk))
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(bin_chunk))
+        .ok_or("glb overflow")?;
+    let total_u32 = u32::try_from(total).map_err(|_| "glb overflow")?;
+    let json_chunk_u32 = u32::try_from(json_chunk).map_err(|_| "glb overflow")?;
+    let bin_chunk_u32 = u32::try_from(bin_chunk).map_err(|_| "glb overflow")?;
+
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(b"glTF");
     out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&(json_chunk as u32).to_le_bytes());
+    out.extend_from_slice(&total_u32.to_le_bytes());
+    out.extend_from_slice(&json_chunk_u32.to_le_bytes());
     out.extend_from_slice(b"JSON");
     out.extend_from_slice(json);
     out.extend(core::iter::repeat_n(b' ', json_pad));
-    out.extend_from_slice(&(bin_chunk as u32).to_le_bytes());
+    out.extend_from_slice(&bin_chunk_u32.to_le_bytes());
     out.extend_from_slice(b"BIN\0");
-    out.extend_from_slice(bin);
-    out.extend(core::iter::repeat_n(0u8, bin_pad));
-    out
+    Ok((out, total))
 }
 
-fn pad4(buf: &mut Vec<u8>) {
-    while buf.len() & 3 != 0 {
-        buf.push(0);
+#[inline]
+fn align4(n: usize) -> Result<usize, &'static str> {
+    let rem = n & 3;
+    if rem == 0 {
+        Ok(n)
+    } else {
+        n.checked_add(4 - rem).ok_or("bin overflow")
     }
 }
 
+#[inline]
+fn pad4(buf: &mut Vec<u8>) {
+    let rem = buf.len() & 3;
+    if rem != 0 {
+        const ZEROS: [u8; 3] = [0; 3];
+        buf.extend_from_slice(&ZEROS[..4 - rem]);
+    }
+}
+
+#[inline]
 fn pad_len(n: usize) -> usize {
-    (4 - (n % 4)) % 4
+    (4 - (n & 3)) & 3
 }

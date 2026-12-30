@@ -26,6 +26,9 @@ const MAX_SPLITS: usize = 16;
 
 const AUTO_SPLIT_4_THRESHOLD: usize = 16 * 1024;
 const AUTO_SPLIT_16_THRESHOLD: usize = 64 * 1024;
+/// Use the 4 KiB + 1 KiB compact LUT for Mode 0 streams below this output length to cut per-call
+/// LUT setup cost on small streams while preserving single-lookup full-LUT throughput on large ones.
+const COMPACT_LUT_THRESHOLD: usize = 4096;
 #[cfg(feature = "parallel")]
 const PARALLEL_DECODE_THRESHOLD: usize = 16 * 1024;
 
@@ -157,97 +160,422 @@ fn read_uvarint(src: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
     }
 }
 
-/// Normalize symbol counts into frequencies summing to `PROB_SCALE` (4096),
-/// preserving `freq[s] >= 1` for every symbol with `counts[s] > 0`.
-fn normalize_counts(counts: &[u64; 256]) -> [u32; 256] {
-    let mut freq = [0u32; 256];
-    let mut used = 0u32;
-    let mut total = 0u64;
-    for &c in counts {
-        if c != 0 {
-            used += 1;
-            total += c;
+/// Build byte histogram using `[u32; 256]` (1 KiB) with 2-way / 4-way accumulation on larger
+/// inputs to avoid store-to-load forwarding stalls on skewed distributions.
+#[inline]
+fn count_bytes_u32(data: &[u8]) -> [u32; 256] {
+    if data.len() < 1024 {
+        let mut counts = [0u32; 256];
+        for &b in data {
+            counts[b as usize] += 1;
         }
+        return counts;
     }
-    if total == 0 {
-        freq[0] = PROB_SCALE;
-        return freq;
-    }
-    let mut end = 0u32;
-    let mut cur = total / 2;
-    let rem = u64::from(PROB_SCALE - used);
-    for (i, &c) in counts.iter().enumerate() {
-        if c != 0 {
-            cur += c * rem;
-            let next = (cur / total) as u32;
-            freq[i] = 1 + next - end;
-            end = next;
+    if data.len() < 4096 {
+        let mut c0 = [0u32; 256];
+        let mut c1 = [0u32; 256];
+        let chunks = data.chunks_exact(2);
+        let rem = chunks.remainder();
+        for ch in chunks {
+            c0[ch[0] as usize] += 1;
+            c1[ch[1] as usize] += 1;
         }
+        for &b in rem {
+            c0[b as usize] += 1;
+        }
+        for i in 0..256 {
+            c0[i] += c1[i];
+        }
+        return c0;
     }
-    freq
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+    let chunks = data.chunks_exact(4);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        c0[ch[0] as usize] += 1;
+        c1[ch[1] as usize] += 1;
+        c2[ch[2] as usize] += 1;
+        c3[ch[3] as usize] += 1;
+    }
+    for &b in rem {
+        c0[b as usize] += 1;
+    }
+    for i in 0..256 {
+        c0[i] += c1[i] + c2[i] + c3[i];
+    }
+    c0
 }
 
-fn write_freq_header(freq: &[u32; 256], single_sym: Option<u8>, data_len: usize) -> Vec<u8> {
-    let mut mask = [0u8; 32];
-    for (s, &f) in freq.iter().enumerate() {
-        if f != 0 {
-            mask[s >> 3] |= 1u8 << (s & 7);
-        }
-    }
+struct EncTables {
+    /// Packed `(freq << 16) | cum` for every active symbol (`freq in 1..=4095`).
+    fc: [u32; 256],
+    /// Pre-serialized frequency header bytes (`32`-byte mask + 1-or-2-byte varints, max 544 B).
+    hdr_buf: [u8; 544],
+    hdr_len: usize,
+    /// Active symbol indices in ascending order (`0..n_used`).
+    used_syms: [u8; 256],
+    n_used: usize,
+}
 
-    let mut out = Vec::with_capacity(if single_sym.is_some() {
-        34
-    } else {
-        160 + data_len
-    });
-    out.extend_from_slice(&mask);
-    for &f in freq {
-        if f != 0 {
-            if f < 128 {
-                out.push(f as u8);
-            } else {
-                out.push(((f & 0x7F) | 0x80) as u8);
-                out.push((f >> 7) as u8);
+/// Fused histogram normalization + frequency header serialization + `(freq, cum)` table build.
+/// Returns `Ok(EncTables)` for multi-symbol inputs or `Err(header_vec)` for single-symbol fast path.
+fn build_enc_tables(data: &[u8]) -> Result<EncTables, Vec<u8>> {
+    let total = data.len() as u64;
+    let mut hdr_buf = [0u8; 544];
+    let mut used_syms = [0u8; 256];
+    let mut n_used = 0usize;
+
+    // For realistic inputs (`<= u32::MAX` bytes), use 1 KiB `[u32; 256]` histogram.
+    if data.len() <= u32::MAX as usize {
+        let counts = count_bytes_u32(data);
+        for (byte_idx, mask_slot) in hdr_buf[..32].iter_mut().enumerate() {
+            let base = byte_idx << 3;
+            let mut m = 0u8;
+            for bit in 0..8usize {
+                let s = base | bit;
+                if counts[s] != 0 {
+                    m |= 1u8 << bit;
+                    used_syms[n_used] = s as u8;
+                    n_used += 1;
+                }
+            }
+            *mask_slot = m;
+        }
+
+        if n_used == 1 {
+            // 32-byte mask + 2-byte varint for PROB_SCALE (4096 = 0x80, 0x20).
+            let mut out = Vec::with_capacity(34);
+            out.extend_from_slice(&hdr_buf[..32]);
+            out.push(0x80);
+            out.push(0x20);
+            return Err(out);
+        }
+
+        let mut fc = [0u32; 256];
+        let mut hdr_len = 32usize;
+        let mut end = 0u32;
+        let mut cur = total >> 1;
+        let rem = u64::from(PROB_SCALE - n_used as u32);
+        let mut acc = 0u32;
+
+        // Exact 64-bit mulhi reciprocal for `2 <= total <= 2^24` (matches `cur / total` bit-for-bit).
+        if total <= (1u64 << 24) {
+            let recip = (1u128 << 64).div_ceil(u128::from(total));
+            for &sym_u8 in &used_syms[..n_used] {
+                let s = sym_u8 as usize;
+                cur += u64::from(counts[s]) * rem;
+                let next = ((u128::from(cur) * recip) >> 64) as u32;
+                let f = 1 + next - end;
+                end = next;
+                fc[s] = (f << 16) | acc;
+                acc += f;
+                if f < 128 {
+                    hdr_buf[hdr_len] = f as u8;
+                    hdr_len += 1;
+                } else {
+                    hdr_buf[hdr_len] = ((f & 0x7F) | 0x80) as u8;
+                    hdr_buf[hdr_len + 1] = (f >> 7) as u8;
+                    hdr_len += 2;
+                }
+            }
+        } else {
+            for &sym_u8 in &used_syms[..n_used] {
+                let s = sym_u8 as usize;
+                cur += u64::from(counts[s]) * rem;
+                let next = (cur / total) as u32;
+                let f = 1 + next - end;
+                end = next;
+                fc[s] = (f << 16) | acc;
+                acc += f;
+                if f < 128 {
+                    hdr_buf[hdr_len] = f as u8;
+                    hdr_len += 1;
+                } else {
+                    hdr_buf[hdr_len] = ((f & 0x7F) | 0x80) as u8;
+                    hdr_buf[hdr_len + 1] = (f >> 7) as u8;
+                    hdr_len += 2;
+                }
             }
         }
+
+        return Ok(EncTables {
+            fc,
+            hdr_buf,
+            hdr_len,
+            used_syms,
+            n_used,
+        });
     }
+
+    // Fallback for > 4 GiB inputs (64-bit targets only).
+    let mut counts = [0u64; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    for (byte_idx, mask_slot) in hdr_buf[..32].iter_mut().enumerate() {
+        let base = byte_idx << 3;
+        let mut m = 0u8;
+        for bit in 0..8usize {
+            let s = base | bit;
+            if counts[s] != 0 {
+                m |= 1u8 << bit;
+                used_syms[n_used] = s as u8;
+                n_used += 1;
+            }
+        }
+        *mask_slot = m;
+    }
+    if n_used == 1 {
+        let mut out = Vec::with_capacity(34);
+        out.extend_from_slice(&hdr_buf[..32]);
+        out.push(0x80);
+        out.push(0x20);
+        return Err(out);
+    }
+    let mut fc = [0u32; 256];
+    let mut hdr_len = 32usize;
+    let mut end = 0u32;
+    let mut cur = total >> 1;
+    let rem = u64::from(PROB_SCALE - n_used as u32);
+    let mut acc = 0u32;
+    for &sym_u8 in &used_syms[..n_used] {
+        let s = sym_u8 as usize;
+        cur += counts[s] * rem;
+        let next = (cur / total) as u32;
+        let f = 1 + next - end;
+        end = next;
+        fc[s] = (f << 16) | acc;
+        acc += f;
+        if f < 128 {
+            hdr_buf[hdr_len] = f as u8;
+            hdr_len += 1;
+        } else {
+            hdr_buf[hdr_len] = ((f & 0x7F) | 0x80) as u8;
+            hdr_buf[hdr_len + 1] = (f >> 7) as u8;
+            hdr_len += 2;
+        }
+    }
+    Ok(EncTables {
+        fc,
+        hdr_buf,
+        hdr_len,
+        used_syms,
+        n_used,
+    })
+}
+
+#[inline]
+fn build_enc_recip(tables: &EncTables) -> [u64; 256] {
+    let mut recip = [0u64; 256];
+    for &s in &tables.used_syms[..tables.n_used] {
+        let w = (tables.fc[s as usize] >> 16) as usize;
+        recip[s as usize] = RECIP_U64[w];
+    }
+    recip
+}
+
+#[inline]
+fn write_words_rev_into(dst: &mut [u8], words_rev: &[u16]) {
+    for (chunk, &w) in dst.chunks_exact_mut(2).zip(words_rev.iter().rev()) {
+        let b = w.to_le_bytes();
+        chunk[0] = b[0];
+        chunk[1] = b[1];
+    }
+}
+
+#[inline(always)]
+fn encode_4way_chunk_global(
+    blk: &[u8],
+    fc: &[u32; 256],
+    state: &mut [u32; 4],
+    tmp: &mut [u16; 256],
+    mut wpos: usize,
+) -> usize {
+    let [mut s0, mut s1, mut s2, mut s3] = *state;
+    for ch in blk.rchunks_exact(4) {
+        let e3 = fc[ch[3] as usize];
+        let e2 = fc[ch[2] as usize];
+        let e1 = fc[ch[1] as usize];
+        let e0 = fc[ch[0] as usize];
+        let (w3, c3) = (e3 >> 16, e3 & 0xFFFF);
+        let (w2, c2) = (e2 >> 16, e2 & 0xFFFF);
+        let (w1, c1) = (e1 >> 16, e1 & 0xFFFF);
+        let (w0, c0) = (e0 >> 16, e0 & 0xFFFF);
+
+        let r3 = (s3 >> (32 - PROB_BITS)) >= w3;
+        tmp[wpos & 255] = s3 as u16;
+        wpos += usize::from(r3);
+        s3 = if r3 { s3 >> 16 } else { s3 };
+
+        let r2 = (s2 >> (32 - PROB_BITS)) >= w2;
+        tmp[wpos & 255] = s2 as u16;
+        wpos += usize::from(r2);
+        s2 = if r2 { s2 >> 16 } else { s2 };
+
+        let r1 = (s1 >> (32 - PROB_BITS)) >= w1;
+        tmp[wpos & 255] = s1 as u16;
+        wpos += usize::from(r1);
+        s1 = if r1 { s1 >> 16 } else { s1 };
+
+        let r0 = (s0 >> (32 - PROB_BITS)) >= w0;
+        tmp[wpos & 255] = s0 as u16;
+        wpos += usize::from(r0);
+        s0 = if r0 { s0 >> 16 } else { s0 };
+
+        let q3 = rans_div(s3, w3);
+        let q2 = rans_div(s2, w2);
+        let q1 = rans_div(s1, w1);
+        let q0 = rans_div(s0, w0);
+        s3 = s3 + q3 * (PROB_SCALE - w3) + c3;
+        s2 = s2 + q2 * (PROB_SCALE - w2) + c2;
+        s1 = s1 + q1 * (PROB_SCALE - w1) + c1;
+        s0 = s0 + q0 * (PROB_SCALE - w0) + c0;
+    }
+    *state = [s0, s1, s2, s3];
+    wpos
+}
+
+#[inline(always)]
+fn encode_4way_chunk_local(
+    blk: &[u8],
+    fc: &[u32; 256],
+    recip: &[u64; 256],
+    state: &mut [u32; 4],
+    tmp: &mut [u16; 256],
+) -> usize {
+    let [mut s0, mut s1, mut s2, mut s3] = *state;
+    let mut wpos = 0usize;
+    for ch in blk.rchunks_exact(4) {
+        let sym3 = ch[3] as usize;
+        let sym2 = ch[2] as usize;
+        let sym1 = ch[1] as usize;
+        let sym0 = ch[0] as usize;
+        let e3 = fc[sym3];
+        let e2 = fc[sym2];
+        let e1 = fc[sym1];
+        let e0 = fc[sym0];
+        let (w3, c3) = (e3 >> 16, e3 & 0xFFFF);
+        let (w2, c2) = (e2 >> 16, e2 & 0xFFFF);
+        let (w1, c1) = (e1 >> 16, e1 & 0xFFFF);
+        let (w0, c0) = (e0 >> 16, e0 & 0xFFFF);
+
+        let r3 = (s3 >> (32 - PROB_BITS)) >= w3;
+        tmp[wpos & 255] = s3 as u16;
+        wpos += usize::from(r3);
+        s3 = if r3 { s3 >> 16 } else { s3 };
+
+        let r2 = (s2 >> (32 - PROB_BITS)) >= w2;
+        tmp[wpos & 255] = s2 as u16;
+        wpos += usize::from(r2);
+        s2 = if r2 { s2 >> 16 } else { s2 };
+
+        let r1 = (s1 >> (32 - PROB_BITS)) >= w1;
+        tmp[wpos & 255] = s1 as u16;
+        wpos += usize::from(r1);
+        s1 = if r1 { s1 >> 16 } else { s1 };
+
+        let r0 = (s0 >> (32 - PROB_BITS)) >= w0;
+        tmp[wpos & 255] = s0 as u16;
+        wpos += usize::from(r0);
+        s0 = if r0 { s0 >> 16 } else { s0 };
+
+        let q3 = ((u64::from(s3) * recip[sym3]) >> 44) as u32;
+        let q2 = ((u64::from(s2) * recip[sym2]) >> 44) as u32;
+        let q1 = ((u64::from(s1) * recip[sym1]) >> 44) as u32;
+        let q0 = ((u64::from(s0) * recip[sym0]) >> 44) as u32;
+        s3 = s3 + q3 * (PROB_SCALE - w3) + c3;
+        s2 = s2 + q2 * (PROB_SCALE - w2) + c2;
+        s1 = s1 + q1 * (PROB_SCALE - w1) + c1;
+        s0 = s0 + q0 * (PROB_SCALE - w0) + c0;
+    }
+    *state = [s0, s1, s2, s3];
+    wpos
+}
+
+#[inline]
+fn finish_mode_rans4_output(tables: &EncTables, state: [u32; 4], words_rev: &[u16]) -> Vec<u8> {
+    let prefix_len = tables.hdr_len + 1 + 16;
+    let mut out = vec![0u8; prefix_len + words_rev.len() * 2];
+    out[..tables.hdr_len].copy_from_slice(&tables.hdr_buf[..tables.hdr_len]);
+    out[tables.hdr_len] = 0; // mode = 0
+    let st_off = tables.hdr_len + 1;
+    out[st_off..st_off + 4].copy_from_slice(&state[0].to_le_bytes());
+    out[st_off + 4..st_off + 8].copy_from_slice(&state[1].to_le_bytes());
+    out[st_off + 8..st_off + 12].copy_from_slice(&state[2].to_le_bytes());
+    out[st_off + 12..st_off + 16].copy_from_slice(&state[3].to_le_bytes());
+    write_words_rev_into(&mut out[prefix_len..], words_rev);
     out
 }
 
-fn build_cum(freq: &[u32; 256]) -> [u32; 256] {
-    let mut cum = [0u32; 256];
-    let mut acc = 0u32;
-    for (c, &f) in cum.iter_mut().zip(freq.iter()) {
-        *c = acc;
-        acc += f;
-    }
-    cum
-}
-
-fn encode_mode_rans4(data: &[u8], freq: &[u32; 256], cum: &[u32; 256], out: &mut Vec<u8>) {
-    out.push(0); // mode = 0 (4-way interleaved single chunk)
-
+fn encode_mode_rans4(data: &[u8], tables: &EncTables) -> Vec<u8> {
+    let fc = &tables.fc;
+    let main_len = data.len() & !3;
     let mut state = [RANS_L; 4];
+
+    // Fast no-Vec path for tiny streams (`<= 256` bytes): emit directly into a 512 B stack buffer.
+    if data.len() <= 256 {
+        let mut tmp = [0u16; 256];
+        let mut wpos = 0usize;
+        for i in (main_len..data.len()).rev() {
+            let e = fc[data[i] as usize];
+            let w = e >> 16;
+            let c = e & 0xFFFF;
+            let x = &mut state[i & 3];
+            let cond = (*x >> (32 - PROB_BITS)) >= w;
+            tmp[wpos & 255] = *x as u16;
+            wpos += usize::from(cond);
+            *x = if cond { *x >> 16 } else { *x };
+            let q = rans_div(*x, w);
+            *x = *x + q * (PROB_SCALE - w) + c;
+        }
+        let total_w = encode_4way_chunk_global(&data[..main_len], fc, &mut state, &mut tmp, wpos);
+        return finish_mode_rans4_output(tables, state, &tmp[..total_w]);
+    }
+
     let mut words_rev: Vec<u16> = Vec::with_capacity(data.len() / 2 + 16);
-    for (i, &sym_u8) in data.iter().enumerate().rev() {
-        let sym = sym_u8 as usize;
-        let w = freq[sym];
+    for i in (main_len..data.len()).rev() {
+        let e = fc[data[i] as usize];
+        let w = e >> 16;
+        let c = e & 0xFFFF;
         let x = &mut state[i & 3];
         if (*x >> (32 - PROB_BITS)) >= w {
             words_rev.push(*x as u16);
             *x >>= 16;
         }
         let q = rans_div(*x, w);
-        *x = *x + q * (PROB_SCALE - w) + cum[sym];
+        *x = *x + q * (PROB_SCALE - w) + c;
     }
 
-    for s in state {
-        out.extend_from_slice(&s.to_le_bytes());
+    let mut tmp = [0u16; 256];
+    let mut blocks = data[..main_len].rchunks_exact(256);
+
+    if data.len() >= 4096 {
+        let local_recip = build_enc_recip(tables);
+        for blk in blocks.by_ref() {
+            let wpos = encode_4way_chunk_local(blk, fc, &local_recip, &mut state, &mut tmp);
+            words_rev.extend_from_slice(&tmp[..wpos]);
+        }
+        let rem = blocks.remainder();
+        if !rem.is_empty() {
+            let wpos = encode_4way_chunk_local(rem, fc, &local_recip, &mut state, &mut tmp);
+            words_rev.extend_from_slice(&tmp[..wpos]);
+        }
+    } else {
+        for blk in blocks.by_ref() {
+            let wpos = encode_4way_chunk_global(blk, fc, &mut state, &mut tmp, 0);
+            words_rev.extend_from_slice(&tmp[..wpos]);
+        }
+        let rem = blocks.remainder();
+        if !rem.is_empty() {
+            let wpos = encode_4way_chunk_global(rem, fc, &mut state, &mut tmp, 0);
+            words_rev.extend_from_slice(&tmp[..wpos]);
+        }
     }
-    out.reserve(words_rev.len() * 2);
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+
+    finish_mode_rans4_output(tables, state, &words_rev)
 }
 
 /// Encode a byte slice using Recoil decoder-adaptive rANS with the given `RecoilConfig`.
@@ -256,31 +584,14 @@ pub fn encode_rans_recoil(data: &[u8], cfg: RecoilConfig) -> Vec<u8> {
         return Vec::new();
     }
 
-    let mut counts = [0u64; 256];
-    for &b in data {
-        counts[b as usize] += 1;
-    }
-    let freq = normalize_counts(&counts);
+    let tables = match build_enc_tables(data) {
+        Ok(t) => t,
+        Err(single_sym_out) => return single_sym_out,
+    };
 
-    let mut single_sym = None;
-    for (s, &f) in freq.iter().enumerate() {
-        if f == PROB_SCALE {
-            single_sym = Some(s as u8);
-            break;
-        }
-    }
-
-    let mut out = write_freq_header(&freq, single_sym, data.len());
-    if single_sym.is_some() {
-        return out;
-    }
-
-    let cum = build_cum(&freq);
     let target_splits = cfg.effective_splits(data.len()).min(MAX_SPLITS);
-
     if target_splits <= 1 || data.len() < 8 {
-        encode_mode_rans4(data, &freq, &cum, &mut out);
-        return out;
+        return encode_mode_rans4(data, &tables);
     }
 
     // Single-lane rANS backwards pass recording renormalization-boundary split snapshots.
@@ -289,26 +600,76 @@ pub fn encode_rans_recoil(data: &[u8], cfg: RecoilConfig) -> Vec<u8> {
     // `(u32::from(x_hi) << 16) | u32::from(lo)`, and the forward word cursor right before
     // symbol `i + 1` is `total_words - idx_rev`.
     let out_len = data.len();
+    let fc = &tables.fc;
+    let enc_recip = build_enc_recip(&tables);
     let mut x = RANS_L;
     let mut words_rev: Vec<u16> = Vec::with_capacity(out_len / 2 + 16);
-    // Recorded in reverse symbol order: (sym_pos, state_hi_u16, idx_rev).
     let mut splits_rev: [(usize, u16, usize); MAX_SPLITS] = [(0, 0, 0); MAX_SPLITS];
     let mut n_recorded = 0usize;
     let mut next_k = target_splits - 1;
     let mut last_sym = out_len;
+    let mut next_target = ((out_len as u64 * next_k as u64) / target_splits as u64) as usize;
 
-    for (i, &sym_u8) in data.iter().enumerate().rev() {
-        let sym = sym_u8 as usize;
-        let w = freq[sym];
-        if (x >> (32 - PROB_BITS)) >= w {
-            let idx_rev = words_rev.len();
-            words_rev.push(x as u16);
-            x >>= 16;
+    let mut tmp = [0u16; 256];
+    let mut pos = out_len;
+    while pos > 0 {
+        if pos > next_target {
+            // Fast branchless segment: none of `data[next_target..pos]` can trigger a split.
+            let seg = &data[next_target..pos];
+            let mut blocks = seg.rchunks_exact(256);
+            for blk in blocks.by_ref() {
+                let mut wpos = 0usize;
+                for &sym_u8 in blk.iter().rev() {
+                    let sym = sym_u8 as usize;
+                    let e = fc[sym];
+                    let w = e >> 16;
+                    let c = e & 0xFFFF;
+                    let cond = (x >> (32 - PROB_BITS)) >= w;
+                    tmp[wpos & 255] = x as u16;
+                    wpos += usize::from(cond);
+                    x = if cond { x >> 16 } else { x };
+                    let q = ((u64::from(x) * enc_recip[sym]) >> 44) as u32;
+                    x = x + q * (PROB_SCALE - w) + c;
+                }
+                words_rev.extend_from_slice(&tmp[..wpos]);
+            }
+            let rem = blocks.remainder();
+            if !rem.is_empty() {
+                let mut wpos = 0usize;
+                for &sym_u8 in rem.iter().rev() {
+                    let sym = sym_u8 as usize;
+                    let e = fc[sym];
+                    let w = e >> 16;
+                    let c = e & 0xFFFF;
+                    let cond = (x >> (32 - PROB_BITS)) >= w;
+                    tmp[wpos & 255] = x as u16;
+                    wpos += usize::from(cond);
+                    x = if cond { x >> 16 } else { x };
+                    let q = ((u64::from(x) * enc_recip[sym]) >> 44) as u32;
+                    x = x + q * (PROB_SCALE - w) + c;
+                }
+                words_rev.extend_from_slice(&tmp[..wpos]);
+            }
+            pos = next_target;
+            if pos == 0 {
+                break;
+            }
+        }
 
-            if next_k >= 1 {
-                let sym_pos = i + 1;
-                let target_sym = ((out_len as u64 * next_k as u64) / target_splits as u64) as usize;
-                if sym_pos <= target_sym && sym_pos > 0 && sym_pos < last_sym {
+        // At or below `next_target`: step symbol-by-symbol until the next renorm records a split.
+        while pos > 0 {
+            pos -= 1;
+            let sym = data[pos] as usize;
+            let e = fc[sym];
+            let w = e >> 16;
+            let c = e & 0xFFFF;
+            let mut recorded = false;
+            if (x >> (32 - PROB_BITS)) >= w {
+                let idx_rev = words_rev.len();
+                words_rev.push(x as u16);
+                x >>= 16;
+                let sym_pos = pos + 1;
+                if next_k >= 1 && sym_pos <= next_target && sym_pos < last_sym {
                     splits_rev[n_recorded] = (sym_pos, x as u16, idx_rev);
                     n_recorded += 1;
                     last_sym = sym_pos;
@@ -319,23 +680,34 @@ pub fn encode_rans_recoil(data: &[u8], cfg: RecoilConfig) -> Vec<u8> {
                     {
                         next_k -= 1;
                     }
+                    next_target = if next_k >= 1 {
+                        ((out_len as u64 * next_k as u64) / target_splits as u64) as usize
+                    } else {
+                        0
+                    };
+                    recorded = true;
                 }
             }
+            let q = ((u64::from(x) * enc_recip[sym]) >> 44) as u32;
+            x = x + q * (PROB_SCALE - w) + c;
+            if recorded {
+                break;
+            }
         }
-        let q = rans_div(x, w);
-        x = x + q * (PROB_SCALE - w) + cum[sym];
     }
 
     if n_recorded == 0 {
         // Ultra-low-entropy stream with no internal renorm boundary: fall back to 4-way mode.
-        encode_mode_rans4(data, &freq, &cum, &mut out);
-        return out;
+        return encode_mode_rans4(data, &tables);
     }
 
     let actual_splits = n_recorded + 1;
     let total_words = words_rev.len();
     let avg_word_step = (total_words / actual_splits) as u64;
 
+    // Reserve header + mode + state_0 + split table (typical ~60 B) + exact stream bytes.
+    let mut out = Vec::with_capacity(tables.hdr_len + 1 + 4 + actual_splits * 16 + total_words * 2);
+    out.extend_from_slice(&tables.hdr_buf[..tables.hdr_len]);
     out.push(actual_splits as u8);
     out.extend_from_slice(&x.to_le_bytes());
     write_uvarint(&mut out, avg_word_step);
@@ -369,10 +741,9 @@ pub fn encode_rans_recoil(data: &[u8], cfg: RecoilConfig) -> Vec<u8> {
         }
     }
 
-    out.reserve(total_words * 2);
-    for &w in words_rev.iter().rev() {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
+    let prefix_len = out.len();
+    out.resize(prefix_len + total_words * 2, 0);
+    write_words_rev_into(&mut out[prefix_len..], &words_rev);
     out
 }
 
@@ -389,7 +760,11 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 }
 
 struct ParsedHeader {
-    freq: [u32; 256],
+    /// Packed `(freq << 16) | cum` per active symbol (`freq in 1..=4095`, `cum in 0..=4095`).
+    info: [u32; 256],
+    /// Active symbol indices in ascending order (`0..n_syms`).
+    used: [u8; 256],
+    n_syms: usize,
     max_freq: u32,
     single_sym: Option<u8>,
     pos: usize,
@@ -400,49 +775,55 @@ fn parse_freq_header(input: &[u8]) -> Result<ParsedHeader, &'static str> {
         return Err("rans hdr");
     }
 
-    let mut freq = [0u32; 256];
+    let mut info = [0u32; 256];
+    let mut used = [0u8; 256];
+    let mut n_syms = 0usize;
     let mut pos = 32usize;
     let mut sum = 0u32;
     let mut max_freq = 0u32;
     let mut single_sym = None;
 
-    for (byte_idx, &m) in input[..32].iter().enumerate() {
-        if m == 0 {
-            continue;
-        }
-        for bit in 0..8usize {
-            if (m & (1u8 << bit)) != 0 {
+    for word_idx in 0..4usize {
+        let mut bits =
+            u64::from_le_bytes(input[word_idx * 8..word_idx * 8 + 8].try_into().unwrap());
+        let base = word_idx << 6;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+
+            if pos >= input.len() {
+                return Err("rans hdr");
+            }
+            let b0 = input[pos];
+            pos += 1;
+            let f = if (b0 & 0x80) == 0 {
+                u32::from(b0)
+            } else {
                 if pos >= input.len() {
                     return Err("rans hdr");
                 }
-                let b0 = input[pos];
+                let b1 = input[pos];
                 pos += 1;
-                let f = if (b0 & 0x80) == 0 {
-                    u32::from(b0)
-                } else {
-                    if pos >= input.len() {
-                        return Err("rans hdr");
-                    }
-                    let b1 = input[pos];
-                    pos += 1;
-                    let v = u32::from(b0 & 0x7F) | (u32::from(b1) << 7);
-                    if v < 128 {
-                        return Err("rans varint");
-                    }
-                    v
-                };
-                if f == 0 || f > PROB_SCALE || sum + f > PROB_SCALE {
-                    return Err("rans freq");
+                let v = u32::from(b0 & 0x7F) | (u32::from(b1) << 7);
+                if v < 128 {
+                    return Err("rans varint");
                 }
-                let sym = (byte_idx << 3) | bit;
-                freq[sym] = f;
-                sum += f;
-                if f > max_freq {
-                    max_freq = f;
-                }
-                if f == PROB_SCALE {
-                    single_sym = Some(sym as u8);
-                }
+                v
+            };
+            if f == 0 || f > PROB_SCALE || sum + f > PROB_SCALE {
+                return Err("rans freq");
+            }
+            let sym = base | bit;
+            if f == PROB_SCALE {
+                single_sym = Some(sym as u8);
+            } else {
+                info[sym] = (f << 16) | sum;
+                used[n_syms] = sym as u8;
+                n_syms += 1;
+            }
+            sum += f;
+            if f > max_freq {
+                max_freq = f;
             }
         }
     }
@@ -452,23 +833,44 @@ fn parse_freq_header(input: &[u8]) -> Result<ParsedHeader, &'static str> {
     }
 
     Ok(ParsedHeader {
-        freq,
+        info,
+        used,
+        n_syms,
         max_freq,
         single_sym,
         pos,
     })
 }
 
-fn build_decode_lut(freq: &[u32; 256]) -> [u32; PROB_SCALE as usize] {
+/// Build the 4 KiB symbol LUT for small streams (paired with `hdr.info: &[u32; 256]`).
+fn build_compact_sym_lut(info: &[u32; 256], used: &[u8]) -> [u8; PROB_SCALE as usize] {
+    let mut sym = [0u8; PROB_SCALE as usize];
+    for &s in used {
+        let e = info[s as usize];
+        let f = (e >> 16) as usize;
+        let start = (e & 0xFFFF) as usize;
+        sym[start..start + f].fill(s);
+    }
+    sym
+}
+
+/// Full 16 KiB single-lookup decode LUT for medium/large streams.
+///
+/// Entry layout at slot `r in 0..4096`: `(freq << 20) | ((r - cum) << 8) | sym`.
+/// Since `single_sym` (`freq == 4096`) is handled before LUT creation, `freq in 1..=4095` fits
+/// directly in 12 bits with no `+ 1` adjustment, and pre-storing `slot = r - cum` eliminates both
+/// the per-symbol subtraction and live `r` register pressure in the inner loop.
+fn build_decode_lut(info: &[u32; 256], used: &[u8]) -> [u32; PROB_SCALE as usize] {
     let mut lut = [0u32; PROB_SCALE as usize];
-    let mut cum = 0u32;
-    for (s, &f) in freq.iter().enumerate() {
-        if f != 0 {
-            let entry = ((f - 1) << 20) | (cum << 8) | (s as u32);
-            let start = cum as usize;
-            let end = (cum + f) as usize;
-            lut[start..end].fill(entry);
-            cum += f;
+    for &s in used {
+        let e = info[s as usize];
+        let f = e >> 16;
+        let start = (e & 0xFFFF) as usize;
+        let end = start + f as usize;
+        let mut val = (f << 20) | u32::from(s);
+        for dst in &mut lut[start..end] {
+            *dst = val;
+            val += 1 << 8;
         }
     }
     lut
@@ -726,11 +1128,216 @@ fn refill_bounded(
     Ok(())
 }
 
-/// Decode Mode 0 (4-way interleaved single-chunk rANS).
+#[inline(always)]
+fn read_u16_bounded(src: &[u8; 256], pos: usize) -> u32 {
+    let p = pos & 0xFE;
+    u32::from(u16::from_le_bytes([src[p], src[p + 1]]))
+}
+
+#[inline(always)]
+fn refill_4way_136(
+    src: &[u8; 136],
+    ipos: &mut usize,
+    s0: &mut u32,
+    s1: &mut u32,
+    s2: &mut u32,
+    s3: &mut u32,
+) {
+    let p0 = *ipos & 0x7E;
+    let f0 = *s0 < RANS_L;
+    let f1 = *s1 < RANS_L;
+    let f2 = *s2 < RANS_L;
+    let f3 = *s3 < RANS_L;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let word = u64::from_le_bytes([
+            src[p0],
+            src[p0 + 1],
+            src[p0 + 2],
+            src[p0 + 3],
+            src[p0 + 4],
+            src[p0 + 5],
+            src[p0 + 6],
+            src[p0 + 7],
+        ]);
+        let c1 = u32::from(f0);
+        let c2 = c1 + u32::from(f1);
+        let c3 = c2 + u32::from(f2);
+        let w0 = (word as u32) & 0xFFFF;
+        let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
+        let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
+        let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
+        *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
+        *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
+        *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
+        *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
+        *ipos = p0 + (((c3 + u32::from(f3)) as usize) << 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p1 = p0 + (usize::from(f0) << 1);
+        let p2 = p1 + (usize::from(f1) << 1);
+        let p3 = p2 + (usize::from(f2) << 1);
+        let w0 = u32::from(u16::from_le_bytes([src[p0], src[p0 + 1]]));
+        let w1 = u32::from(u16::from_le_bytes([src[p1], src[p1 + 1]]));
+        let w2 = u32::from(u16::from_le_bytes([src[p2], src[p2 + 1]]));
+        let w3 = u32::from(u16::from_le_bytes([src[p3], src[p3 + 1]]));
+        *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
+        *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
+        *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
+        *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
+        *ipos = p3 + (usize::from(f3) << 1);
+    }
+}
+
+/// Decode Mode 0 (4-way interleaved single-chunk rANS) using the compact 4 KiB + 1 KiB LUT.
+#[allow(clippy::too_many_arguments)]
+fn decode_mode_rans4_compact(
+    input: &[u8],
+    pos: usize,
+    out_len: usize,
+    max_freq: u32,
+    sym_lut: &[u8; PROB_SCALE as usize],
+    info_lut: &[u32; 256],
+) -> Result<Vec<u8>, &'static str> {
+    let states_end = pos.checked_add(16).ok_or("rans hdr")?;
+    if states_end > input.len() {
+        return Err("rans state");
+    }
+    let mut s0 = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap());
+    let mut s1 = u32::from_le_bytes(input[pos + 4..pos + 8].try_into().unwrap());
+    let mut s2 = u32::from_le_bytes(input[pos + 8..pos + 12].try_into().unwrap());
+    let mut s3 = u32::from_le_bytes(input[pos + 12..pos + 16].try_into().unwrap());
+    if s0 < RANS_L || s1 < RANS_L || s2 < RANS_L || s3 < RANS_L {
+        return Err("rans state");
+    }
+
+    let stream = &input[states_end..];
+    if (stream.len() & 1) != 0 {
+        return Err("rans stream align");
+    }
+    check_entropy_len_bound(out_len, stream.len() >> 1, 4, max_freq)?;
+
+    let mut out = vec![0u8; out_len];
+    let mut bpos = 0usize;
+    let mut opos = 0usize;
+
+    // Zero-bounds-check 64-byte (16 x 4-way) blocks while >= 136 input bytes remain.
+    while opos + 64 <= out_len && bpos + 136 <= stream.len() {
+        let src: &[u8; 136] = stream[bpos..bpos + 136].try_into().unwrap();
+        let dst: &mut [u8; 64] = (&mut out[opos..opos + 64]).try_into().unwrap();
+        let mut ipos = 0usize;
+        for chunk in dst.chunks_exact_mut(4) {
+            let r0 = s0 & PROB_MASK;
+            let r1 = s1 & PROB_MASK;
+            let r2 = s2 & PROB_MASK;
+            let r3 = s3 & PROB_MASK;
+            let y0 = sym_lut[r0 as usize];
+            let y1 = sym_lut[r1 as usize];
+            let y2 = sym_lut[r2 as usize];
+            let y3 = sym_lut[r3 as usize];
+            chunk[0] = y0;
+            chunk[1] = y1;
+            chunk[2] = y2;
+            chunk[3] = y3;
+            let e0 = info_lut[y0 as usize];
+            let e1 = info_lut[y1 as usize];
+            let e2 = info_lut[y2 as usize];
+            let e3 = info_lut[y3 as usize];
+            s0 = (e0 >> 16) * (s0 >> PROB_BITS) + (r0 - (e0 & 0xFFFF));
+            s1 = (e1 >> 16) * (s1 >> PROB_BITS) + (r1 - (e1 & 0xFFFF));
+            s2 = (e2 >> 16) * (s2 >> PROB_BITS) + (r2 - (e2 & 0xFFFF));
+            s3 = (e3 >> 16) * (s3 >> PROB_BITS) + (r3 - (e3 & 0xFFFF));
+
+            refill_4way_136(src, &mut ipos, &mut s0, &mut s1, &mut s2, &mut s3);
+        }
+        bpos += ipos;
+        opos += 64;
+    }
+
+    // Remaining chunks + 0..3 tail bytes.
+    let slice = &mut out[opos..];
+    let mut chunks = slice.chunks_exact_mut(4);
+    for chunk in chunks.by_ref() {
+        let r0 = s0 & PROB_MASK;
+        let r1 = s1 & PROB_MASK;
+        let r2 = s2 & PROB_MASK;
+        let r3 = s3 & PROB_MASK;
+        let y0 = sym_lut[r0 as usize];
+        let y1 = sym_lut[r1 as usize];
+        let y2 = sym_lut[r2 as usize];
+        let y3 = sym_lut[r3 as usize];
+        chunk[0] = y0;
+        chunk[1] = y1;
+        chunk[2] = y2;
+        chunk[3] = y3;
+        let e0 = info_lut[y0 as usize];
+        let e1 = info_lut[y1 as usize];
+        let e2 = info_lut[y2 as usize];
+        let e3 = info_lut[y3 as usize];
+        s0 = (e0 >> 16) * (s0 >> PROB_BITS) + (r0 - (e0 & 0xFFFF));
+        s1 = (e1 >> 16) * (s1 >> PROB_BITS) + (r1 - (e1 & 0xFFFF));
+        s2 = (e2 >> 16) * (s2 >> PROB_BITS) + (r2 - (e2 & 0xFFFF));
+        s3 = (e3 >> 16) * (s3 >> PROB_BITS) + (r3 - (e3 & 0xFFFF));
+
+        if bpos + 8 <= stream.len() {
+            let word = u64::from_le_bytes(stream[bpos..bpos + 8].try_into().unwrap());
+            let f0 = s0 < RANS_L;
+            let f1 = s1 < RANS_L;
+            let f2 = s2 < RANS_L;
+            let f3 = s3 < RANS_L;
+            let c1 = u32::from(f0);
+            let c2 = c1 + u32::from(f1);
+            let c3 = c2 + u32::from(f2);
+            let w0 = (word as u32) & 0xFFFF;
+            let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
+            let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
+            let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
+            s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+            s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+            s2 = if f2 { (s2 << 16) | w2 } else { s2 };
+            s3 = if f3 { (s3 << 16) | w3 } else { s3 };
+            bpos += ((c3 + u32::from(f3)) as usize) << 1;
+        } else {
+            refill_scalar(stream, &mut bpos, &mut s0)?;
+            refill_scalar(stream, &mut bpos, &mut s1)?;
+            refill_scalar(stream, &mut bpos, &mut s2)?;
+            refill_scalar(stream, &mut bpos, &mut s3)?;
+        }
+    }
+
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let mut states = [s0, s1, s2, s3];
+        for (lane, dst) in rem.iter_mut().enumerate() {
+            let st = &mut states[lane];
+            let r = *st & PROB_MASK;
+            let y = sym_lut[r as usize];
+            *dst = y;
+            let e = info_lut[y as usize];
+            *st = (e >> 16) * (*st >> PROB_BITS) + (r - (e & 0xFFFF));
+            refill_scalar(stream, &mut bpos, st)?;
+        }
+        [s0, s1, s2, s3] = states;
+    }
+
+    if bpos != stream.len() {
+        return Err("rans trailing");
+    }
+    if s0 != RANS_L || s1 != RANS_L || s2 != RANS_L || s3 != RANS_L {
+        return Err("rans final state");
+    }
+    Ok(out)
+}
+
+/// Decode Mode 0 (4-way interleaved single-chunk rANS) using the 16 KiB single-lookup LUT.
 fn decode_mode_rans4(
     input: &[u8],
     pos: usize,
     out_len: usize,
+    max_freq: u32,
     lut: &[u32; PROB_SCALE as usize],
 ) -> Result<Vec<u8>, &'static str> {
     let states_end = pos.checked_add(16).ok_or("rans hdr")?;
@@ -749,76 +1356,88 @@ fn decode_mode_rans4(
     if (stream.len() & 1) != 0 {
         return Err("rans stream align");
     }
+    check_entropy_len_bound(out_len, stream.len() >> 1, 4, max_freq)?;
 
-    // Grow in bounded 1 MiB chunks (multiple of 4) so truncated inputs never trigger huge allocs.
-    const CHUNK_CAP: usize = 1 << 20;
-    let mut out = Vec::with_capacity(out_len.min(CHUNK_CAP));
+    let mut out = vec![0u8; out_len];
     let mut bpos = 0usize;
-    let mut done = 0usize;
+    let mut opos = 0usize;
 
-    while done < out_len {
-        let next_end = out_len.min(done + CHUNK_CAP);
-        out.resize(next_end, 0);
-        let slice = &mut out[done..next_end];
-        let mut chunks = slice.chunks_exact_mut(4);
-        for chunk in chunks.by_ref() {
-            let r0 = s0 & PROB_MASK;
-            let r1 = s1 & PROB_MASK;
-            let r2 = s2 & PROB_MASK;
-            let r3 = s3 & PROB_MASK;
-            let e0 = lut[r0 as usize];
-            let e1 = lut[r1 as usize];
-            let e2 = lut[r2 as usize];
-            let e3 = lut[r3 as usize];
+    while opos + 64 <= out_len && bpos + 136 <= stream.len() {
+        let src: &[u8; 136] = stream[bpos..bpos + 136].try_into().unwrap();
+        let dst: &mut [u8; 64] = (&mut out[opos..opos + 64]).try_into().unwrap();
+        let mut ipos = 0usize;
+        for chunk in dst.chunks_exact_mut(4) {
+            let e0 = lut[(s0 & PROB_MASK) as usize];
+            let e1 = lut[(s1 & PROB_MASK) as usize];
+            let e2 = lut[(s2 & PROB_MASK) as usize];
+            let e3 = lut[(s3 & PROB_MASK) as usize];
             chunk[0] = e0 as u8;
             chunk[1] = e1 as u8;
             chunk[2] = e2 as u8;
             chunk[3] = e3 as u8;
-            s0 = ((e0 >> 20) + 1) * (s0 >> PROB_BITS) + (r0 - ((e0 >> 8) & PROB_MASK));
-            s1 = ((e1 >> 20) + 1) * (s1 >> PROB_BITS) + (r1 - ((e1 >> 8) & PROB_MASK));
-            s2 = ((e2 >> 20) + 1) * (s2 >> PROB_BITS) + (r2 - ((e2 >> 8) & PROB_MASK));
-            s3 = ((e3 >> 20) + 1) * (s3 >> PROB_BITS) + (r3 - ((e3 >> 8) & PROB_MASK));
+            s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+            s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+            s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
+            s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
 
-            if bpos + 8 <= stream.len() {
-                let word = u64::from_le_bytes(stream[bpos..bpos + 8].try_into().unwrap());
-                let f0 = s0 < RANS_L;
-                let f1 = s1 < RANS_L;
-                let f2 = s2 < RANS_L;
-                let f3 = s3 < RANS_L;
-                let c1 = u32::from(f0);
-                let c2 = c1 + u32::from(f1);
-                let c3 = c2 + u32::from(f2);
-                let w0 = (word as u32) & 0xFFFF;
-                let w1 = ((word >> (16 * c1)) as u32) & 0xFFFF;
-                let w2 = ((word >> (16 * c2)) as u32) & 0xFFFF;
-                let w3 = ((word >> (16 * c3)) as u32) & 0xFFFF;
-                s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                s2 = if f2 { (s2 << 16) | w2 } else { s2 };
-                s3 = if f3 { (s3 << 16) | w3 } else { s3 };
-                bpos += 2 * (c3 + u32::from(f3)) as usize;
-            } else {
-                refill_scalar(stream, &mut bpos, &mut s0)?;
-                refill_scalar(stream, &mut bpos, &mut s1)?;
-                refill_scalar(stream, &mut bpos, &mut s2)?;
-                refill_scalar(stream, &mut bpos, &mut s3)?;
-            }
+            refill_4way_136(src, &mut ipos, &mut s0, &mut s1, &mut s2, &mut s3);
         }
+        bpos += ipos;
+        opos += 64;
+    }
 
-        let rem = chunks.into_remainder();
-        if !rem.is_empty() {
-            let mut states = [s0, s1, s2, s3];
-            for (lane, dst) in rem.iter_mut().enumerate() {
-                let st = &mut states[lane];
-                let r = *st & PROB_MASK;
-                let e = lut[r as usize];
-                *dst = e as u8;
-                *st = ((e >> 20) + 1) * (*st >> PROB_BITS) + (r - ((e >> 8) & PROB_MASK));
-                refill_scalar(stream, &mut bpos, st)?;
-            }
-            [s0, s1, s2, s3] = states;
+    let mut chunks = out[opos..].chunks_exact_mut(4);
+    for chunk in chunks.by_ref() {
+        let e0 = lut[(s0 & PROB_MASK) as usize];
+        let e1 = lut[(s1 & PROB_MASK) as usize];
+        let e2 = lut[(s2 & PROB_MASK) as usize];
+        let e3 = lut[(s3 & PROB_MASK) as usize];
+        chunk[0] = e0 as u8;
+        chunk[1] = e1 as u8;
+        chunk[2] = e2 as u8;
+        chunk[3] = e3 as u8;
+        s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+        s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+        s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
+        s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
+
+        if bpos + 8 <= stream.len() {
+            let word = u64::from_le_bytes(stream[bpos..bpos + 8].try_into().unwrap());
+            let f0 = s0 < RANS_L;
+            let f1 = s1 < RANS_L;
+            let f2 = s2 < RANS_L;
+            let f3 = s3 < RANS_L;
+            let c1 = u32::from(f0);
+            let c2 = c1 + u32::from(f1);
+            let c3 = c2 + u32::from(f2);
+            let w0 = (word as u32) & 0xFFFF;
+            let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
+            let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
+            let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
+            s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+            s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+            s2 = if f2 { (s2 << 16) | w2 } else { s2 };
+            s3 = if f3 { (s3 << 16) | w3 } else { s3 };
+            bpos += ((c3 + u32::from(f3)) as usize) << 1;
+        } else {
+            refill_scalar(stream, &mut bpos, &mut s0)?;
+            refill_scalar(stream, &mut bpos, &mut s1)?;
+            refill_scalar(stream, &mut bpos, &mut s2)?;
+            refill_scalar(stream, &mut bpos, &mut s3)?;
         }
-        done = next_end;
+    }
+
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let mut states = [s0, s1, s2, s3];
+        for (lane, dst) in rem.iter_mut().enumerate() {
+            let st = &mut states[lane];
+            let e = lut[(*st & PROB_MASK) as usize];
+            *dst = e as u8;
+            *st = (e >> 20) * (*st >> PROB_BITS) + ((e >> 8) & PROB_MASK);
+            refill_scalar(stream, &mut bpos, st)?;
+        }
+        [s0, s1, s2, s3] = states;
     }
 
     if bpos != stream.len() {
@@ -872,12 +1491,31 @@ impl LaneState {
 
         while rem > 0 {
             let safe = rem.min((end_bpos.saturating_sub(bpos)) >> 1);
-            if safe > 0 {
+            if safe >= 128 {
+                let mut left = safe;
+                while left >= 128 {
+                    let src: &[u8; 256] = stream[bpos..bpos + 256].try_into().unwrap();
+                    let dst: &mut [u8; 128] = (&mut out[opos..opos + 128]).try_into().unwrap();
+                    let mut ipos = 0usize;
+                    for d in dst.iter_mut() {
+                        let e = lut[(s & PROB_MASK) as usize];
+                        *d = e as u8;
+                        s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
+                        let f = s < RANS_L;
+                        let w = read_u16_bounded(src, ipos);
+                        s = if f { (s << 16) | w } else { s };
+                        ipos += usize::from(f) << 1;
+                    }
+                    bpos += ipos;
+                    opos += 128;
+                    rem -= 128;
+                    left -= 128;
+                }
+            } else if safe > 0 {
                 for dst in &mut out[opos..opos + safe] {
-                    let r = s & PROB_MASK;
-                    let e = lut[r as usize];
+                    let e = lut[(s & PROB_MASK) as usize];
                     *dst = e as u8;
-                    s = ((e >> 20) + 1) * (s >> PROB_BITS) + (r - ((e >> 8) & PROB_MASK));
+                    s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
                     let f = s < RANS_L;
                     let w = u32::from(u16::from_le_bytes([stream[bpos], stream[bpos + 1]]));
                     s = if f { (s << 16) | w } else { s };
@@ -887,10 +1525,9 @@ impl LaneState {
                 rem -= safe;
             } else {
                 for dst in &mut out[opos..opos + rem] {
-                    let r = s & PROB_MASK;
-                    let e = lut[r as usize];
+                    let e = lut[(s & PROB_MASK) as usize];
                     *dst = e as u8;
-                    s = ((e >> 20) + 1) * (s >> PROB_BITS) + (r - ((e >> 8) & PROB_MASK));
+                    s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
                     refill_bounded(stream, end_bpos, &mut bpos, &mut s)?;
                 }
                 opos += rem;
@@ -963,44 +1600,79 @@ fn decode_2way_groups(
     let mut l1 = LaneState::new(splits, ranges[1].0, ranges[1].1);
 
     while l0.cur_split < l0.end_split && l1.cur_split < l1.end_split {
-        let safe = l0
+        let mut safe = l0
             .rem_syms
             .min(l1.rem_syms)
             .min((l0.end_bpos.saturating_sub(l0.bpos)) >> 1)
             .min((l1.end_bpos.saturating_sub(l1.bpos)) >> 1);
 
         if safe > 0 {
-            let (mut s0, mut b0) = (l0.state, l0.bpos);
-            let (mut s1, mut b1) = (l1.state, l1.bpos);
-            let dst0 = &mut out0[l0.out_pos..l0.out_pos + safe];
-            let dst1 = &mut out1[l1.out_pos..l1.out_pos + safe];
-            for (d0, d1) in dst0.iter_mut().zip(dst1.iter_mut()) {
-                let r0 = s0 & PROB_MASK;
-                let r1 = s1 & PROB_MASK;
-                let e0 = lut[r0 as usize];
-                let e1 = lut[r1 as usize];
-                *d0 = e0 as u8;
-                *d1 = e1 as u8;
-                s0 = ((e0 >> 20) + 1) * (s0 >> PROB_BITS) + (r0 - ((e0 >> 8) & PROB_MASK));
-                s1 = ((e1 >> 20) + 1) * (s1 >> PROB_BITS) + (r1 - ((e1 >> 8) & PROB_MASK));
+            let (mut s0, mut b0, mut o0) = (l0.state, l0.bpos, l0.out_pos);
+            let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
+            let total_safe = safe;
 
-                let f0 = s0 < RANS_L;
-                let f1 = s1 < RANS_L;
-                let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
-                let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
-                s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                b0 += usize::from(f0) << 1;
-                b1 += usize::from(f1) << 1;
+            while safe >= 128 {
+                let src0: &[u8; 256] = stream[b0..b0 + 256].try_into().unwrap();
+                let src1: &[u8; 256] = stream[b1..b1 + 256].try_into().unwrap();
+                let dst0: &mut [u8; 128] = (&mut out0[o0..o0 + 128]).try_into().unwrap();
+                let dst1: &mut [u8; 128] = (&mut out1[o1..o1 + 128]).try_into().unwrap();
+                let (mut i0, mut i1) = (0usize, 0usize);
+                for k in 0..128usize {
+                    let e0 = lut[(s0 & PROB_MASK) as usize];
+                    let e1 = lut[(s1 & PROB_MASK) as usize];
+                    dst0[k] = e0 as u8;
+                    dst1[k] = e1 as u8;
+                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+
+                    let f0 = s0 < RANS_L;
+                    let f1 = s1 < RANS_L;
+                    let w0 = read_u16_bounded(src0, i0);
+                    let w1 = read_u16_bounded(src1, i1);
+                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+                    i0 += usize::from(f0) << 1;
+                    i1 += usize::from(f1) << 1;
+                }
+                b0 += i0;
+                b1 += i1;
+                o0 += 128;
+                o1 += 128;
+                safe -= 128;
             }
+
+            if safe > 0 {
+                let dst0 = &mut out0[o0..o0 + safe];
+                let dst1 = &mut out1[o1..o1 + safe];
+                for (d0, d1) in dst0.iter_mut().zip(dst1.iter_mut()) {
+                    let e0 = lut[(s0 & PROB_MASK) as usize];
+                    let e1 = lut[(s1 & PROB_MASK) as usize];
+                    *d0 = e0 as u8;
+                    *d1 = e1 as u8;
+                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+
+                    let f0 = s0 < RANS_L;
+                    let f1 = s1 < RANS_L;
+                    let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
+                    let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
+                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+                    b0 += usize::from(f0) << 1;
+                    b1 += usize::from(f1) << 1;
+                }
+                o0 += safe;
+                o1 += safe;
+            }
+
             l0.state = s0;
             l0.bpos = b0;
-            l0.rem_syms -= safe;
-            l0.out_pos += safe;
+            l0.rem_syms -= total_safe;
+            l0.out_pos = o0;
             l1.state = s1;
             l1.bpos = b1;
-            l1.rem_syms -= safe;
-            l1.out_pos += safe;
+            l1.rem_syms -= total_safe;
+            l1.out_pos = o1;
         } else {
             if l0.rem_syms > 0 && l0.bpos + 2 > l0.end_bpos {
                 l0.drain_current_split(stream, lut, out0)?;
@@ -1023,6 +1695,7 @@ fn decode_2way_groups(
     Ok(())
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn decode_4way_groups(
     stream: &[u8],
@@ -1044,7 +1717,7 @@ fn decode_4way_groups(
         && l2.cur_split < l2.end_split
         && l3.cur_split < l3.end_split
     {
-        let safe = l0
+        let mut safe = l0
             .rem_syms
             .min(l1.rem_syms)
             .min(l2.rem_syms)
@@ -1055,73 +1728,130 @@ fn decode_4way_groups(
             .min((l3.end_bpos.saturating_sub(l3.bpos)) >> 1);
 
         if safe > 0 {
-            let (mut s0, mut b0) = (l0.state, l0.bpos);
-            let (mut s1, mut b1) = (l1.state, l1.bpos);
-            let (mut s2, mut b2) = (l2.state, l2.bpos);
-            let (mut s3, mut b3) = (l3.state, l3.bpos);
+            let (mut s0, mut b0, mut o0) = (l0.state, l0.bpos, l0.out_pos);
+            let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
+            let (mut s2, mut b2, mut o2) = (l2.state, l2.bpos, l2.out_pos);
+            let (mut s3, mut b3, mut o3) = (l3.state, l3.bpos, l3.out_pos);
+            let total_safe = safe;
 
-            let dst0 = &mut out0[l0.out_pos..l0.out_pos + safe];
-            let dst1 = &mut out1[l1.out_pos..l1.out_pos + safe];
-            let dst2 = &mut out2[l2.out_pos..l2.out_pos + safe];
-            let dst3 = &mut out3[l3.out_pos..l3.out_pos + safe];
+            while safe >= 128 {
+                let src0: &[u8; 256] = stream[b0..b0 + 256].try_into().unwrap();
+                let src1: &[u8; 256] = stream[b1..b1 + 256].try_into().unwrap();
+                let src2: &[u8; 256] = stream[b2..b2 + 256].try_into().unwrap();
+                let src3: &[u8; 256] = stream[b3..b3 + 256].try_into().unwrap();
+                let dst0: &mut [u8; 128] = (&mut out0[o0..o0 + 128]).try_into().unwrap();
+                let dst1: &mut [u8; 128] = (&mut out1[o1..o1 + 128]).try_into().unwrap();
+                let dst2: &mut [u8; 128] = (&mut out2[o2..o2 + 128]).try_into().unwrap();
+                let dst3: &mut [u8; 128] = (&mut out3[o3..o3 + 128]).try_into().unwrap();
 
-            for (((d0, d1), d2), d3) in dst0
-                .iter_mut()
-                .zip(dst1.iter_mut())
-                .zip(dst2.iter_mut())
-                .zip(dst3.iter_mut())
-            {
-                let r0 = s0 & PROB_MASK;
-                let r1 = s1 & PROB_MASK;
-                let r2 = s2 & PROB_MASK;
-                let r3 = s3 & PROB_MASK;
-                let e0 = lut[r0 as usize];
-                let e1 = lut[r1 as usize];
-                let e2 = lut[r2 as usize];
-                let e3 = lut[r3 as usize];
-                *d0 = e0 as u8;
-                *d1 = e1 as u8;
-                *d2 = e2 as u8;
-                *d3 = e3 as u8;
-                s0 = ((e0 >> 20) + 1) * (s0 >> PROB_BITS) + (r0 - ((e0 >> 8) & PROB_MASK));
-                s1 = ((e1 >> 20) + 1) * (s1 >> PROB_BITS) + (r1 - ((e1 >> 8) & PROB_MASK));
-                s2 = ((e2 >> 20) + 1) * (s2 >> PROB_BITS) + (r2 - ((e2 >> 8) & PROB_MASK));
-                s3 = ((e3 >> 20) + 1) * (s3 >> PROB_BITS) + (r3 - ((e3 >> 8) & PROB_MASK));
+                let (mut i0, mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize, 0usize);
+                for k in 0..128usize {
+                    let e0 = lut[(s0 & PROB_MASK) as usize];
+                    let e1 = lut[(s1 & PROB_MASK) as usize];
+                    let e2 = lut[(s2 & PROB_MASK) as usize];
+                    let e3 = lut[(s3 & PROB_MASK) as usize];
+                    dst0[k] = e0 as u8;
+                    dst1[k] = e1 as u8;
+                    dst2[k] = e2 as u8;
+                    dst3[k] = e3 as u8;
+                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+                    s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
+                    s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
 
-                let f0 = s0 < RANS_L;
-                let f1 = s1 < RANS_L;
-                let f2 = s2 < RANS_L;
-                let f3 = s3 < RANS_L;
-                let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
-                let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
-                let w2 = u32::from(u16::from_le_bytes([stream[b2], stream[b2 + 1]]));
-                let w3 = u32::from(u16::from_le_bytes([stream[b3], stream[b3 + 1]]));
-                s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                s2 = if f2 { (s2 << 16) | w2 } else { s2 };
-                s3 = if f3 { (s3 << 16) | w3 } else { s3 };
-                b0 += usize::from(f0) << 1;
-                b1 += usize::from(f1) << 1;
-                b2 += usize::from(f2) << 1;
-                b3 += usize::from(f3) << 1;
+                    let f0 = s0 < RANS_L;
+                    let f1 = s1 < RANS_L;
+                    let f2 = s2 < RANS_L;
+                    let f3 = s3 < RANS_L;
+                    let w0 = read_u16_bounded(src0, i0);
+                    let w1 = read_u16_bounded(src1, i1);
+                    let w2 = read_u16_bounded(src2, i2);
+                    let w3 = read_u16_bounded(src3, i3);
+                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+                    s2 = if f2 { (s2 << 16) | w2 } else { s2 };
+                    s3 = if f3 { (s3 << 16) | w3 } else { s3 };
+                    i0 += usize::from(f0) << 1;
+                    i1 += usize::from(f1) << 1;
+                    i2 += usize::from(f2) << 1;
+                    i3 += usize::from(f3) << 1;
+                }
+
+                b0 += i0;
+                b1 += i1;
+                b2 += i2;
+                b3 += i3;
+                o0 += 128;
+                o1 += 128;
+                o2 += 128;
+                o3 += 128;
+                safe -= 128;
+            }
+
+            if safe > 0 {
+                let dst0 = &mut out0[o0..o0 + safe];
+                let dst1 = &mut out1[o1..o1 + safe];
+                let dst2 = &mut out2[o2..o2 + safe];
+                let dst3 = &mut out3[o3..o3 + safe];
+
+                for (((d0, d1), d2), d3) in dst0
+                    .iter_mut()
+                    .zip(dst1.iter_mut())
+                    .zip(dst2.iter_mut())
+                    .zip(dst3.iter_mut())
+                {
+                    let e0 = lut[(s0 & PROB_MASK) as usize];
+                    let e1 = lut[(s1 & PROB_MASK) as usize];
+                    let e2 = lut[(s2 & PROB_MASK) as usize];
+                    let e3 = lut[(s3 & PROB_MASK) as usize];
+                    *d0 = e0 as u8;
+                    *d1 = e1 as u8;
+                    *d2 = e2 as u8;
+                    *d3 = e3 as u8;
+                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+                    s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
+                    s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
+
+                    let f0 = s0 < RANS_L;
+                    let f1 = s1 < RANS_L;
+                    let f2 = s2 < RANS_L;
+                    let f3 = s3 < RANS_L;
+                    let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
+                    let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
+                    let w2 = u32::from(u16::from_le_bytes([stream[b2], stream[b2 + 1]]));
+                    let w3 = u32::from(u16::from_le_bytes([stream[b3], stream[b3 + 1]]));
+                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+                    s2 = if f2 { (s2 << 16) | w2 } else { s2 };
+                    s3 = if f3 { (s3 << 16) | w3 } else { s3 };
+                    b0 += usize::from(f0) << 1;
+                    b1 += usize::from(f1) << 1;
+                    b2 += usize::from(f2) << 1;
+                    b3 += usize::from(f3) << 1;
+                }
+                o0 += safe;
+                o1 += safe;
+                o2 += safe;
+                o3 += safe;
             }
 
             l0.state = s0;
             l0.bpos = b0;
-            l0.rem_syms -= safe;
-            l0.out_pos += safe;
+            l0.rem_syms -= total_safe;
+            l0.out_pos = o0;
             l1.state = s1;
             l1.bpos = b1;
-            l1.rem_syms -= safe;
-            l1.out_pos += safe;
+            l1.rem_syms -= total_safe;
+            l1.out_pos = o1;
             l2.state = s2;
             l2.bpos = b2;
-            l2.rem_syms -= safe;
-            l2.out_pos += safe;
+            l2.rem_syms -= total_safe;
+            l2.out_pos = o2;
             l3.state = s3;
             l3.bpos = b3;
-            l3.rem_syms -= safe;
-            l3.out_pos += safe;
+            l3.rem_syms -= total_safe;
+            l3.out_pos = o3;
         } else {
             if l0.rem_syms > 0 && l0.bpos + 2 > l0.end_bpos {
                 l0.drain_current_split(stream, lut, out0)?;
@@ -1249,12 +1979,25 @@ fn decode_recoil_internal(
     }
     let mode = src[hdr.pos];
     let body_pos = hdr.pos + 1;
-    let lut = build_decode_lut(&hdr.freq);
+    let active_used = &hdr.used[..hdr.n_syms];
 
     if mode == 0 {
-        return decode_mode_rans4(src, body_pos, out_len, &lut);
+        if out_len < COMPACT_LUT_THRESHOLD {
+            let sym_lut = build_compact_sym_lut(&hdr.info, active_used);
+            return decode_mode_rans4_compact(
+                src,
+                body_pos,
+                out_len,
+                hdr.max_freq,
+                &sym_lut,
+                &hdr.info,
+            );
+        }
+        let lut = build_decode_lut(&hdr.info, active_used);
+        return decode_mode_rans4(src, body_pos, out_len, hdr.max_freq, &lut);
     }
 
+    let lut = build_decode_lut(&hdr.info, active_used);
     let parsed = parse_recoil_table(src, body_pos, usize::from(mode), out_len)?;
     check_entropy_len_bound(out_len, parsed.stream.len() >> 1, 4, hdr.max_freq)?;
 
@@ -1644,5 +2387,40 @@ mod tests {
         non_canon_freq[32] = 0x80 | 5;
         non_canon_freq[33] = 0; // varint < 128 encoded in 2 bytes -> invalid
         assert!(decode_rans_recoil(&non_canon_freq, 16).is_err());
+    }
+
+    #[test]
+    fn block_and_lut_threshold_boundaries_roundtrip() {
+        // Exercise exact boundaries of the 64-byte Mode 0 block, 128-byte Recoil block,
+        // 256-byte stack encode fast path, and 4096-byte compact-vs-full LUT switch.
+        for len in [63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097] {
+            let data = gen_skewed(len);
+            let enc = encode_rans_recoil(&data, RecoilConfig::auto());
+            assert_eq!(decode_rans_recoil(&enc, len).unwrap(), data, "mode0 len={len}");
+            // Also verify Recoil multi-split around the 128-symbol block boundary.
+            if len >= 127 {
+                let enc4 = encode_rans_recoil(&data, RecoilConfig::splits(4));
+                for active in [1, 2, 4] {
+                    assert_eq!(
+                        decode_rans_recoil_with_splits(&enc4, len, active).unwrap(),
+                        data,
+                        "recoil4 len={len} active={active}"
+                    );
+                }
+            }
+        }
+
+        // Verify mulhi reciprocal in build_enc_tables matches exact `cur / total` at extremes.
+        for total in [2u64, 3, 7, 17, 255, 256, 4095, 4096, 4097, 65_535, 1 << 24] {
+            let recip = (1u128 << 64).div_ceil(u128::from(total));
+            for mult in [0u64, 1, 2, 2047, 4094, 4095] {
+                for rem_off in [0u64, 1, total / 2, total - 1] {
+                    let cur = mult * total + rem_off;
+                    let fast = ((u128::from(cur) * recip) >> 64) as u32;
+                    let exact = (cur / total) as u32;
+                    assert_eq!(fast, exact, "total={total} cur={cur}");
+                }
+            }
+        }
     }
 }

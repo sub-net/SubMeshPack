@@ -143,7 +143,7 @@ pub fn write_json(v: &Json, out: &mut String) {
             if abs < 9_007_199_254_740_992.0 {
                 let iv = *n as i64;
                 if (iv as f64) == *n {
-                    let _ = write!(out, "{iv}");
+                    write_i64(iv, out);
                     return;
                 }
             }
@@ -175,8 +175,36 @@ pub fn write_json(v: &Json, out: &mut String) {
     }
 }
 
+#[inline]
+fn write_i64(v: i64, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut n = if v < 0 {
+        out.push('-');
+        v.unsigned_abs()
+    } else {
+        v as u64
+    };
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
 pub fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -315,12 +343,16 @@ impl<'a> Parser<'a> {
 
     fn number(&mut self) -> Result<Json, &'static str> {
         let start = self.i;
-        if self.peek()? == b'-' {
+        let neg = if self.peek()? == b'-' {
             self.i += 1;
-        }
+            true
+        } else {
+            false
+        };
         if self.i >= self.b.len() {
             return Err("number");
         }
+        let int_start = self.i;
         if self.b[self.i] == b'0' {
             self.i += 1;
         } else if self.b[self.i].is_ascii_digit() {
@@ -330,7 +362,9 @@ impl<'a> Parser<'a> {
         } else {
             return Err("number");
         }
+        let mut is_float = false;
         if self.i < self.b.len() && self.b[self.i] == b'.' {
+            is_float = true;
             self.i += 1;
             if self.i >= self.b.len() || !self.b[self.i].is_ascii_digit() {
                 return Err("frac");
@@ -340,6 +374,7 @@ impl<'a> Parser<'a> {
             }
         }
         if self.i < self.b.len() && matches!(self.b[self.i], b'e' | b'E') {
+            is_float = true;
             self.i += 1;
             if self.i < self.b.len() && matches!(self.b[self.i], b'+' | b'-') {
                 self.i += 1;
@@ -350,6 +385,15 @@ impl<'a> Parser<'a> {
             while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
                 self.i += 1;
             }
+        }
+        // Fast path for exact integers (<= 15 digits fit losslessly in IEEE-754 f64).
+        if !is_float && (self.i - int_start) <= 15 {
+            let mut acc = 0u64;
+            for &d in &self.b[int_start..self.i] {
+                acc = acc * 10 + u64::from(d - b'0');
+            }
+            let n = if neg { -(acc as f64) } else { acc as f64 };
+            return Ok(Json::Num(n));
         }
         let s = core::str::from_utf8(&self.b[start..self.i]).map_err(|_| "utf8")?;
         let n: f64 = s.parse().map_err(|_| "parse num")?;

@@ -2,7 +2,6 @@
 //! `#![no_std]` + `alloc`, zero `unsafe`, `wasm32`-safe checked arithmetic.
 
 use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAX_ELEMS: usize = 64_000_000;
@@ -110,19 +109,28 @@ fn bit_width_u32(v: u32) -> u8 {
     (32 - v.leading_zeros()) as u8
 }
 
-enum LaneBuf<'a> {
+pub(crate) enum LaneBuf<'a> {
     Raw(&'a [u8]),
     Owned(Vec<u8>),
 }
 
 impl<'a> LaneBuf<'a> {
     #[inline]
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             LaneBuf::Raw(s) => s,
             LaneBuf::Owned(v) => v.as_slice(),
         }
     }
+}
+
+/// Decoded `u16` stream view that keeps byte-lane rANS lanes unfused so callers
+/// can merge lanes directly into their prediction-unwrap pass with zero
+/// intermediate `Vec<u16>` allocation.
+pub(crate) enum DecodedU16s<'a> {
+    Vec(Vec<u16>),
+    Lane1(LaneBuf<'a>),
+    Lane2(LaneBuf<'a>, LaneBuf<'a>),
 }
 
 // ---------------------------------------------------------------------------
@@ -225,9 +233,11 @@ fn decode_bp128_u16(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u16>
                 out.extend(blk_data.iter().map(|&x| u16::from(x)));
             }
             16 => {
-                for pair in blk_data.chunks_exact(2) {
-                    out.push(u16::from_le_bytes([pair[0], pair[1]]));
-                }
+                out.extend(
+                    blk_data
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                );
             }
             _ => {
                 let bw = u32::from(b);
@@ -677,10 +687,7 @@ fn encode_lane_rans4_u16(vals: &[u16], recoil: RecoilConfig) -> Vec<u8> {
     out.push(INT_LANE_RANS4);
     out.push(nlanes);
 
-    let mut lane = vec![0u8; vals.len()];
-    for (dst, &v) in lane.iter_mut().zip(vals.iter()) {
-        *dst = v as u8;
-    }
+    let mut lane: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
     write_lane(&mut out, &lane, recoil);
 
     if nlanes == 2 {
@@ -698,21 +705,23 @@ fn decode_lane_rans4_u16(
     count: usize,
 ) -> Result<Vec<u16>, &'static str> {
     let nlanes = read_u8(data, i)?;
-    if nlanes == 0 || nlanes > 2 {
-        return Err("lane count");
-    }
-    let mut out = Vec::with_capacity(count.min(PREALLOC_CAP));
-    if nlanes == 1 {
-        let l0 = read_lane(data, i, count)?;
-        out.extend(l0.as_slice().iter().map(|&b| u16::from(b)));
-    } else {
-        let l0 = read_lane(data, i, count)?;
-        let l1 = read_lane(data, i, count)?;
-        for (&b0, &b1) in l0.as_slice().iter().zip(l1.as_slice().iter()) {
-            out.push(u16::from(b0) | (u16::from(b1) << 8));
+    match nlanes {
+        1 => {
+            let l0 = read_lane(data, i, count)?;
+            Ok(l0.as_slice().iter().map(|&b| u16::from(b)).collect())
         }
+        2 => {
+            let l0 = read_lane(data, i, count)?;
+            let l1 = read_lane(data, i, count)?;
+            Ok(l0
+                .as_slice()
+                .iter()
+                .zip(l1.as_slice().iter())
+                .map(|(&b0, &b1)| u16::from(b0) | (u16::from(b1) << 8))
+                .collect())
+        }
+        _ => Err("lane count"),
     }
-    Ok(out)
 }
 
 fn encode_lane_rans4_u32(vals: &[u32], recoil: RecoilConfig) -> Vec<u8> {
@@ -733,8 +742,9 @@ fn encode_lane_rans4_u32(vals: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     out.push(INT_LANE_RANS4);
     out.push(nlanes);
 
-    let mut lane = vec![0u8; vals.len()];
-    for shift in 0..usize::from(nlanes) {
+    let mut lane: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
+    write_lane(&mut out, &lane, recoil);
+    for shift in 1..usize::from(nlanes) {
         let sh = (shift * 8) as u32;
         for (dst, &v) in lane.iter_mut().zip(vals.iter()) {
             *dst = (v >> sh) as u8;
@@ -750,52 +760,51 @@ fn decode_lane_rans4_u32(
     count: usize,
 ) -> Result<Vec<u32>, &'static str> {
     let nlanes = read_u8(data, i)?;
-    if nlanes == 0 || nlanes > 4 {
-        return Err("lane count");
-    }
-    let mut out = Vec::with_capacity(count.min(PREALLOC_CAP));
     match nlanes {
         1 => {
             let l0 = read_lane(data, i, count)?;
-            out.extend(l0.as_slice().iter().map(|&b| u32::from(b)));
+            Ok(l0.as_slice().iter().map(|&b| u32::from(b)).collect())
         }
         2 => {
             let l0 = read_lane(data, i, count)?;
             let l1 = read_lane(data, i, count)?;
-            for (&b0, &b1) in l0.as_slice().iter().zip(l1.as_slice().iter()) {
-                out.push(u32::from(b0) | (u32::from(b1) << 8));
-            }
+            Ok(l0
+                .as_slice()
+                .iter()
+                .zip(l1.as_slice().iter())
+                .map(|(&b0, &b1)| u32::from(b0) | (u32::from(b1) << 8))
+                .collect())
         }
         3 => {
             let l0 = read_lane(data, i, count)?;
             let l1 = read_lane(data, i, count)?;
             let l2 = read_lane(data, i, count)?;
-            for ((&b0, &b1), &b2) in l0
+            Ok(l0
                 .as_slice()
                 .iter()
                 .zip(l1.as_slice().iter())
                 .zip(l2.as_slice().iter())
-            {
-                out.push(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16));
-            }
+                .map(|((&b0, &b1), &b2)| {
+                    u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16)
+                })
+                .collect())
         }
-        _ => {
+        4 => {
             let l0 = read_lane(data, i, count)?;
             let l1 = read_lane(data, i, count)?;
             let l2 = read_lane(data, i, count)?;
             let l3 = read_lane(data, i, count)?;
-            for (((&b0, &b1), &b2), &b3) in l0
+            Ok(l0
                 .as_slice()
                 .iter()
                 .zip(l1.as_slice().iter())
                 .zip(l2.as_slice().iter())
                 .zip(l3.as_slice().iter())
-            {
-                out.push(u32::from_le_bytes([b0, b1, b2, b3]));
-            }
+                .map(|(((&b0, &b1), &b2), &b3)| u32::from_le_bytes([b0, b1, b2, b3]))
+                .collect())
         }
+        _ => Err("lane count"),
     }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -834,6 +843,39 @@ pub fn encode_u16s_with_recoil(vals: &[u16], out: &mut Vec<u8>, recoil: RecoilCo
 /// Encode a `u16` stream into `out` (0 bytes emitted when `vals` is empty).
 pub fn encode_u16s(vals: &[u16], out: &mut Vec<u8>) {
     encode_u16s_with_recoil(vals, out, RecoilConfig::auto());
+}
+
+/// Decode a `u16` stream starting at `data[*i]`, returning raw byte lanes
+/// without merging when encoded with `INT_LANE_RANS4`.
+pub(crate) fn decode_u16s_raw_at<'a>(
+    data: &'a [u8],
+    i: &mut usize,
+    count: usize,
+) -> Result<DecodedU16s<'a>, &'static str> {
+    if count > MAX_ELEMS {
+        return Err("int count");
+    }
+    if count == 0 {
+        return Ok(DecodedU16s::Vec(Vec::new()));
+    }
+    let tag = read_u8(data, i)?;
+    match tag {
+        INT_BP128 => Ok(DecodedU16s::Vec(decode_bp128_u16(data, i, count)?)),
+        INT_STREAM_VBYTE => Ok(DecodedU16s::Vec(decode_svb_u16(data, i, count)?)),
+        INT_LANE_RANS4 => {
+            let nlanes = read_u8(data, i)?;
+            match nlanes {
+                1 => Ok(DecodedU16s::Lane1(read_lane(data, i, count)?)),
+                2 => {
+                    let l0 = read_lane(data, i, count)?;
+                    let l1 = read_lane(data, i, count)?;
+                    Ok(DecodedU16s::Lane2(l0, l1))
+                }
+                _ => Err("lane count"),
+            }
+        }
+        _ => Err("int codec"),
+    }
 }
 
 /// Decode a `u16` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
@@ -931,6 +973,7 @@ pub fn decode_u32s(data: &[u8], count: usize) -> Result<Vec<u32>, &'static str> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn zigzag_roundtrip_extremes() {

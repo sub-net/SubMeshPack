@@ -11,8 +11,8 @@ use crate::glb::{
     SceneSkeleton,
 };
 use crate::index_codec::{
-    build_pred_plan, decode_indices, encode_indices_with_options, triangles_winding_equal,
-    IndexMode,
+    build_pred_plan, build_pred_plan_neighbor, decode_indices_bounded, encode_indices_with_options,
+    triangles_winding_equal, IndexMode,
 };
 use crate::int_codec::{
     read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le, MAX_ELEMS,
@@ -112,6 +112,9 @@ pub struct SmpHeader {
 
 /// Alias for [`SmpHeader`].
 pub type HeaderInfo = SmpHeader;
+
+/// Alias for [`PrimMesh`] returned by zero-rebuild primitive buffer decoding.
+pub type DecodedPrimBuffers = PrimMesh;
 
 impl SmpHeader {
     pub const fn has_scene(&self) -> bool {
@@ -222,13 +225,20 @@ fn compute_global_grid_aabb(prims: &[PrimMesh]) -> Result<Option<GlobalGridAabb>
         for attr in &prim.attrs {
             if attr.name == "POSITION" && attr.comp_type == 5126 && attr.ncomp == 3 && attr.count > 0
             {
-                let vals = f32s(&attr.bytes)?;
-                if vals.len() != (attr.count as usize).saturating_mul(3) {
+                let expect = (attr.count as usize)
+                    .checked_mul(12)
+                    .ok_or("attr bytes")?;
+                if attr.bytes.len() != expect {
                     return Err("attr bytes");
                 }
-                for chunk in vals.chunks_exact(3) {
+                for chunk in attr.bytes.chunks_exact(12) {
+                    let xyz = [
+                        f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                        f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                        f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                    ];
                     for c in 0..3 {
-                        let v = chunk[c];
+                        let v = xyz[c];
                         if !v.is_finite() {
                             return Err("non-finite attr");
                         }
@@ -257,6 +267,136 @@ pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
     encode_with_options(mesh, &EncodeOptions::default())
 }
 
+fn encode_prim(
+    prim: &PrimMesh,
+    opts: &EncodeOptions,
+    attr_opts: &AttrEncodeOptions,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    if prim.mode > 6 {
+        return Err("mode");
+    }
+    if prim.attrs.is_empty() || prim.attrs.len() > 255 {
+        return Err("nattr");
+    }
+    if (prim.vertex_count as usize) > MAX_ELEMS || (prim.index_count as usize) > MAX_ELEMS {
+        return Err("attr overflow");
+    }
+    let idx_ct_u16 = u16::try_from(prim.index_comp_type).map_err(|_| "ict")?;
+    let expect_idx_bytes = if prim.index_comp_type == 0 {
+        if prim.index_count != 0 {
+            return Err("idx count");
+        }
+        0usize
+    } else {
+        let w = match prim.index_comp_type {
+            5121 => 1usize,
+            5123 => 2,
+            5125 => 4,
+            _ => return Err("ict"),
+        };
+        (prim.index_count as usize)
+            .checked_mul(w)
+            .ok_or("idx overflow")?
+    };
+    if prim.indices.len() != expect_idx_bytes {
+        return Err("idx bytes");
+    }
+
+    let (idx_codec, idx_payload, emitted_idx_u32s) = encode_indices_with_options(
+        &prim.indices,
+        prim.index_comp_type,
+        prim.mode,
+        opts.index_mode,
+        opts.recoil,
+    )?;
+    if emitted_idx_u32s.iter().any(|&v| v >= prim.vertex_count) {
+        return Err("idx range");
+    }
+    let pred_plan = if prim.mode == 4 && !emitted_idx_u32s.is_empty() {
+        build_pred_plan(&emitted_idx_u32s, prim.vertex_count)
+    } else {
+        None
+    };
+
+    write_u32_le(out, prim.vertex_count);
+    write_u32_le(out, prim.index_count);
+    write_u16_le(out, idx_ct_u16);
+    out.push(prim.mode as u8);
+    out.push(prim.attrs.len() as u8);
+    out.push(idx_codec);
+    write_u32_le(
+        out,
+        u32::try_from(idx_payload.len()).map_err(|_| "idx payload len")?,
+    );
+    out.extend_from_slice(&idx_payload);
+
+    #[cfg(feature = "parallel")]
+    if prim.attrs.len() > 1 && prim.vertex_count >= 4096 {
+        use rayon::prelude::*;
+        let plan_ref = pred_plan.as_ref();
+        let encoded_attrs: Vec<(u16, u8, Vec<u8>)> = prim
+            .attrs
+            .par_iter()
+            .map(|attr| {
+                let name = attr.name.as_bytes();
+                if name.is_empty() || name.len() > 255 {
+                    return Err("name");
+                }
+                if attr.count != prim.vertex_count {
+                    return Err("attr count mismatch");
+                }
+                let ct_u16 = u16::try_from(attr.comp_type).map_err(|_| "ctype")?;
+                let _ = comp_type_size(attr.comp_type)?;
+                let (attr_codec, attr_payload) =
+                    encode_attr_with_options(attr, plan_ref, attr_opts)?;
+                Ok((ct_u16, attr_codec, attr_payload))
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
+        for (attr, (ct_u16, attr_codec, attr_payload)) in prim.attrs.iter().zip(encoded_attrs) {
+            let name = attr.name.as_bytes();
+            out.push(name.len() as u8);
+            out.extend_from_slice(name);
+            write_u16_le(out, ct_u16);
+            out.push(attr.ncomp);
+            out.push(if attr.normalized { ATTR_NORMALIZED } else { 0 });
+            out.push(attr_codec);
+            write_u32_le(
+                out,
+                u32::try_from(attr_payload.len()).map_err(|_| "attr payload len")?,
+            );
+            out.extend_from_slice(&attr_payload);
+        }
+        return Ok(());
+    }
+
+    for attr in &prim.attrs {
+        let name = attr.name.as_bytes();
+        if name.is_empty() || name.len() > 255 {
+            return Err("name");
+        }
+        if attr.count != prim.vertex_count {
+            return Err("attr count mismatch");
+        }
+        let ct_u16 = u16::try_from(attr.comp_type).map_err(|_| "ctype")?;
+        let _ = comp_type_size(attr.comp_type)?;
+        let (attr_codec, attr_payload) =
+            encode_attr_with_options(attr, pred_plan.as_ref(), attr_opts)?;
+        out.push(name.len() as u8);
+        out.extend_from_slice(name);
+        write_u16_le(out, ct_u16);
+        out.push(attr.ncomp);
+        out.push(if attr.normalized { ATTR_NORMALIZED } else { 0 });
+        out.push(attr_codec);
+        write_u32_le(
+            out,
+            u32::try_from(attr_payload.len()).map_err(|_| "attr payload len")?,
+        );
+        out.extend_from_slice(&attr_payload);
+    }
+    Ok(())
+}
+
 /// Encode a parsed GLB mesh with explicit `SMP4` options.
 pub fn encode_with_options(mesh: &GlbMesh, opts: &EncodeOptions) -> Result<Vec<u8>, &'static str> {
     if !(12..=16).contains(&opts.pos_bits) {
@@ -278,91 +418,40 @@ pub fn encode_with_options(mesh: &GlbMesh, opts: &EncodeOptions) -> Result<Vec<u
         recoil: opts.recoil,
     };
 
-    let mut mesh_sec = Vec::new();
-    for prim in &mesh.prims {
-        if prim.mode > 6 {
-            return Err("mode");
+    #[cfg(feature = "parallel")]
+    let mesh_sec: Vec<u8> = if mesh.prims.len() > 1 {
+        use rayon::prelude::*;
+        let encoded_prims: Vec<Vec<u8>> = mesh
+            .prims
+            .par_iter()
+            .map(|prim| {
+                let mut buf = Vec::new();
+                encode_prim(prim, opts, &attr_opts, &mut buf)?;
+                Ok(buf)
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
+        let total_len: usize = encoded_prims.iter().map(Vec::len).sum();
+        let mut combined = Vec::with_capacity(total_len);
+        for buf in encoded_prims {
+            combined.extend_from_slice(&buf);
         }
-        if prim.attrs.is_empty() || prim.attrs.len() > 255 {
-            return Err("nattr");
+        combined
+    } else {
+        let mut mesh_sec = Vec::new();
+        for prim in &mesh.prims {
+            encode_prim(prim, opts, &attr_opts, &mut mesh_sec)?;
         }
-        if (prim.vertex_count as usize) > MAX_ELEMS || (prim.index_count as usize) > MAX_ELEMS {
-            return Err("attr overflow");
-        }
-        let idx_ct_u16 = u16::try_from(prim.index_comp_type).map_err(|_| "ict")?;
-        let expect_idx_bytes = if prim.index_comp_type == 0 {
-            if prim.index_count != 0 {
-                return Err("idx count");
-            }
-            0usize
-        } else {
-            let w = match prim.index_comp_type {
-                5121 => 1usize,
-                5123 => 2,
-                5125 => 4,
-                _ => return Err("ict"),
-            };
-            (prim.index_count as usize)
-                .checked_mul(w)
-                .ok_or("idx overflow")?
-        };
-        if prim.indices.len() != expect_idx_bytes {
-            return Err("idx bytes");
-        }
+        mesh_sec
+    };
 
-        let (idx_codec, idx_payload, emitted_idx_u32s) = encode_indices_with_options(
-            &prim.indices,
-            prim.index_comp_type,
-            prim.mode,
-            opts.index_mode,
-            opts.recoil,
-        )?;
-        if emitted_idx_u32s.iter().any(|&v| v >= prim.vertex_count) {
-            return Err("idx range");
+    #[cfg(not(feature = "parallel"))]
+    let mesh_sec: Vec<u8> = {
+        let mut mesh_sec = Vec::new();
+        for prim in &mesh.prims {
+            encode_prim(prim, opts, &attr_opts, &mut mesh_sec)?;
         }
-        let pred_plan = if prim.mode == 4 && !emitted_idx_u32s.is_empty() {
-            build_pred_plan(&emitted_idx_u32s, prim.vertex_count)
-        } else {
-            None
-        };
-
-        write_u32_le(&mut mesh_sec, prim.vertex_count);
-        write_u32_le(&mut mesh_sec, prim.index_count);
-        write_u16_le(&mut mesh_sec, idx_ct_u16);
-        mesh_sec.push(prim.mode as u8);
-        mesh_sec.push(prim.attrs.len() as u8);
-        mesh_sec.push(idx_codec);
-        write_u32_le(
-            &mut mesh_sec,
-            u32::try_from(idx_payload.len()).map_err(|_| "idx payload len")?,
-        );
-        mesh_sec.extend_from_slice(&idx_payload);
-
-        for attr in &prim.attrs {
-            let name = attr.name.as_bytes();
-            if name.is_empty() || name.len() > 255 {
-                return Err("name");
-            }
-            if attr.count != prim.vertex_count {
-                return Err("attr count mismatch");
-            }
-            let ct_u16 = u16::try_from(attr.comp_type).map_err(|_| "ctype")?;
-            let _ = comp_type_size(attr.comp_type)?;
-            let (attr_codec, attr_payload) =
-                encode_attr_with_options(attr, pred_plan.as_ref(), &attr_opts)?;
-            mesh_sec.push(name.len() as u8);
-            mesh_sec.extend_from_slice(name);
-            write_u16_le(&mut mesh_sec, ct_u16);
-            mesh_sec.push(attr.ncomp);
-            mesh_sec.push(if attr.normalized { ATTR_NORMALIZED } else { 0 });
-            mesh_sec.push(attr_codec);
-            write_u32_le(
-                &mut mesh_sec,
-                u32::try_from(attr_payload.len()).map_err(|_| "attr payload len")?,
-            );
-            mesh_sec.extend_from_slice(&attr_payload);
-        }
-    }
+        mesh_sec
+    };
 
     let mut flags = 0u8;
     if opts.global_grid {
@@ -427,6 +516,51 @@ pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
         None
     };
     Ok(DecodedMesh { prims, scene })
+}
+
+/// Pre-index all primitive byte ranges `(start, end)` within an `SMP4` buffer.
+///
+/// Validates the header and mesh section framing once so repeated calls to
+/// [`decode_smp_prim_buffers_at`] decode individual primitives in $O(1)$ without
+/// re-checking the header CRC or rescanning earlier primitives.
+pub fn index_prim_offsets(smp: &[u8]) -> Result<Vec<(usize, usize)>, &'static str> {
+    let hdr = read_header(smp)?;
+    let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
+    let mesh_bytes = &smp[HEADER_LEN..mesh_end];
+    let nprims = hdr.nprims as usize;
+    if nprims > mesh_bytes.len() / 17 {
+        return Err("nprims");
+    }
+    let mut i = 0usize;
+    let mut offsets = Vec::with_capacity(nprims);
+    for _ in 0..nprims {
+        let start = i;
+        skip_prim(mesh_bytes, &mut i)?;
+        offsets.push((HEADER_LEN + start, HEADER_LEN + i));
+    }
+    if i != mesh_bytes.len() {
+        return Err("mesh trailing");
+    }
+    Ok(offsets)
+}
+
+/// Decode a single primitive directly from a pre-indexed byte range `(start, end)`
+/// returned by [`index_prim_offsets`].
+pub fn decode_smp_prim_buffers_at(
+    smp: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<DecodedPrimBuffers, &'static str> {
+    if start > end || end > smp.len() {
+        return Err("prim range");
+    }
+    let slice = &smp[start..end];
+    let mut pos = 0usize;
+    let prim = decode_prim(slice, &mut pos)?;
+    if pos != slice.len() {
+        return Err("mesh trailing");
+    }
+    Ok(prim)
 }
 
 /// Zero-rebuild random-access primitive decoder: skips earlier primitives in O(1)
@@ -509,14 +643,35 @@ fn skip_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn attr_needs_pred_plan(attr_codec: u8, payload: &[u8]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PredPlanKind {
+    None,
+    NeighborOnly,
+    Full,
+}
+
+impl PredPlanKind {
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Full, _) | (_, Self::Full) => Self::Full,
+            (Self::NeighborOnly, _) | (_, Self::NeighborOnly) => Self::NeighborOnly,
+            _ => Self::None,
+        }
+    }
+}
+
+#[inline]
+fn attr_pred_plan_kind(attr_codec: u8, payload: &[u8]) -> PredPlanKind {
     match attr_codec {
-        ATTR_QUANT16_PARALLELOGRAM
-        | ATTR_QUANT16_PARA_DECORR
-        | ATTR_QUANT16_PALETTE
-        | ATTR_INT_DELTA => true,
-        ATTR_OCT_NORMAL => payload.get(1) != Some(&0),
-        _ => false,
+        ATTR_QUANT16_PARALLELOGRAM | ATTR_QUANT16_PARA_DECORR => PredPlanKind::Full,
+        ATTR_QUANT16_PALETTE | ATTR_INT_DELTA => PredPlanKind::NeighborOnly,
+        ATTR_OCT_NORMAL => match payload.get(1) {
+            Some(&0) => PredPlanKind::None,
+            Some(&1) => PredPlanKind::NeighborOnly,
+            _ => PredPlanKind::Full,
+        },
+        _ => PredPlanKind::None,
     }
 }
 
@@ -547,20 +702,12 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
     if idx_end > mesh_bytes.len() {
         return Err("idx payload");
     }
-    let (indices, idx_u32s) = decode_indices(
-        idx_codec,
-        &mesh_bytes[*i..idx_end],
-        index_comp_type,
-        index_count,
-    )?;
+    let idx_payload = &mesh_bytes[*i..idx_end];
     *i = idx_end;
 
-    if idx_u32s.iter().any(|&v| v >= vertex_count) {
-        return Err("idx range");
-    }
-
-    // Parse attribute headers first so PredPlan is built at most once (lazily)
-    // and large single-primitive attributes can decode concurrently under `parallel`.
+    // Parse attribute headers first so we know the exact `PredPlanKind` needed
+    // before decoding indices (allowing `need_u32 = false` when no plan is needed)
+    // and can decode large single-primitive attributes concurrently under `parallel`.
     struct AttrSlice<'a> {
         name: String,
         comp_type: u32,
@@ -568,10 +715,11 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
         normalized: bool,
         attr_codec: u8,
         payload: &'a [u8],
+        plan_kind: PredPlanKind,
     }
 
     let mut attr_slices = Vec::with_capacity(nattr);
-    let mut need_pred_plan = false;
+    let mut prim_plan_kind = PredPlanKind::None;
     for _ in 0..nattr {
         if *i >= mesh_bytes.len() {
             return Err("attr hdr");
@@ -585,8 +733,9 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
         if name_end > mesh_bytes.len() {
             return Err("attr hdr");
         }
-        let name =
-            String::from_utf8(mesh_bytes[*i..name_end].to_vec()).map_err(|_| "name utf8")?;
+        let name = core::str::from_utf8(&mesh_bytes[*i..name_end])
+            .map(String::from)
+            .map_err(|_| "name utf8")?;
         *i = name_end;
         let comp_type = read_u16_le(mesh_bytes, i)? as u32;
         if *i + 3 > mesh_bytes.len() {
@@ -609,9 +758,8 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
         }
         let payload = &mesh_bytes[*i..attr_end];
         *i = attr_end;
-        if attr_needs_pred_plan(attr_codec, payload) {
-            need_pred_plan = true;
-        }
+        let plan_kind = attr_pred_plan_kind(attr_codec, payload);
+        prim_plan_kind = prim_plan_kind.merge(plan_kind);
         attr_slices.push(AttrSlice {
             name,
             comp_type,
@@ -619,11 +767,26 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
             normalized,
             attr_codec,
             payload,
+            plan_kind,
         });
     }
 
-    let pred_plan = if need_pred_plan && mode == 4 && !idx_u32s.is_empty() {
-        build_pred_plan(&idx_u32s, vertex_count)
+    let need_u32 = prim_plan_kind != PredPlanKind::None && mode == 4 && index_count > 0;
+    let (indices, idx_u32s) = decode_indices_bounded(
+        idx_codec,
+        idx_payload,
+        index_comp_type,
+        index_count,
+        vertex_count,
+        need_u32,
+    )?;
+
+    let pred_plan = if need_u32 && !idx_u32s.is_empty() {
+        match prim_plan_kind {
+            PredPlanKind::None => None,
+            PredPlanKind::NeighborOnly => build_pred_plan_neighbor(&idx_u32s, vertex_count),
+            PredPlanKind::Full => build_pred_plan(&idx_u32s, vertex_count),
+        }
     } else {
         None
     };
@@ -635,7 +798,7 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
         attr_slices
             .into_par_iter()
             .map(|a| {
-                let p = if attr_needs_pred_plan(a.attr_codec, a.payload) {
+                let p = if a.plan_kind != PredPlanKind::None {
                     plan_ref
                 } else {
                     None
@@ -661,7 +824,7 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
     } else {
         let mut out = Vec::with_capacity(attr_slices.len());
         for a in attr_slices {
-            let p = if attr_needs_pred_plan(a.attr_codec, a.payload) {
+            let p = if a.plan_kind != PredPlanKind::None {
                 pred_plan.as_ref()
             } else {
                 None
@@ -690,7 +853,7 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
     let attrs: Vec<AttrStream> = {
         let mut out = Vec::with_capacity(attr_slices.len());
         for a in attr_slices {
-            let p = if attr_needs_pred_plan(a.attr_codec, a.payload) {
+            let p = if a.plan_kind != PredPlanKind::None {
                 pred_plan.as_ref()
             } else {
                 None
