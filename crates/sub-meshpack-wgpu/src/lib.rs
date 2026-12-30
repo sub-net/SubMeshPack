@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod meshlet;
+
 use std::fmt;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -26,12 +28,20 @@ use sub_meshpack_core::{
     decode_quantized, QuantizedAttr, QuantizedAttrData, QuantizedPrim,
 };
 
+pub use meshlet::{
+    DrawIndexedIndirectArgs, FrustumCullConfig, GpuMeshletBuffers, GpuMeshletPipeline,
+    MESHLET_UNPACK_WGSL, MESHLET_WORKGROUP_SIZE,
+};
+
 /// WGSL compute shader source containing `unpack_quant16`, `unpack_oct_normal`,
 /// `unpack_palette_f32`, and `unpack_raw_words`.
 pub const VERTEX_UNPACK_WGSL: &str = include_str!("shaders/vertex_unpack.wgsl");
 
 /// All WGSL shader modules bundled in this crate (`(filename, source)`).
-pub const SHADER_MODULES: &[(&str, &str)] = &[("vertex_unpack.wgsl", VERTEX_UNPACK_WGSL)];
+pub const SHADER_MODULES: &[(&str, &str)] = &[
+    ("vertex_unpack.wgsl", VERTEX_UNPACK_WGSL),
+    ("meshlet_unpack.wgsl", MESHLET_UNPACK_WGSL),
+];
 
 /// Default number of ring slots used by [`MeshUnpackRing::new`] (double-buffered).
 pub const DEFAULT_RING_SLOTS: usize = 2;

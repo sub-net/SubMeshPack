@@ -15,6 +15,9 @@ use crate::glb::{
     comp_type_size, f32s, u32s_from_indices, AttrStream, GlbMesh, PrimBinding, PrimMesh,
     SceneSkeleton,
 };
+use crate::gpu_meshlet::{
+    build_gpu_meshlets, decode_gpu_meshlet_pack, encode_gpu_meshlet_pack, GpuMeshletPack,
+};
 use crate::index_codec::{
     build_pred_plan, encode_indices_with_options, finish_indices_with_plan,
     prepare_indices_decode_with_par, triangles_winding_equal, IndexMode, IndexPlanMode,
@@ -35,8 +38,12 @@ pub const FLAG_HAS_SCENE: u8 = 1 << 0;
 pub const FLAG_SCENE_JSON_COMPRESSED: u8 = 1 << 1;
 pub const FLAG_GLOBAL_GRID: u8 = 1 << 2;
 pub const FLAG_RECOIL_SPLITS: u8 = 1 << 3;
-const ALL_FLAGS: u8 =
-    FLAG_HAS_SCENE | FLAG_SCENE_JSON_COMPRESSED | FLAG_GLOBAL_GRID | FLAG_RECOIL_SPLITS;
+pub const FLAG_GPU_MESHLETS: u8 = 1 << 4;
+const ALL_FLAGS: u8 = FLAG_HAS_SCENE
+    | FLAG_SCENE_JSON_COMPRESSED
+    | FLAG_GLOBAL_GRID
+    | FLAG_RECOIL_SPLITS
+    | FLAG_GPU_MESHLETS;
 
 const ATTR_NORMALIZED: u8 = 1;
 const MAX_SCENE_BYTES: usize = MAX_ELEMS;
@@ -137,6 +144,10 @@ impl SmpHeader {
     pub const fn recoil_splits(&self) -> bool {
         (self.flags & FLAG_RECOIL_SPLITS) != 0
     }
+
+    pub const fn gpu_meshlets(&self) -> bool {
+        (self.flags & FLAG_GPU_MESHLETS) != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -203,7 +214,12 @@ pub fn read_header(bytes: &[u8]) -> Result<SmpHeader, &'static str> {
         return Err("flags");
     }
     let pos_bits = bytes[6];
-    if !(12..=16).contains(&pos_bits) {
+    let min_pos_bits = if (flags & FLAG_GPU_MESHLETS) != 0 {
+        8
+    } else {
+        12
+    };
+    if !(min_pos_bits..=16).contains(&pos_bits) {
         return Err("pos bits");
     }
     let normal_bits = bytes[7];
@@ -525,10 +541,78 @@ pub fn encode_with_options(mesh: &GlbMesh, opts: &EncodeOptions) -> Result<Vec<u
     Ok(out)
 }
 
+/// Encode all primitives of a [`GlbMesh`] into an `SMP4` container carrying
+/// Tier 2 self-contained GPU meshlet packs (`FLAG_GPU_MESHLETS`).
+pub fn encode_gpu_meshlets(mesh: &GlbMesh, pos_bits: u8) -> Result<Vec<u8>, &'static str> {
+    if !(8..=16).contains(&pos_bits) {
+        return Err("pos bits");
+    }
+    let nprims = u32::try_from(mesh.prims.len()).map_err(|_| "nprims")?;
+
+    let mut mesh_sec = Vec::new();
+    for prim in &mesh.prims {
+        let pack = build_gpu_meshlets(prim, pos_bits)?;
+        let pack_bytes = encode_gpu_meshlet_pack(&pack);
+        write_u32_le(
+            &mut mesh_sec,
+            u32::try_from(pack_bytes.len()).map_err(|_| "meshlet payload len")?,
+        );
+        mesh_sec.extend_from_slice(&pack_bytes);
+    }
+
+    let mut out = Vec::with_capacity(HEADER_LEN + mesh_sec.len());
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.push(FLAG_GPU_MESHLETS);
+    out.push(pos_bits);
+    out.push(10);
+    write_u32_le(&mut out, nprims);
+    write_u64_le(&mut out, mesh_sec.len() as u64);
+    write_u64_le(&mut out, 0);
+    let hdr_crc = crc32c(&out[0..28]);
+    write_u32_le(&mut out, hdr_crc);
+    out.extend_from_slice(&mesh_sec);
+    Ok(out)
+}
+
+/// Decode Tier 2 self-contained GPU meshlet packs from an `SMP4` container written
+/// by [`encode_gpu_meshlets`] (`FLAG_GPU_MESHLETS`).
+pub fn decode_gpu_meshlets(bytes: &[u8]) -> Result<Vec<GpuMeshletPack>, &'static str> {
+    let hdr = read_header(bytes)?;
+    if !hdr.gpu_meshlets() {
+        return Err("not gpu meshlets");
+    }
+    let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
+    let mesh_bytes = &bytes[HEADER_LEN..mesh_end];
+    let nprims = usize::try_from(hdr.nprims).map_err(|_| "nprims")?;
+    if nprims > mesh_bytes.len() / 4 {
+        return Err("nprims");
+    }
+
+    let mut i = 0usize;
+    let mut packs = Vec::with_capacity(nprims);
+    for _ in 0..nprims {
+        let len = usize::try_from(read_u32_le(mesh_bytes, &mut i)?).map_err(|_| "meshlet len")?;
+        let end = i.checked_add(len).ok_or("meshlet len")?;
+        if end > mesh_bytes.len() {
+            return Err("meshlet trunc");
+        }
+        packs.push(decode_gpu_meshlet_pack(&mesh_bytes[i..end])?);
+        i = end;
+    }
+    if i != mesh_bytes.len() {
+        return Err("mesh trailing");
+    }
+    Ok(packs)
+}
+
 /// Fast engine decode path: decodes ONLY the Mesh Section (`bytes[32 .. 32 + mesh_len]`)
 /// and skips JSON, images, skins, and animations.
 pub fn decode(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
     let hdr = read_header(bytes)?;
+    if hdr.gpu_meshlets() {
+        return Err("gpu meshlets");
+    }
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
     let prims = decode_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
     Ok(DecodedMesh { prims, scene: None })
@@ -540,6 +624,9 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
 /// vertex gather), returning compact quantized planes ready for GPU compute unpack.
 pub fn decode_quantized(bytes: &[u8]) -> Result<QuantizedMesh, &'static str> {
     let hdr = read_header(bytes)?;
+    if hdr.gpu_meshlets() {
+        return Err("gpu meshlets");
+    }
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
     let prims =
         decode_quantized_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
@@ -549,6 +636,9 @@ pub fn decode_quantized(bytes: &[u8]) -> Result<QuantizedMesh, &'static str> {
 /// Full decode path: decodes both the Mesh Section and optional Scene Section for `unpack_glb`.
 pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
     let hdr = read_header(bytes)?;
+    if hdr.gpu_meshlets() {
+        return Err("gpu meshlets");
+    }
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
     let prims = decode_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
     let scene = if hdr.has_scene() {
@@ -570,6 +660,9 @@ pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
 /// re-checking the header CRC or rescanning earlier primitives.
 pub fn index_prim_offsets(smp: &[u8]) -> Result<Vec<(usize, usize)>, &'static str> {
     let hdr = read_header(smp)?;
+    if hdr.gpu_meshlets() {
+        return Err("gpu meshlets");
+    }
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
     let mesh_bytes = &smp[HEADER_LEN..mesh_end];
     let nprims = hdr.nprims as usize;
@@ -612,6 +705,9 @@ pub fn decode_smp_prim_buffers_at(
 /// per primitive and decodes only primitive `prim_idx`.
 pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<PrimMesh, &'static str> {
     let hdr = read_header(bytes)?;
+    if hdr.gpu_meshlets() {
+        return Err("gpu meshlets");
+    }
     if prim_idx >= hdr.nprims {
         return Err("prim index");
     }
@@ -1368,6 +1464,9 @@ pub fn decode_phase_stats(bytes: &[u8]) -> Result<DecodePhaseStats, &'static str
     use std::time::Instant;
 
     let hdr = read_header(bytes)?;
+    if hdr.gpu_meshlets() {
+        return Err("gpu meshlets");
+    }
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
     let mesh_bytes = &bytes[HEADER_LEN..mesh_end];
     let nprims = hdr.nprims as usize;

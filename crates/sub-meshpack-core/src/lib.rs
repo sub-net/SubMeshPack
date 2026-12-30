@@ -17,6 +17,7 @@ pub mod attr_codec;
 pub mod codec;
 pub mod glb;
 pub mod glb_out;
+pub mod gpu_meshlet;
 pub mod index_codec;
 pub mod int_codec;
 pub mod json;
@@ -28,15 +29,20 @@ pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
 #[cfg(feature = "std")]
 pub use codec::{decode_phase_stats, DecodePhaseStats};
 pub use codec::{
-    compare_quant, crc32c, decode, decode_quantized, decode_smp_header, decode_smp_prim_buffers,
-    decode_smp_prim_buffers_at, decode_with_scene, encode, encode_with_options,
-    index_prim_offsets, read_header, DecodedMesh, DecodedPrimBuffers, EncodeOptions, HeaderInfo,
-    QuantError, QuantizedAttr, QuantizedAttrData, QuantizedMesh, QuantizedPrim, SmpHeader,
-    FLAG_GLOBAL_GRID, FLAG_HAS_SCENE, FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN,
-    MAGIC, VERSION,
+    compare_quant, crc32c, decode, decode_gpu_meshlets, decode_quantized, decode_smp_header,
+    decode_smp_prim_buffers, decode_smp_prim_buffers_at, decode_with_scene, encode,
+    encode_gpu_meshlets, encode_with_options, index_prim_offsets, read_header, DecodedMesh,
+    DecodedPrimBuffers, EncodeOptions, HeaderInfo, QuantError, QuantizedAttr, QuantizedAttrData,
+    QuantizedMesh, QuantizedPrim, SmpHeader, FLAG_GLOBAL_GRID, FLAG_GPU_MESHLETS, FLAG_HAS_SCENE,
+    FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN, MAGIC, VERSION,
 };
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;
+pub use gpu_meshlet::{
+    build_gpu_meshlets, build_gpu_meshlets_with_grid, cull_meshlet, decode_gpu_meshlet_pack,
+    decode_gpu_meshlets_cpu, encode_gpu_meshlet_pack, validate_gpu_meshlet_pack, GpuMeshletDesc,
+    GpuMeshletPack, GPU_MESHLET_MAX_TRIS, GPU_MESHLET_MAX_VERTS,
+};
 pub use index_codec::IndexMode;
 pub use rans::RecoilConfig;
 
