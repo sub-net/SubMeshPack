@@ -88,14 +88,18 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
     }
     let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
     let length = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-    if version != 2 || length != data.len() {
+    if version != 2 || length != data.len() || (length & 3) != 0 {
         return Err("glb header");
     }
     let mut off = 12usize;
+    let mut chunk_idx = 0usize;
     let mut json_chunk: Option<&[u8]> = None;
     let mut bin_chunk: Option<&[u8]> = None;
     while length.saturating_sub(off) >= 8 {
         let clen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        if (clen & 3) != 0 {
+            return Err("chunk align");
+        }
         let ctype = &data[off + 4..off + 8];
         off += 8;
         let end = off.checked_add(clen).ok_or("chunk overrun")?;
@@ -103,12 +107,25 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
             return Err("chunk overrun");
         }
         let payload = &data[off..end];
+        if chunk_idx == 0 && ctype != b"JSON" {
+            return Err("json first");
+        }
         if ctype == b"JSON" {
+            if json_chunk.is_some() {
+                return Err("dup chunk");
+            }
             json_chunk = Some(payload);
         } else if ctype == b"BIN\0" {
+            if bin_chunk.is_some() {
+                return Err("dup chunk");
+            }
             bin_chunk = Some(payload);
         }
         off = end;
+        chunk_idx += 1;
+    }
+    if off != length {
+        return Err("glb trailing");
     }
     let json_bytes = json_chunk.ok_or("no json")?;
     let bin = bin_chunk.ok_or("no bin")?;
@@ -306,23 +323,51 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
         image_bin.extend_from_slice(slice);
     }
 
-    // Patch Template JSON bufferViews in place.
-    let bv_arr = root
-        .get_mut("bufferViews")
-        .and_then(Json::as_arr_mut)
-        .ok_or("bufferViews")?;
-    for (bv_i, bv) in bv_arr.iter_mut().enumerate() {
+    // Compact Template JSON bufferViews (eliminating removed mesh views so rebuilt GLBs
+    // never contain glTF-invalid byteLength=0 placeholders) and remap all retained refs.
+    let mut bv_remap: Vec<Option<usize>> = vec![None; num_bvs];
+    let mut kept_bvs = Vec::new();
+    for (bv_i, bv) in buffer_views.iter().enumerate() {
         if let Some(off) = new_offsets[bv_i] {
-            bv.set_key("buffer", Json::Num(0.0));
-            bv.set_key("byteOffset", Json::Num(off as f64));
-        } else {
-            *bv = Json::Obj(vec![
-                (String::from("buffer"), Json::Num(0.0)),
-                (String::from("byteOffset"), Json::Num(0.0)),
-                (String::from("byteLength"), Json::Num(0.0)),
-            ]);
+            let new_idx = kept_bvs.len();
+            bv_remap[bv_i] = Some(new_idx);
+            let mut patched = bv.clone();
+            patched.set_key("buffer", Json::Num(0.0));
+            patched.set_key("byteOffset", Json::Num(off as f64));
+            kept_bvs.push(patched);
         }
     }
+    root.set_key("bufferViews", Json::Arr(kept_bvs));
+
+    if let Some(images) = root.get_mut("images").and_then(Json::as_arr_mut) {
+        for im in images {
+            if let Some(bv) = im.get("bufferView").and_then(Json::as_usize) {
+                let mapped = bv_remap.get(bv).copied().flatten().ok_or("image view")?;
+                im.set_key("bufferView", Json::Num(mapped as f64));
+            }
+        }
+    }
+    if let Some(accs) = root.get_mut("accessors").and_then(Json::as_arr_mut) {
+        for (acc_i, acc) in accs.iter_mut().enumerate() {
+            if replaced_accs[acc_i] {
+                acc.remove_key("bufferView");
+            } else if let Some(bv) = acc.get("bufferView").and_then(Json::as_usize) {
+                let mapped = bv_remap.get(bv).copied().flatten().ok_or("view")?;
+                acc.set_key("bufferView", Json::Num(mapped as f64));
+            }
+            if let Some(sparse) = acc.get_mut("sparse") {
+                for sub in ["indices", "values"] {
+                    if let Some(sub_obj) = sparse.get_mut(sub) {
+                        if let Some(bv) = sub_obj.get("bufferView").and_then(Json::as_usize) {
+                            let mapped = bv_remap.get(bv).copied().flatten().ok_or("view")?;
+                            sub_obj.set_key("bufferView", Json::Num(mapped as f64));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    remap_extra_buffer_views(&mut root, &bv_remap)?;
 
     let mut template_str = String::new();
     write_json(&root, &mut template_str);
@@ -418,6 +463,48 @@ fn walk_json_for_bvs(
     Ok(())
 }
 
+fn remap_extra_buffer_views(
+    root: &mut Json,
+    bv_remap: &[Option<usize>],
+) -> Result<(), &'static str> {
+    let Json::Obj(pairs) = root else {
+        return Ok(());
+    };
+    for (k, v) in pairs.iter_mut() {
+        if k == "accessors" || k == "images" || k == "bufferViews" {
+            continue;
+        }
+        walk_json_remap_bvs(v, bv_remap)?;
+    }
+    Ok(())
+}
+
+fn walk_json_remap_bvs(v: &mut Json, bv_remap: &[Option<usize>]) -> Result<(), &'static str> {
+    match v {
+        Json::Arr(items) => {
+            for item in items {
+                walk_json_remap_bvs(item, bv_remap)?;
+            }
+        }
+        Json::Obj(pairs) => {
+            for (k, val) in pairs.iter_mut() {
+                if k == "bufferView" {
+                    if let Some(bv) = val.as_usize() {
+                        if bv < bv_remap.len() {
+                            let mapped = bv_remap[bv].ok_or("view")?;
+                            *val = Json::Num(mapped as f64);
+                        }
+                    }
+                } else {
+                    walk_json_remap_bvs(val, bv_remap)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn pad4(buf: &mut Vec<u8>) {
     while buf.len() & 3 != 0 {
         buf.push(0);
@@ -482,30 +569,29 @@ fn read_accessor(
     if stride < packed {
         return Err("stride");
     }
-    let view_off = view.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+    let view_slice = slice_buffer_view(view, bin)?;
     let acc_off = acc.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
-    let start = view_off.checked_add(acc_off).ok_or("acc range")?;
     let count_u = count as usize;
     let total_bytes = count_u.checked_mul(packed).ok_or("acc range")?;
     if count_u > 0 {
         let last_end = (count_u - 1)
             .checked_mul(stride)
-            .and_then(|v| start.checked_add(v))
+            .and_then(|v| acc_off.checked_add(v))
             .and_then(|v| v.checked_add(packed))
             .ok_or("acc range")?;
-        if last_end > bin.len() {
+        if last_end > view_slice.len() {
             return Err("acc range");
         }
-    } else if start > bin.len() {
+    } else if acc_off > view_slice.len() {
         return Err("acc range");
     }
     let out = if stride == packed {
-        bin[start..start + total_bytes].to_vec()
+        view_slice[acc_off..acc_off + total_bytes].to_vec()
     } else {
         let mut out = Vec::with_capacity(total_bytes);
         for i in 0..count_u {
-            let a = start + i * stride;
-            out.extend_from_slice(&bin[a..a + packed]);
+            let a = acc_off + i * stride;
+            out.extend_from_slice(&view_slice[a..a + packed]);
         }
         out
     };

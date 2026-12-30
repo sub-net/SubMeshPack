@@ -29,8 +29,9 @@ use sub_meshpack_core::{
 };
 
 pub use meshlet::{
-    DrawIndexedIndirectArgs, FrustumCullConfig, GpuMeshletBuffers, GpuMeshletPipeline,
-    MESHLET_UNPACK_WGSL, MESHLET_WORKGROUP_SIZE,
+    cull_meshlet_with_config, DrawIndexedIndirectArgs, FrustumCullConfig, GpuMeshletBuffers,
+    GpuMeshletPipeline, CULL_FLAG_CONE, CULL_FLAG_FLIP_WINDING, CULL_FLAG_FRUSTUM,
+    CULL_FLAG_ORTHOGRAPHIC, MESHLET_UNPACK_WGSL, MESHLET_WORKGROUP_SIZE,
 };
 
 /// WGSL compute shader source containing `unpack_quant16`, `unpack_oct_normal`,
@@ -48,6 +49,7 @@ pub const DEFAULT_RING_SLOTS: usize = 2;
 
 const WG_SIZE: u32 = 256;
 const MAX_WG_PER_DIM: u32 = 65_535;
+const TIER1_STORAGE_BUFFERS_PER_STAGE: u32 = 3;
 const INITIAL_SRC_WORDS: usize = 1024;
 const INITIAL_PALETTE_FLOATS: usize = 256;
 const INITIAL_DISPATCHES: usize = 16;
@@ -57,6 +59,8 @@ const INITIAL_DISPATCHES: usize = 16;
 pub enum WgpuError {
     /// Caller-supplied layout, primitive metadata, or destination buffer failed validation.
     InvalidInput(&'static str),
+    /// Requested GPU allocation, binding, or compute dispatch exceeds `device.limits()`.
+    LimitExceeded(&'static str),
     /// `SMP4` stream decoding failed inside `sub-meshpack-core`.
     Decode(&'static str),
     /// GPU staging buffer readback failed.
@@ -67,6 +71,7 @@ impl fmt::Display for WgpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidInput(msg) => write!(f, "invalid GPU vertex unpack input: {msg}"),
+            Self::LimitExceeded(msg) => write!(f, "GPU device limit exceeded: {msg}"),
             Self::Decode(msg) => write!(f, "SMP4 decode failed: {msg}"),
             Self::ReadbackFailed(msg) => write!(f, "GPU readback failed: {msg}"),
         }
@@ -383,19 +388,236 @@ fn align_up(value: u32, alignment: u32) -> u32 {
     }
 }
 
+pub(crate) fn check_storage_buffers_per_stage(
+    limits: &wgpu::Limits,
+    required: u32,
+) -> Result<(), WgpuError> {
+    if limits.max_storage_buffers_per_shader_stage < required {
+        return Err(WgpuError::LimitExceeded(
+            "device max_storage_buffers_per_shader_stage is below pipeline requirement",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_compute_workgroup_size(
+    limits: &wgpu::Limits,
+    wg_size_x: u32,
+) -> Result<(), WgpuError> {
+    if limits.max_compute_workgroup_size_x < wg_size_x
+        || limits.max_compute_invocations_per_workgroup < wg_size_x
+    {
+        return Err(WgpuError::LimitExceeded(
+            "device compute workgroup size limit is below shader requirement",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_buffer_size(
+    limits: &wgpu::Limits,
+    size: u64,
+    what: &'static str,
+) -> Result<(), WgpuError> {
+    if size > limits.max_buffer_size {
+        return Err(WgpuError::LimitExceeded(what));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_storage_binding_size(
+    limits: &wgpu::Limits,
+    size: u64,
+    what: &'static str,
+) -> Result<(), WgpuError> {
+    if size > limits.max_buffer_size || size > u64::from(limits.max_storage_buffer_binding_size) {
+        return Err(WgpuError::LimitExceeded(what));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_uniform_binding_size(
+    limits: &wgpu::Limits,
+    size: u64,
+    what: &'static str,
+) -> Result<(), WgpuError> {
+    if size > limits.max_buffer_size || size > u64::from(limits.max_uniform_buffer_binding_size) {
+        return Err(WgpuError::LimitExceeded(what));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_workgroups(
+    limits: &wgpu::Limits,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+) -> Result<(), WgpuError> {
+    let max_dim = limits.max_compute_workgroups_per_dimension;
+    if max_dim == 0 || wg_x > max_dim || wg_y > max_dim || wg_z > max_dim {
+        return Err(WgpuError::LimitExceeded(
+            "compute dispatch workgroups exceed device max_compute_workgroups_per_dimension",
+        ));
+    }
+    Ok(())
+}
+
 #[inline]
-fn compute_dispatch_grid(vertex_count: u32) -> (u32, u32, u32) {
+fn compute_dispatch_grid_for_limits(
+    vertex_count: u32,
+    limits: &wgpu::Limits,
+) -> Result<(u32, u32, u32), WgpuError> {
+    let max_dim = limits
+        .max_compute_workgroups_per_dimension
+        .min(MAX_WG_PER_DIM);
+    if max_dim == 0 {
+        return Err(WgpuError::LimitExceeded(
+            "device max_compute_workgroups_per_dimension is zero",
+        ));
+    }
     let total_wg = vertex_count.div_ceil(WG_SIZE).max(1);
-    let wg_x = total_wg.min(MAX_WG_PER_DIM);
+    let wg_x = total_wg.min(max_dim);
     let wg_y = total_wg.div_ceil(wg_x);
-    let row_stride = wg_x.saturating_mul(WG_SIZE);
-    (wg_x, wg_y, row_stride)
+    check_workgroups(limits, wg_x, wg_y, 1)?;
+    let row_stride = wg_x
+        .checked_mul(WG_SIZE)
+        .ok_or(WgpuError::LimitExceeded("dispatch row stride overflow"))?;
+    Ok((wg_x, wg_y, row_stride))
 }
 
 #[inline]
 fn next_pow2_cap(needed: usize, min_cap: usize) -> usize {
     let base = needed.max(min_cap);
     base.checked_next_power_of_two().unwrap_or(base)
+}
+
+fn compute_ring_alloc_caps(
+    limits: &wgpu::Limits,
+    cur_param_bytes: usize,
+    cur_src_words: usize,
+    cur_palette_floats: usize,
+    need_param_bytes: usize,
+    need_src_words: usize,
+    need_palette_floats: usize,
+) -> Result<(usize, usize, usize), WgpuError> {
+    check_storage_buffers_per_stage(limits, TIER1_STORAGE_BUFFERS_PER_STAGE)?;
+    check_compute_workgroup_size(limits, WG_SIZE)?;
+    check_uniform_binding_size(
+        limits,
+        size_of::<UnpackParams>() as u64,
+        "UnpackParams exceeds device max_uniform_buffer_binding_size",
+    )?;
+
+    let max_buf = limits.max_buffer_size;
+    let max_storage = max_buf.min(u64::from(limits.max_storage_buffer_binding_size));
+
+    let need_param_u64 = (need_param_bytes as u64).max(16);
+    if need_param_u64 > max_buf {
+        return Err(WgpuError::LimitExceeded(
+            "Tier 1 uniform param staging exceeds device max_buffer_size",
+        ));
+    }
+    let new_param_bytes = if need_param_bytes > cur_param_bytes {
+        let max_param_usize = usize::try_from(max_buf).unwrap_or(usize::MAX);
+        let rounded = next_pow2_cap(need_param_bytes, size_of::<UnpackParams>())
+            .min(max_param_usize);
+        check_buffer_size(
+            limits,
+            (rounded as u64).max(16),
+            "Tier 1 rounded uniform param capacity exceeds device max_buffer_size",
+        )?;
+        rounded
+    } else {
+        check_buffer_size(
+            limits,
+            (cur_param_bytes as u64).max(16),
+            "Tier 1 uniform param ring buffer exceeds device max_buffer_size",
+        )?;
+        cur_param_bytes
+    };
+
+    let max_storage_words = usize::try_from(max_storage / 4).unwrap_or(usize::MAX);
+    let need_src_bytes = (need_src_words as u64)
+        .checked_mul(4)
+        .ok_or(WgpuError::LimitExceeded(
+            "Tier 1 source word buffer size overflow",
+        ))?;
+    if need_src_bytes.max(16) > max_storage {
+        return Err(WgpuError::LimitExceeded(
+            "Tier 1 source word buffer exceeds device storage buffer limit",
+        ));
+    }
+    let new_src_words = if need_src_words > cur_src_words {
+        let min_cap = INITIAL_SRC_WORDS.min(max_storage_words).max(4);
+        let rounded = next_pow2_cap(need_src_words, min_cap).min(max_storage_words);
+        let alloc_bytes = (rounded as u64)
+            .checked_mul(4)
+            .ok_or(WgpuError::LimitExceeded(
+                "Tier 1 rounded source word buffer size overflow",
+            ))?
+            .max(16);
+        check_storage_binding_size(
+            limits,
+            alloc_bytes,
+            "Tier 1 rounded source word capacity exceeds device storage buffer limit",
+        )?;
+        rounded
+    } else {
+        let alloc_bytes = (cur_src_words as u64)
+            .checked_mul(4)
+            .ok_or(WgpuError::LimitExceeded(
+                "Tier 1 source word buffer size overflow",
+            ))?
+            .max(16);
+        check_storage_binding_size(
+            limits,
+            alloc_bytes,
+            "Tier 1 source word ring buffer exceeds device storage buffer limit",
+        )?;
+        cur_src_words
+    };
+
+    let need_pal_bytes = (need_palette_floats as u64)
+        .checked_mul(4)
+        .ok_or(WgpuError::LimitExceeded(
+            "Tier 1 palette buffer size overflow",
+        ))?;
+    if need_pal_bytes.max(16) > max_storage {
+        return Err(WgpuError::LimitExceeded(
+            "Tier 1 palette buffer exceeds device storage buffer limit",
+        ));
+    }
+    let new_palette_floats = if need_palette_floats > cur_palette_floats {
+        let min_cap = INITIAL_PALETTE_FLOATS.min(max_storage_words).max(4);
+        let rounded = next_pow2_cap(need_palette_floats, min_cap).min(max_storage_words);
+        let alloc_bytes = (rounded as u64)
+            .checked_mul(4)
+            .ok_or(WgpuError::LimitExceeded(
+                "Tier 1 rounded palette buffer size overflow",
+            ))?
+            .max(16);
+        check_storage_binding_size(
+            limits,
+            alloc_bytes,
+            "Tier 1 rounded palette capacity exceeds device storage buffer limit",
+        )?;
+        rounded
+    } else {
+        let alloc_bytes = (cur_palette_floats as u64)
+            .checked_mul(4)
+            .ok_or(WgpuError::LimitExceeded(
+                "Tier 1 palette buffer size overflow",
+            ))?
+            .max(16);
+        check_storage_binding_size(
+            limits,
+            alloc_bytes,
+            "Tier 1 palette ring buffer exceeds device storage buffer limit",
+        )?;
+        cur_palette_floats
+    };
+
+    Ok((new_param_bytes, new_src_words, new_palette_floats))
 }
 
 fn create_buf(
@@ -428,9 +650,21 @@ impl RingSlot {
         src_cap_words: usize,
         palette_cap_floats: usize,
     ) -> Self {
-        let param_cap_bytes = param_cap_bytes.max(size_of::<UnpackParams>());
-        let src_cap_words = src_cap_words.max(4);
-        let palette_cap_floats = palette_cap_floats.max(4);
+        let limits = device.limits();
+        let max_buf = usize::try_from(limits.max_buffer_size).unwrap_or(usize::MAX);
+        let max_storage_words = usize::try_from(
+            limits
+                .max_buffer_size
+                .min(u64::from(limits.max_storage_buffer_binding_size))
+                / 4,
+        )
+        .unwrap_or(usize::MAX);
+
+        let param_cap_bytes = param_cap_bytes
+            .max(size_of::<UnpackParams>())
+            .min(max_buf.max(16));
+        let src_cap_words = src_cap_words.max(4).min(max_storage_words.max(4));
+        let palette_cap_floats = palette_cap_floats.max(4).min(max_storage_words.max(4));
         Self {
             param_buf: create_buf(
                 device,
@@ -459,13 +693,24 @@ impl RingSlot {
     fn ensure_capacity(
         &mut self,
         device: &wgpu::Device,
+        limits: &wgpu::Limits,
         need_param_bytes: usize,
         need_src_words: usize,
         need_palette_floats: usize,
-    ) -> usize {
+    ) -> Result<usize, WgpuError> {
+        let (new_param_bytes, new_src_words, new_palette_floats) = compute_ring_alloc_caps(
+            limits,
+            self.param_cap_bytes,
+            self.src_cap_words,
+            self.palette_cap_floats,
+            need_param_bytes,
+            need_src_words,
+            need_palette_floats,
+        )?;
+
         let mut reallocs = 0usize;
-        if need_param_bytes > self.param_cap_bytes {
-            self.param_cap_bytes = next_pow2_cap(need_param_bytes, size_of::<UnpackParams>());
+        if new_param_bytes > self.param_cap_bytes {
+            self.param_cap_bytes = new_param_bytes;
             self.param_buf = create_buf(
                 device,
                 "subsmp-ring-params",
@@ -474,8 +719,8 @@ impl RingSlot {
             );
             reallocs += 1;
         }
-        if need_src_words > self.src_cap_words {
-            self.src_cap_words = next_pow2_cap(need_src_words, INITIAL_SRC_WORDS);
+        if new_src_words > self.src_cap_words {
+            self.src_cap_words = new_src_words;
             self.src_buf = create_buf(
                 device,
                 "subsmp-ring-src-words",
@@ -484,8 +729,8 @@ impl RingSlot {
             );
             reallocs += 1;
         }
-        if need_palette_floats > self.palette_cap_floats {
-            self.palette_cap_floats = next_pow2_cap(need_palette_floats, INITIAL_PALETTE_FLOATS);
+        if new_palette_floats > self.palette_cap_floats {
+            self.palette_cap_floats = new_palette_floats;
             self.palette_buf = create_buf(
                 device,
                 "subsmp-ring-palette-f32",
@@ -494,7 +739,7 @@ impl RingSlot {
             );
             reallocs += 1;
         }
-        reallocs
+        Ok(reallocs)
     }
 }
 
@@ -592,6 +837,7 @@ fn plan_prim_dispatches(
     prim: &QuantizedPrim,
     layout: &VertexLayout,
     uniform_stride: u32,
+    limits: &wgpu::Limits,
     param_staging: &mut Vec<u8>,
     src_staging: &mut Vec<u32>,
     palette_staging: &mut Vec<f32>,
@@ -605,7 +851,11 @@ fn plan_prim_dispatches(
 
     let vertex_count = prim.vertex_count as usize;
     let vertex_stride_u32 = layout.stride_bytes / 4;
-    let (wg_x, wg_y, row_stride) = compute_dispatch_grid(prim.vertex_count);
+    let (wg_x, wg_y, row_stride) = if prim.vertex_count > 0 {
+        compute_dispatch_grid_for_limits(prim.vertex_count, limits)?
+    } else {
+        (0, 0, 0)
+    };
 
     // Track claimed [start_byte, end_byte) ranges within a vertex to reject overlapping writes.
     let mut claimed_ranges: Vec<(u32, u32)> = Vec::with_capacity(layout.slots.len());
@@ -1035,6 +1285,10 @@ impl MeshUnpackPipeline {
         dst_vbo: &wgpu::Buffer,
     ) -> Result<(), WgpuError> {
         layout.validate()?;
+        let limits = device.limits();
+        check_storage_buffers_per_stage(&limits, TIER1_STORAGE_BUFFERS_PER_STAGE)?;
+        check_compute_workgroup_size(&limits, WG_SIZE)?;
+
         if !dst_vbo.usage().contains(wgpu::BufferUsages::STORAGE) {
             return Err(WgpuError::InvalidInput(
                 "destination vertex buffer must include BufferUsages::STORAGE",
@@ -1048,11 +1302,17 @@ impl MeshUnpackPipeline {
                 "destination vertex buffer is smaller than vertex_count * stride_bytes",
             ));
         }
+        check_storage_binding_size(
+            &limits,
+            dst_vbo.size(),
+            "destination vertex buffer exceeds device storage buffer binding limit",
+        )?;
 
         plan_prim_dispatches(
             prim,
             layout,
             self.uniform_stride,
+            &limits,
             &mut ring.param_staging,
             &mut ring.src_staging,
             &mut ring.palette_staging,
@@ -1064,16 +1324,16 @@ impl MeshUnpackPipeline {
         }
 
         let slot_idx = ring.cursor % ring.slots.len();
-        ring.cursor = ring.cursor.wrapping_add(1);
-        let slot = &mut ring.slots[slot_idx];
-
-        let reallocs = slot.ensure_capacity(
+        let reallocs = ring.slots[slot_idx].ensure_capacity(
             device,
+            &limits,
             ring.param_staging.len(),
             ring.src_staging.len(),
             ring.palette_staging.len(),
-        );
+        )?;
+        ring.cursor = ring.cursor.wrapping_add(1);
         ring.realloc_count += reallocs;
+        let slot = &ring.slots[slot_idx];
 
         queue.write_buffer(&slot.param_buf, 0, &ring.param_staging);
         if !ring.src_staging.is_empty() {
@@ -1149,6 +1409,10 @@ impl MeshUnpackPipeline {
         layout: &VertexLayout,
     ) -> Result<Vec<GpuMeshBuffers>, WgpuError> {
         layout.validate()?;
+        let limits = device.limits();
+        check_storage_buffers_per_stage(&limits, TIER1_STORAGE_BUFFERS_PER_STAGE)?;
+        check_compute_workgroup_size(&limits, WG_SIZE)?;
+
         let mesh = decode_quantized(smp_bytes).map_err(WgpuError::Decode)?;
         let mut results = Vec::with_capacity(mesh.prims.len());
         let max_batch = ring.slots();
@@ -1161,9 +1425,24 @@ impl MeshUnpackPipeline {
             let vbo_bytes = u64::from(prim.vertex_count)
                 .checked_mul(u64::from(layout.stride_bytes))
                 .ok_or(WgpuError::InvalidInput("VBO byte size overflow"))?;
+            let vbo_alloc = vbo_bytes.max(16);
+            check_storage_binding_size(
+                &limits,
+                vbo_alloc,
+                "primitive vertex buffer exceeds device storage buffer binding limit",
+            )?;
+            let prepared_idx = prepare_index_upload(prim)?;
+            if let Some((_, ref idx_bytes)) = prepared_idx {
+                check_buffer_size(
+                    &limits,
+                    (idx_bytes.len() as u64).max(4),
+                    "primitive index buffer exceeds device max_buffer_size",
+                )?;
+            }
+
             let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("subsmp-prim-vbo"),
-                size: vbo_bytes.max(16),
+                size: vbo_alloc,
                 usage: wgpu::BufferUsages::VERTEX
                     | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_SRC,
@@ -1181,7 +1460,7 @@ impl MeshUnpackPipeline {
             )?;
 
             let (index_buffer, index_format, index_count) =
-                if let Some((fmt, idx_bytes)) = prepare_index_upload(prim)? {
+                if let Some((fmt, idx_bytes)) = prepared_idx {
                     let ibo = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("subsmp-prim-ibo"),
                         size: (idx_bytes.len() as u64).max(4),
@@ -1355,9 +1634,21 @@ mod tests {
         let mut pal = Vec::new();
         let mut d = Vec::new();
 
+        let default_limits = wgpu::Limits::default();
+
         // Attribute overflows stride (POSITION needs 12B at offset 8 -> 20 > 16).
         let overflow = VertexLayout::new(16, vec![AttrSlot::new("POSITION", 8)]).unwrap();
-        assert!(plan_prim_dispatches(&prim, &overflow, 256, &mut p, &mut s, &mut pal, &mut d).is_err());
+        assert!(plan_prim_dispatches(
+            &prim,
+            &overflow,
+            256,
+            &default_limits,
+            &mut p,
+            &mut s,
+            &mut pal,
+            &mut d
+        )
+        .is_err());
 
         // Overlapping slots (POSITION at 0..12 overlaps NORMAL at 8..20).
         let overlap = VertexLayout::new(
@@ -1365,17 +1656,94 @@ mod tests {
             vec![AttrSlot::new("POSITION", 0), AttrSlot::new("NORMAL", 8)],
         )
         .unwrap();
-        assert!(plan_prim_dispatches(&prim, &overlap, 256, &mut p, &mut s, &mut pal, &mut d).is_err());
+        assert!(plan_prim_dispatches(
+            &prim,
+            &overlap,
+            256,
+            &default_limits,
+            &mut p,
+            &mut s,
+            &mut pal,
+            &mut d
+        )
+        .is_err());
 
         // Tight auto layout succeeds and produces 2 dispatches.
         let tight = VertexLayout::from_prim(&prim).unwrap();
         assert_eq!(tight.stride_bytes, 24);
-        plan_prim_dispatches(&prim, &tight, 256, &mut p, &mut s, &mut pal, &mut d).unwrap();
+        plan_prim_dispatches(
+            &prim,
+            &tight,
+            256,
+            &default_limits,
+            &mut p,
+            &mut s,
+            &mut pal,
+            &mut d,
+        )
+        .unwrap();
         assert_eq!(d.len(), 2);
         assert_eq!(d[0].kernel, KernelKind::Quant16);
         assert_eq!(d[1].kernel, KernelKind::OctNormal);
         assert_eq!(d[0].param_offset, 0);
         assert_eq!(d[1].param_offset, 256);
+    }
+
+    #[test]
+    fn tier1_device_limit_checks_return_limit_exceeded() {
+        let limits = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            compute_ring_alloc_caps(&limits, 256, 64, 64, 256, 64, 64),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+
+        // Rounded ring capacity clamps to max_storage_buffer_binding_size when needed fits,
+        // and returns LimitExceeded when needed exceeds the limit.
+        let storage_limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 10_000, // 2500 words
+            max_buffer_size: 10_000,
+            ..Default::default()
+        };
+        let (_p, src_words, _pal) =
+            compute_ring_alloc_caps(&storage_limits, 256, 64, 64, 256, 2000, 64).unwrap();
+        // next_pow2_cap(2000) == 2048 <= 2500 words.
+        assert_eq!(src_words, 2048);
+        let (_p2, src_words2, _pal2) =
+            compute_ring_alloc_caps(&storage_limits, 256, 64, 64, 256, 2200, 64).unwrap();
+        // next_pow2_cap(2200) == 4096 would exceed 2500 words -> safely clamped to 2500!
+        assert_eq!(src_words2, 2500);
+        assert!(matches!(
+            compute_ring_alloc_caps(&storage_limits, 256, 64, 64, 256, 2501, 64),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+
+        // max_buffer_size exceeded by uniform param staging.
+        let buf_limits = wgpu::Limits {
+            max_buffer_size: 512,
+            ..Default::default()
+        };
+        assert!(matches!(
+            compute_ring_alloc_caps(&buf_limits, 256, 16, 16, 1024, 16, 16),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+
+        // max_compute_workgroups_per_dimension exceeded.
+        let wg_limits = wgpu::Limits {
+            max_compute_workgroups_per_dimension: 4,
+            ..Default::default()
+        };
+        // 4 * 4 * 256 = 4096 vertices fits; 4097 requires 17 workgroups -> wg_x=4, wg_y=5 > 4.
+        assert_eq!(
+            compute_dispatch_grid_for_limits(4096, &wg_limits).unwrap(),
+            (4, 4, 1024)
+        );
+        assert!(matches!(
+            compute_dispatch_grid_for_limits(4097, &wg_limits),
+            Err(WgpuError::LimitExceeded(_))
+        ));
     }
 
     #[test]

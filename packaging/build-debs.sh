@@ -81,12 +81,12 @@ size_kb() {
 
 shlib_depends() {
     local elf="$1"
-    local fallback="libc6 (>= 2.34), libgcc-s1"
     if ! command -v dpkg-shlibdeps >/dev/null 2>&1; then
-        printf '%s' "${fallback}"
-        return
+        echo "error: dpkg-shlibdeps is required to compute runtime dependencies for ${elf}" >&2
+        return 1
     fi
     local work="${STAGE}/shlib"
+    rm -rf "${work}"
     mkdir -p "${work}/debian"
     cat > "${work}/debian/control" <<EOF
 Source: sub-meshpack
@@ -95,45 +95,46 @@ Maintainer: ${MAINT}
 Package: sub-meshpack
 Architecture: ${ARCH}
 EOF
-    local line
-    if line="$(cd "${work}" && dpkg-shlibdeps -O "${elf}" 2>/dev/null)"; then
-        local deps
-        deps="$(printf '%s\n' "${line}" | awk -F'^shlibs:Depends=' 'NF==2 { print $2; exit }')"
-        if [[ -n "${deps}" ]]; then
-            printf '%s' "${deps}"
-            return
-        fi
+    local line err_file
+    err_file="${work}/shlibdeps.err"
+    if ! line="$(cd "${work}" && dpkg-shlibdeps -O "${elf}" 2>"${err_file}")"; then
+        echo "error: dpkg-shlibdeps failed for ${elf}:" >&2
+        cat "${err_file}" >&2
+        return 1
     fi
-    printf '%s' "${fallback}"
+    local deps
+    deps="$(printf '%s\n' "${line}" | awk -F'^shlibs:Depends=' 'NF==2 { print $2; exit }')"
+    if [[ -z "${deps}" ]]; then
+        echo "error: dpkg-shlibdeps produced empty shlibs:Depends for ${elf}" >&2
+        if [[ -s "${err_file}" ]]; then
+            cat "${err_file}" >&2
+        fi
+        return 1
+    fi
+    printf '%s' "${deps}"
 }
 
 write_copyright() {
-    cat > "$1" <<'EOF'
+    local dest="$1"
+    local first_line license_short
+    first_line="$(head -n 1 "${ROOT}/LICENSE")"
+    case "${first_line}" in
+        "MIT-NC"*) license_short="MIT-NC" ;;
+        "MIT License"*) license_short="MIT" ;;
+        *) license_short="Custom" ;;
+    esac
+    {
+        cat <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: SubMeshPack
-Source: https://git.exil.es/algo/SubMeshPack
+Source: ${HOME_URL}
 
 Files: *
 Copyright: 2026 Sub-Net e.U. and SubMeshPack contributors
-License: MIT
- Permission is hereby granted, free of charge, to any person obtaining a copy
- of this software and associated documentation files (the "Software"), to deal
- in the Software without restriction, including without limitation the rights
- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
- copies of the Software, and to permit persons to whom the Software is
- furnished to do so, subject to the following conditions:
- .
- The above copyright notice and this permission notice shall be included in all
- copies or substantial portions of the Software.
- .
- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
- SOFTWARE.
+License: ${license_short}
 EOF
+        awk '{ if ($0 == "") print " ."; else print " " $0 }' "${ROOT}/LICENSE"
+    } > "${dest}"
 }
 
 # CLI
@@ -142,6 +143,7 @@ install -d -m 0755 "${CLI_ROOT}/DEBIAN" "${CLI_ROOT}/usr/bin" "${CLI_ROOT}/usr/s
 install -m 0755 "${CLI}" "${CLI_ROOT}/usr/bin/sub-meshpack"
 write_copyright "${CLI_ROOT}/usr/share/doc/sub-meshpack/copyright"
 install -m 0644 "${ROOT}/README.md" "${CLI_ROOT}/usr/share/doc/sub-meshpack/README.md"
+CLI_DEPS="$(shlib_depends "${CLI_ROOT}/usr/bin/sub-meshpack")"
 CLI_DEB="${OUT}/sub-meshpack_${DEB_VER}_${ARCH}.deb"
 cat > "${CLI_ROOT}/DEBIAN/control" <<EOF
 Package: sub-meshpack
@@ -152,7 +154,7 @@ Installed-Size: $(size_kb "${CLI_ROOT}")
 Section: utils
 Priority: optional
 Homepage: ${HOME_URL}
-Depends: $(shlib_depends "${CLI_ROOT}/usr/bin/sub-meshpack")
+Depends: ${CLI_DEPS}
 Description: GLB mesh-attribute codec command-line tool
  SubMeshPack packs GLB mesh attributes into an SMP stream and unpacks that
  stream back to a reconstructed GLB.
@@ -173,6 +175,7 @@ ln -s "libsub_meshpack.so.${VERSION}" "${LIB_ROOT}/usr/lib/${MULTIARCH}/libsub_m
 write_copyright "${LIB_ROOT}/usr/share/doc/${LIB_PKG}/copyright"
 printf 'activate-noawait ldconfig\n' > "${LIB_ROOT}/DEBIAN/triggers"
 printf 'libsub_meshpack %s %s (>= %s)\n' "${SOMAJOR}" "${LIB_PKG}" "${VERSION}" > "${LIB_ROOT}/DEBIAN/shlibs"
+LIB_DEPS="$(shlib_depends "${LIB_ROOT}/usr/lib/${MULTIARCH}/libsub_meshpack.so.${VERSION}")"
 LIB_DEB="${OUT}/${LIB_PKG}_${DEB_VER}_${ARCH}.deb"
 cat > "${LIB_ROOT}/DEBIAN/control" <<EOF
 Package: ${LIB_PKG}
@@ -184,7 +187,7 @@ Installed-Size: $(size_kb "${LIB_ROOT}")
 Section: libs
 Priority: optional
 Homepage: ${HOME_URL}
-Depends: $(shlib_depends "${LIB_ROOT}/usr/lib/${MULTIARCH}/libsub_meshpack.so.${VERSION}")
+Depends: ${LIB_DEPS}
 Description: SubMeshPack C99 runtime library
  Shared library for packing GLB mesh attributes and unpacking SMP streams
  back to GLB.

@@ -15,6 +15,43 @@ struct View {
     offset: usize,
     length: usize,
     target: u32,
+    byte_stride: Option<usize>,
+}
+
+/// Compute `(packed_elem_bytes, aligned_stride_bytes, optional_byte_stride, view_byte_len)`
+/// for a vertex attribute (`ARRAY_BUFFER`), enforcing glTF 2.0 4-byte vertex element alignment.
+fn attr_view_layout(attr: &AttrStream) -> Result<(usize, usize, Option<usize>, usize), &'static str> {
+    let csize = comp_type_size(attr.comp_type)?;
+    let packed = (attr.ncomp as usize)
+        .checked_mul(csize)
+        .ok_or("attr bytes")?;
+    let expect = (attr.count as usize)
+        .checked_mul(packed)
+        .ok_or("attr bytes")?;
+    if attr.bytes.len() != expect {
+        return Err("attr bytes");
+    }
+    let stride = align4(packed)?;
+    let byte_stride = if stride != packed { Some(stride) } else { None };
+    let view_len = (attr.count as usize)
+        .checked_mul(stride)
+        .ok_or("bin overflow")?;
+    Ok((packed, stride, byte_stride, view_len))
+}
+
+fn write_attr_padded(out: &mut Vec<u8>, attr: &AttrStream) -> Result<(), &'static str> {
+    let (packed, stride, _, _) = attr_view_layout(attr)?;
+    if stride == packed {
+        out.extend_from_slice(&attr.bytes);
+    } else {
+        const ZEROS: [u8; 3] = [0; 3];
+        let pad = stride - packed;
+        for elem in attr.bytes.chunks_exact(packed) {
+            out.extend_from_slice(elem);
+            out.extend_from_slice(&ZEROS[..pad]);
+        }
+    }
+    Ok(())
 }
 
 struct Accessor {
@@ -89,14 +126,7 @@ fn write_glb_with_scene(
 
         for (attr, &acc_idx_u32) in prim.attrs.iter().zip(bind.attr_accs.iter()) {
             let ty = ncomp_type_str(attr.ncomp)?;
-            let csize = comp_type_size(attr.comp_type)?;
-            let expect = (attr.count as usize)
-                .checked_mul(attr.ncomp as usize)
-                .and_then(|v| v.checked_mul(csize))
-                .ok_or("attr bytes")?;
-            if attr.bytes.len() != expect {
-                return Err("attr bytes");
-            }
+            let (_, _, byte_stride, view_len) = attr_view_layout(attr)?;
             // glTF 2.0 requires `min`/`max` on `POSITION` accessors only; remove any stale
             // bounds on other float attributes without scanning them.
             let bounds = if attr.comp_type == 5126 && attr.count > 0 && attr.name == "POSITION" {
@@ -109,8 +139,13 @@ fn write_glb_with_scene(
                 None
             };
 
-            let new_bv =
-                append_scene_bv(&mut root, &mut bin_cursor, attr.bytes.len(), ARRAY_BUFFER)?;
+            let new_bv = append_scene_bv(
+                &mut root,
+                &mut bin_cursor,
+                view_len,
+                ARRAY_BUFFER,
+                byte_stride,
+            )?;
             let target_acc = claim_or_clone_accessor(
                 &mut root,
                 &mut used_accs,
@@ -161,6 +196,7 @@ fn write_glb_with_scene(
                 &mut bin_cursor,
                 prim.indices.len(),
                 ELEMENT_ARRAY_BUFFER,
+                None,
             )?;
             let target_acc = claim_or_clone_accessor(
                 &mut root,
@@ -216,7 +252,7 @@ fn write_glb_with_scene(
     for prim in prims {
         for attr in &prim.attrs {
             pad4(&mut out);
-            out.extend_from_slice(&attr.bytes);
+            write_attr_padded(&mut out, attr)?;
         }
         if prim.index_count > 0 {
             pad4(&mut out);
@@ -251,6 +287,7 @@ fn append_scene_bv(
     bin_cursor: &mut usize,
     byte_len: usize,
     target: u32,
+    byte_stride: Option<usize>,
 ) -> Result<usize, &'static str> {
     *bin_cursor = align4(*bin_cursor)?;
     let offset = *bin_cursor;
@@ -260,12 +297,16 @@ fn append_scene_bv(
         .and_then(Json::as_arr_mut)
         .ok_or("scene views")?;
     let idx = bvs.len();
-    bvs.push(Json::Obj(vec![
+    let mut fields = vec![
         (String::from("buffer"), Json::Num(0.0)),
         (String::from("byteOffset"), Json::Num(offset as f64)),
         (String::from("byteLength"), Json::Num(byte_len as f64)),
         (String::from("target"), Json::Num(target as f64)),
-    ]));
+    ];
+    if let Some(stride) = byte_stride {
+        fields.push((String::from("byteStride"), Json::Num(stride as f64)));
+    }
+    bvs.push(Json::Obj(fields));
     Ok(idx)
 }
 
@@ -344,7 +385,7 @@ fn write_glb_minimal(prims: &[PrimMesh]) -> Result<Vec<u8>, &'static str> {
     for prim in prims {
         for attr in &prim.attrs {
             pad4(&mut out);
-            out.extend_from_slice(&attr.bytes);
+            write_attr_padded(&mut out, attr)?;
         }
         if prim.index_count > 0 {
             pad4(&mut out);
@@ -424,14 +465,7 @@ fn push_attr(
     accessors: &mut Vec<Accessor>,
 ) -> Result<usize, &'static str> {
     let ty = ncomp_type_str(attr.ncomp)?;
-    let csize = comp_type_size(attr.comp_type)?;
-    let expect = (attr.count as usize)
-        .checked_mul(attr.ncomp as usize)
-        .and_then(|v| v.checked_mul(csize))
-        .ok_or("attr bytes")?;
-    if attr.bytes.len() != expect {
-        return Err("attr bytes");
-    }
+    let (_, _, byte_stride, view_len) = attr_view_layout(attr)?;
     let bounds = if attr.comp_type == 5126 && attr.count > 0 && attr.name == "POSITION" {
         Some(component_bounds(
             &attr.bytes,
@@ -441,7 +475,7 @@ fn push_attr(
     } else {
         None
     };
-    let view = append_view(bin_cursor, attr.bytes.len(), ARRAY_BUFFER, views)?;
+    let view = append_view(bin_cursor, view_len, ARRAY_BUFFER, byte_stride, views)?;
     let acc = accessors.len();
     accessors.push(Accessor {
         view,
@@ -468,7 +502,13 @@ fn push_indices(
     if prim.indices.len() != expect {
         return Err("idx bytes");
     }
-    let view = append_view(bin_cursor, prim.indices.len(), ELEMENT_ARRAY_BUFFER, views)?;
+    let view = append_view(
+        bin_cursor,
+        prim.indices.len(),
+        ELEMENT_ARRAY_BUFFER,
+        None,
+        views,
+    )?;
     let acc = accessors.len();
     accessors.push(Accessor {
         view,
@@ -486,6 +526,7 @@ fn append_view(
     bin_cursor: &mut usize,
     byte_len: usize,
     target: u32,
+    byte_stride: Option<usize>,
     views: &mut Vec<View>,
 ) -> Result<usize, &'static str> {
     *bin_cursor = align4(*bin_cursor)?;
@@ -496,6 +537,7 @@ fn append_view(
         offset,
         length: byte_len,
         target,
+        byte_stride,
     });
     Ok(index)
 }
@@ -640,10 +682,17 @@ fn assemble_json(
         if i > 0 {
             json.push(',');
         }
-        json.push_str(&format!(
-            "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":{}}}",
-            view.offset, view.length, view.target
-        ));
+        if let Some(stride) = view.byte_stride {
+            json.push_str(&format!(
+                "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"byteStride\":{},\"target\":{}}}",
+                view.offset, view.length, stride, view.target
+            ));
+        } else {
+            json.push_str(&format!(
+                "{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{},\"target\":{}}}",
+                view.offset, view.length, view.target
+            ));
+        }
     }
     json.push_str(&format!("],\"buffers\":[{{\"byteLength\":{bin_len}}}]}}"));
     json

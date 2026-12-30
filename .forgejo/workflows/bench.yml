@@ -17,13 +17,22 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare per-run temporary workspace
+        run: |
+          set -euo pipefail
+          base="${RUNNER_TEMP:-/tmp}"
+          mkdir -p "${base}"
+          bench_root="$(mktemp -d "${base}/submeshpack-bench.XXXXXXXXXX")"
+          mkdir -p "${bench_root}/target" "${bench_root}/work"
+          {
+            echo "BENCH_ROOT=${bench_root}"
+            echo "CARGO_TARGET_DIR=${bench_root}/target"
+            echo "BENCH_WORK_DIR=${bench_root}/work"
+          } >> "${GITHUB_ENV}"
       - name: Build release CLI
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target"
-          rm -rf "${CARGO_TARGET_DIR}"
-          mkdir -p "${CARGO_TARGET_DIR}"
           cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack
           cp "${CARGO_TARGET_DIR}/release/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-simd"
           cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack --no-default-features
@@ -31,9 +40,7 @@ jobs:
       - name: Generate synthetic GLBs
         run: |
           set -euo pipefail
-          work="${RUNNER_TEMP:-/tmp}/submeshpack-bench"
-          rm -rf "${work}"
-          mkdir -p "${work}"
+          work="${BENCH_WORK_DIR}"
           python3 - "${work}" <<'PY'
           import array
           import json
@@ -341,9 +348,9 @@ jobs:
       - name: Verify and measure release benchmarks
         run: |
           set -euo pipefail
-          bin_simd="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target/sub-meshpack-simd"
-          bin_scalar="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target/sub-meshpack-scalar"
-          work="${RUNNER_TEMP:-/tmp}/submeshpack-bench"
+          bin_simd="${CARGO_TARGET_DIR}/sub-meshpack-simd"
+          bin_scalar="${CARGO_TARGET_DIR}/sub-meshpack-scalar"
+          work="${BENCH_WORK_DIR}"
           if command -v zstd >/dev/null 2>&1; then
             zstd --version
           else
@@ -359,4 +366,6 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          rm -rf "${RUNNER_TEMP:-/tmp}/submeshpack-bench" "${RUNNER_TEMP:-/tmp}/submeshpack-bench-target"
+          if [[ -n "${BENCH_ROOT:-}" && -d "${BENCH_ROOT}" ]]; then
+            rm -rf "${BENCH_ROOT}"
+          fi

@@ -24,12 +24,17 @@ struct MeshletDesc {
 struct MeshletCullParams {
     frustum_planes: array<vec4<f32>, 6>,
     camera_pos: vec4<f32>,
+    view_dir: vec4<f32>,
     grid_min: vec4<f32>,
     grid_step: vec4<f32>,
     meshlet_count: u32,
     has_normals: u32,
     vertex_stride_u32: u32,
     dispatch_row_stride: u32,
+    cull_flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct DrawIndexedIndirectArgs {
@@ -92,9 +97,16 @@ fn meshlet_cull_and_unpack(
     let tcount = (pm >> 23u) & 255u;
 
     if (lid == 0u) {
+        let do_frustum = (params.cull_flags & 1u) != 0u;
+        let do_cone = (params.cull_flags & 2u) != 0u;
+        let flip_winding = (params.cull_flags & 4u) != 0u;
+        let is_ortho = (params.cull_flags & 8u) != 0u;
+        let any_cull = do_frustum || do_cone;
+
         var visible = 1u;
-        if (params.camera_pos.w != 0.0) {
-            let sphere = desc.bound_sphere;
+        let sphere = desc.bound_sphere;
+
+        if (do_frustum) {
             // Frustum cull against 6 planes: dot(plane.xyz, center) + plane.w >= -radius.
             for (var p = 0u; p < 6u; p = p + 1u) {
                 let plane = params.frustum_planes[p];
@@ -102,24 +114,39 @@ fn meshlet_cull_and_unpack(
                     visible = 0u;
                 }
             }
-            // Conservative perspective-safe backface normal-cone cull when cone.w < 1.0:
-            // cull iff dist > sphere.w && dot(sphere.xyz - camera_pos.xyz, cone.xyz) >= cone.w * dist + sphere.w.
+        }
+
+        if (visible != 0u && do_cone) {
             let cone = desc.normal_cone;
-            if (visible != 0u && cone.w < 1.0) {
-                let to_center = sphere.xyz - params.camera_pos.xyz;
-                let dist = length(to_center);
-                if (dist > sphere.w && dot(to_center, cone.xyz) >= cone.w * dist + sphere.w) {
-                    visible = 0u;
+            if (cone.w < 1.0) {
+                let cone_axis = select(cone.xyz, -cone.xyz, flip_winding);
+                if (is_ortho) {
+                    // Orthographic backface normal-cone cull along constant view_dir:
+                    // cull iff dot(view_dir, cone_axis) >= cone.w * length(view_dir).
+                    let vdir = params.view_dir.xyz;
+                    let vlen = length(vdir);
+                    if (vlen > 1e-20 && dot(vdir, cone_axis) >= cone.w * vlen) {
+                        visible = 0u;
+                    }
+                } else {
+                    // Conservative perspective-safe backface normal-cone cull:
+                    // cull iff dist > sphere.w && dot(sphere.xyz - camera_pos.xyz, cone_axis) >= cone.w * dist + sphere.w.
+                    let to_center = sphere.xyz - params.camera_pos.xyz;
+                    let dist = length(to_center);
+                    if (dist > sphere.w && dot(to_center, cone_axis) >= cone.w * dist + sphere.w) {
+                        visible = 0u;
+                    }
                 }
             }
         }
+
         wg_visible = visible;
         if (visible != 0u) {
             let out_idx_base = atomicAdd(&draw_indirect.index_count, tcount * 3u);
             // When unculled, keep deterministic meshlet order (`desc.index_out_off`) while still
-            // accumulating `draw_indirect.index_count == total_indices`; when culling is enabled,
+            // accumulating `draw_indirect.index_count == total_indices`; when any culling is enabled,
             // compact visible triangles densely at `out_idx_base`.
-            wg_idx_base = select(desc.index_out_off, out_idx_base, params.camera_pos.w != 0.0);
+            wg_idx_base = select(desc.index_out_off, out_idx_base, any_cull);
         }
     }
 

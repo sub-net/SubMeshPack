@@ -5,7 +5,7 @@ use sub_meshpack_core::{
     build_gpu_meshlets, cull_meshlet, decode_gpu_meshlets_cpu, AttrStream, PrimMesh,
 };
 use sub_meshpack_wgpu::{
-    DrawIndexedIndirectArgs, FrustumCullConfig, GpuMeshletPipeline,
+    cull_meshlet_with_config, DrawIndexedIndirectArgs, FrustumCullConfig, GpuMeshletPipeline,
 };
 
 fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -237,13 +237,15 @@ fn gpu_meshlet_unculled_parity_and_crack_free_seams() {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("subsmp-meshlet-unculled"),
         });
-        pipeline.dispatch_cull_and_decode(
-            &device,
-            &queue,
-            &mut enc,
-            &bufs,
-            &FrustumCullConfig::no_cull(),
-        );
+        pipeline
+            .dispatch_cull_and_decode(
+                &device,
+                &queue,
+                &mut enc,
+                &bufs,
+                &FrustumCullConfig::no_cull(),
+            )
+            .expect("dispatch unculled");
         queue.submit(std::iter::once(enc.finish()));
 
         // Verify indirect draw arguments.
@@ -430,7 +432,9 @@ fn gpu_meshlet_frustum_and_cone_culling() {
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("subsmp-meshlet-frustum-cull"),
     });
-    pipeline.dispatch_cull_and_decode(&device, &queue, &mut enc, &grid_bufs, &frustum_cfg);
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc, &grid_bufs, &frustum_cfg)
+        .expect("dispatch frustum cull");
     queue.submit(std::iter::once(enc.finish()));
 
     let frustum_indirect_bytes = readback_buffer(&device, &queue, &grid_bufs.indirect_buf, 20);
@@ -480,7 +484,9 @@ fn gpu_meshlet_frustum_and_cone_culling() {
     let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("subsmp-meshlet-cone-cull"),
     });
-    pipeline.dispatch_cull_and_decode(&device, &queue, &mut enc2, &sphere_bufs, &cone_cfg);
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc2, &sphere_bufs, &cone_cfg)
+        .expect("dispatch cone cull");
     queue.submit(std::iter::once(enc2.finish()));
 
     let cone_indirect_bytes = readback_buffer(&device, &queue, &sphere_bufs.indirect_buf, 20);
@@ -488,12 +494,12 @@ fn gpu_meshlet_frustum_and_cone_culling() {
     let expected_cone_indices: u32 = sphere_pack
         .meshlets
         .iter()
-        .filter(|d| cull_meshlet(d, &cone_cfg.frustum_planes, cone_cfg.camera_pos))
+        .filter(|d| cull_meshlet_with_config(d, &cone_cfg))
         .map(|d| d.triangle_count() * 3)
         .sum();
     assert_eq!(
         cone_indirect.index_count, expected_cone_indices,
-        "GPU backface cone cull index count should match CPU cull_meshlet"
+        "GPU backface cone cull index count should match CPU cull_meshlet_with_config"
     );
     assert!(
         cone_indirect.index_count > 0 && cone_indirect.index_count < sphere_pack.total_indices,
@@ -503,30 +509,208 @@ fn gpu_meshlet_frustum_and_cone_culling() {
     );
     assert_eq!(cone_indirect.index_count % 3, 0);
 
-    // 3. Re-dispatch unculled on the same buffers to verify `draw_indirect.index_count` resets cleanly.
-    let mut enc3 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("subsmp-meshlet-reset-check"),
+    // 3. Frustum-only mode (double-sided material): camera BELOW the +Y planar grid where
+    //    perspective cone culling would cull the entire grid, while frustum-only keeps all
+    //    meshlets inside the frustum plane!
+    let frustum_only_cfg = FrustumCullConfig::frustum_only(frustum_planes);
+    let mut enc_fo = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("subsmp-meshlet-frustum-only"),
     });
-    pipeline.dispatch_cull_and_decode(
-        &device,
-        &queue,
-        &mut enc3,
-        &sphere_bufs,
-        &FrustumCullConfig::no_cull(),
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc_fo, &grid_bufs, &frustum_only_cfg)
+        .expect("dispatch frustum-only");
+    queue.submit(std::iter::once(enc_fo.finish()));
+    let fo_bytes = readback_buffer(&device, &queue, &grid_bufs.indirect_buf, 20);
+    let fo_indirect: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&fo_bytes);
+    let expected_fo: u32 = grid_pack
+        .meshlets
+        .iter()
+        .filter(|d| cull_meshlet_with_config(d, &frustum_only_cfg))
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    assert_eq!(
+        fo_indirect.index_count, expected_fo,
+        "GPU frustum-only cull index count mismatch"
     );
-    queue.submit(std::iter::once(enc3.finish()));
+    assert!(
+        fo_indirect.index_count > 0 && fo_indirect.index_count < grid_pack.total_indices,
+        "expected frustum-only to keep a strict subset"
+    );
 
-    let reset_indirect_bytes = readback_buffer(&device, &queue, &sphere_bufs.indirect_buf, 20);
-    let reset_indirect: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&reset_indirect_bytes);
-    assert_eq!(reset_indirect.index_count, sphere_pack.total_indices);
+    // 4. Flipped-winding mode (mirrored transform / CW front faces) on the +Y planar grid:
+    //    Camera at (16, -25, 16) below the grid sees 0 meshlets normally, and all meshlets when flipped!
+    let below_normal = FrustumCullConfig::cone_only([16.0, -25.0, 16.0]);
+    let below_flipped = below_normal.with_flip_winding(true);
+    let expected_below_normal: u32 = grid_pack
+        .meshlets
+        .iter()
+        .filter(|d| cull_meshlet_with_config(d, &below_normal))
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    let expected_below_flipped: u32 = grid_pack
+        .meshlets
+        .iter()
+        .filter(|d| cull_meshlet_with_config(d, &below_flipped))
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    assert_eq!(
+        expected_below_normal, 0,
+        "planar +Y grid viewed from below should be fully backface-culled"
+    );
+    assert_eq!(
+        expected_below_flipped, grid_pack.total_indices,
+        "planar +Y grid viewed from below with flip_winding should be fully visible"
+    );
+
+    // 5. Orthographic mode on sphere (view_dir = [0, 0, -1]) and flipped orthographic.
+    let ortho_cfg = FrustumCullConfig::orthographic_cone_only([0.0, 0.0, -1.0]);
+    let ortho_flipped_cfg = ortho_cfg.with_flip_winding(true);
+    let expected_ortho: u32 = sphere_pack
+        .meshlets
+        .iter()
+        .filter(|d| cull_meshlet_with_config(d, &ortho_cfg))
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    let expected_ortho_flipped: u32 = sphere_pack
+        .meshlets
+        .iter()
+        .filter(|d| cull_meshlet_with_config(d, &ortho_flipped_cfg))
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    assert!(
+        expected_ortho > 0 && expected_ortho < sphere_pack.total_indices,
+        "expected orthographic cone cull to keep a strict subset"
+    );
+
+    let mut enc_ortho = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("subsmp-meshlet-ortho-cull"),
+    });
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc_ortho, &sphere_bufs, &ortho_cfg)
+        .expect("dispatch ortho cull");
+    queue.submit(std::iter::once(enc_ortho.finish()));
+    let ortho_bytes = readback_buffer(&device, &queue, &sphere_bufs.indirect_buf, 20);
+    let ortho_indirect: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&ortho_bytes);
+    assert_eq!(
+        ortho_indirect.index_count, expected_ortho,
+        "GPU orthographic cone cull index count mismatch"
+    );
+
+    // 6. Ordered single-CommandEncoder back-to-back dispatches (Astra #5 regression test):
+    //    Record MULTIPLE dispatches with different cull configs into ONE CommandEncoder before
+    //    a single queue.submit(), capturing `indirect_buf` after each dispatch. Every dispatch
+    //    must observe its OWN cull parameters and its OWN freshly reset indirect counter!
+    let capture_a = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subsmp-ordered-capture-a"),
+        size: 20,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let capture_b = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subsmp-ordered-capture-b"),
+        size: 20,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let capture_c = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("subsmp-ordered-capture-c"),
+        size: 20,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+
+    let mut enc_multi = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("subsmp-meshlet-single-encoder-multi-dispatch"),
+    });
+    // Dispatch A: planar grid viewed from below (0 visible).
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc_multi, &grid_bufs, &below_normal)
+        .expect("dispatch A");
+    enc_multi.copy_buffer_to_buffer(&grid_bufs.indirect_buf, 0, &capture_a, 0, 20);
+    // Dispatch B: planar grid frustum-only subset.
+    pipeline
+        .dispatch_cull_and_decode(
+            &device,
+            &queue,
+            &mut enc_multi,
+            &grid_bufs,
+            &frustum_only_cfg,
+        )
+        .expect("dispatch B");
+    enc_multi.copy_buffer_to_buffer(&grid_bufs.indirect_buf, 0, &capture_b, 0, 20);
+    // Dispatch C: planar grid viewed from below with flip_winding (all visible, counter reset!).
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc_multi, &grid_bufs, &below_flipped)
+        .expect("dispatch C");
+    enc_multi.copy_buffer_to_buffer(&grid_bufs.indirect_buf, 0, &capture_c, 0, 20);
+    // Submit all 3 dispatches in ONE command buffer!
+    queue.submit(std::iter::once(enc_multi.finish()));
+
+    let res_a_bytes = readback_buffer(&device, &queue, &capture_a, 20);
+    let res_b_bytes = readback_buffer(&device, &queue, &capture_b, 20);
+    let res_c_bytes = readback_buffer(&device, &queue, &capture_c, 20);
+    let res_a: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&res_a_bytes);
+    let res_b: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&res_b_bytes);
+    let res_c: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&res_c_bytes);
+    assert_eq!(
+        res_a.index_count, expected_below_normal,
+        "single-encoder dispatch A observed wrong params or stale counter"
+    );
+    assert_eq!(res_a.instance_count, 1);
+    assert_eq!(
+        res_b.index_count, expected_fo,
+        "single-encoder dispatch B observed wrong params or un-reset counter"
+    );
+    assert_eq!(res_b.instance_count, 1);
+    assert_eq!(
+        res_c.index_count, expected_below_flipped,
+        "single-encoder dispatch C observed wrong params or accumulated counter"
+    );
+    assert_eq!(res_c.instance_count, 1);
+
+    // Also test flipped orthographic vs unculled back-to-back on sphere in ONE CommandEncoder.
+    let mut enc_sphere_multi = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("subsmp-meshlet-sphere-multi-dispatch"),
+    });
+    pipeline
+        .dispatch_cull_and_decode(
+            &device,
+            &queue,
+            &mut enc_sphere_multi,
+            &sphere_bufs,
+            &ortho_flipped_cfg,
+        )
+        .expect("dispatch sphere ortho flipped");
+    enc_sphere_multi.copy_buffer_to_buffer(&sphere_bufs.indirect_buf, 0, &capture_a, 0, 20);
+    pipeline
+        .dispatch_cull_and_decode(
+            &device,
+            &queue,
+            &mut enc_sphere_multi,
+            &sphere_bufs,
+            &FrustumCullConfig::no_cull(),
+        )
+        .expect("dispatch sphere unculled");
+    enc_sphere_multi.copy_buffer_to_buffer(&sphere_bufs.indirect_buf, 0, &capture_b, 0, 20);
+    queue.submit(std::iter::once(enc_sphere_multi.finish()));
+
+    let sp_a_bytes = readback_buffer(&device, &queue, &capture_a, 20);
+    let sp_b_bytes = readback_buffer(&device, &queue, &capture_b, 20);
+    let sp_a: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&sp_a_bytes);
+    let sp_b: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&sp_b_bytes);
+    assert_eq!(sp_a.index_count, expected_ortho_flipped);
+    assert_eq!(sp_b.index_count, sphere_pack.total_indices);
 
     eprintln!(
-        "[cull] frustum_grid: {}/{} indices ({:.1}% culled) | cone_sphere: {}/{} indices ({:.1}% culled)",
+        "[cull] frustum_grid: {}/{} | cone_sphere: {}/{} | ortho_sphere: {}/{} | single-encoder A/B/C: {}/{}/{}",
         frustum_indirect.index_count,
         grid_pack.total_indices,
-        100.0 * (1.0 - frustum_indirect.index_count as f64 / grid_pack.total_indices as f64),
         cone_indirect.index_count,
         sphere_pack.total_indices,
-        100.0 * (1.0 - cone_indirect.index_count as f64 / sphere_pack.total_indices as f64),
+        ortho_indirect.index_count,
+        sphere_pack.total_indices,
+        res_a.index_count,
+        res_b.index_count,
+        res_c.index_count,
     );
 }

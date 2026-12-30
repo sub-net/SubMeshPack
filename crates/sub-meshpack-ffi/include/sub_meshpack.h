@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_MESHPACK_VERSION_MAJOR 0
-#define SUB_MESHPACK_VERSION_MINOR 2
-#define SUB_MESHPACK_VERSION_PATCH 1
-#define SUB_MESHPACK_VERSION_STRING "0.2.1"
+#define SUB_MESHPACK_VERSION_MINOR 3
+#define SUB_MESHPACK_VERSION_PATCH 0
+#define SUB_MESHPACK_VERSION_STRING "0.3.0"
 
 #define SUB_MESHPACK_OK 0
 #define SUB_MESHPACK_ERR_NULL -1
@@ -39,8 +39,12 @@ int32_t sub_meshpack_error_code(void);
 
 /*
  * Pack GLB bytes into a newly allocated SMP4 buffer with default options.
+ * - `glb` must remain valid and unmodified for `glb_len` bytes during the call.
+ * - `out` and `out_len` must be non-null, properly aligned, non-overlapping, and
+ *   disjoint from `[glb, glb + glb_len)`.
  * On success, `*out` and `*out_len` describe a buffer the caller must release
- * with sub_meshpack_free(). Returns SUB_MESHPACK_OK or a negative error code.
+ * exactly once with sub_meshpack_free(*out, *out_len). Returns SUB_MESHPACK_OK
+ * or a negative error code.
  */
 int32_t sub_meshpack_pack(
     const uint8_t *glb,
@@ -51,10 +55,14 @@ int32_t sub_meshpack_pack(
 
 /*
  * Pack GLB bytes into a newly allocated SMP4 buffer with explicit quality options.
+ * - `glb` must remain valid and unmodified for `glb_len` bytes during the call.
+ * - `out` and `out_len` must be non-null, properly aligned, non-overlapping, and
+ *   disjoint from `[glb, glb + glb_len)`.
  * - `pos_bits`: position quantization bit depth in 12..=16 (0 selects default 16)
  * - `normal_bits`: octahedral normal precision, 8 or 10 (0 selects default 10)
  * - `meshlets`: non-zero forces meshlet generalized-strip index coding (0 = auto)
  * - `global_grid`: non-zero enables crack-free scene-wide global-grid quantization
+ * On success, release `(*out, *out_len)` exactly once with sub_meshpack_free().
  */
 int32_t sub_meshpack_pack_profile(
     const uint8_t *glb,
@@ -69,8 +77,12 @@ int32_t sub_meshpack_pack_profile(
 
 /*
  * Unpack SMP bytes into a newly allocated GLB buffer.
+ * - `smp` must remain valid and unmodified for `smp_len` bytes during the call.
+ * - `out` and `out_len` must be non-null, properly aligned, non-overlapping, and
+ *   disjoint from `[smp, smp + smp_len)`.
  * On success, `*out` and `*out_len` describe a buffer the caller must release
- * with sub_meshpack_free(). Returns SUB_MESHPACK_OK or a negative error code.
+ * exactly once with sub_meshpack_free(*out, *out_len). Returns SUB_MESHPACK_OK
+ * or a negative error code.
  */
 int32_t sub_meshpack_unpack(
     const uint8_t *smp,
@@ -79,7 +91,10 @@ int32_t sub_meshpack_unpack(
     size_t *out_len
 );
 
-/* Release a buffer returned by pack or unpack. NULL is ignored. */
+/*
+ * Release a buffer returned by pack or unpack. Pass the exact original
+ * `(buf, len)` pair at most once. NULL is ignored.
+ */
 void sub_meshpack_free(uint8_t *buf, size_t len);
 
 #ifdef __cplusplus

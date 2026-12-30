@@ -1704,7 +1704,8 @@ fn encode_quant_palette(
 
     for v in 0..count {
         let key = pack_tuple_sort_key(chans, ncomp, v);
-        let mut h = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask;
+        let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut h = ((mixed >> 48) ^ (mixed >> 32)) as usize & mask;
         loop {
             let slot = table[h];
             if slot == 0 {
@@ -2454,24 +2455,18 @@ fn fast_rsqrt(x: f32) -> f32 {
     y
 }
 
-/// High-precision reciprocal square root for encoder-side 2x2 octahedral cell
-/// tie-breaking (`1.0 / x.sqrt()` under `std`, 3-step NR `<= 3e-7` under `no_std`),
-/// preserving bit-identical encoded SMP4 parity.
+/// Deterministic high-precision reciprocal square root for encoder-side 2x2
+/// octahedral cell tie-breaking, producing identical results across `std` and `no_std`.
 #[inline(always)]
 fn rsqrt_precise(x: f32) -> f32 {
-    #[cfg(feature = "std")]
-    {
-        1.0 / x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let x2 = 0.5 * x;
-        let mut y = f32::from_bits(0x5f37_5a86 - (x.to_bits() >> 1));
-        y = y * (1.5 - x2 * y * y);
-        y = y * (1.5 - x2 * y * y);
-        y = y * (1.5 - x2 * y * y);
-        y
-    }
+    let xd = f64::from(x);
+    let x2 = 0.5 * xd;
+    let mut y = f64::from(f32::from_bits(0x5f37_5a86 - (x.to_bits() >> 1)));
+    y = y * (1.5 - x2 * y * y);
+    y = y * (1.5 - x2 * y * y);
+    y = y * (1.5 - x2 * y * y);
+    y = y * (1.5 - x2 * y * y);
+    y as f32
 }
 
 #[cfg(test)]
@@ -3218,7 +3213,7 @@ fn finish_int_delta_u8_n<const N: usize>(
     raws: &[Option<DecodedU16s<'_>>; 4],
     count: usize,
     pred_plan: Option<&PredPlan>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     let mut out = vec![0u8; count * N];
     let mut iters: [Option<RawU16Iter<'_>>; 4] = [None, None, None, None];
     for c in 0..N {
@@ -3236,6 +3231,9 @@ fn finish_int_delta_u8_n<const N: usize>(
             let mut cur = [0u8; N];
             for c in 0..N {
                 let z = iters[c].as_mut().unwrap().next().unwrap();
+                if z > 255 {
+                    return Err("int8 residual");
+                }
                 let d = unzigzag_u32(u32::from(z)) as i8;
                 cur[c] = pred[c].wrapping_add(d as u8);
             }
@@ -3248,6 +3246,9 @@ fn finish_int_delta_u8_n<const N: usize>(
         for dst in out.chunks_exact_mut(N) {
             for c in 0..N {
                 let z = iters[c].as_mut().unwrap().next().unwrap();
+                if z > 255 {
+                    return Err("int8 residual");
+                }
                 let d = unzigzag_u32(u32::from(z)) as i8;
                 let cur = prev[c].wrapping_add(d as u8);
                 dst[c] = cur;
@@ -3255,7 +3256,7 @@ fn finish_int_delta_u8_n<const N: usize>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn finish_int_delta_u8(
@@ -3263,7 +3264,7 @@ fn finish_int_delta_u8(
     ncomp: usize,
     count: usize,
     pred_plan: Option<&PredPlan>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     match ncomp {
         4 => {
             if let (
@@ -3308,7 +3309,7 @@ fn finish_int_delta_u8(
                         dst.copy_from_slice(&prev);
                     }
                 }
-                return out;
+                return Ok(out);
             }
             finish_int_delta_u8_n::<4>(raws, count, pred_plan)
         }
@@ -3450,7 +3451,7 @@ fn decode_int_delta(
             if i != payload.len() {
                 return Err("int attr trailing");
             }
-            Ok(finish_int_delta_u8(&raws, ncomp, count, pred_plan))
+            finish_int_delta_u8(&raws, ncomp, count, pred_plan)
         }
         5122 | 5123 => {
             let mut raws: [Option<DecodedU16s<'_>>; 4] = [None, None, None, None];
@@ -3743,7 +3744,7 @@ pub(crate) fn finish_attr_decode(
             allow_inner_par,
         ),
         PreparedAttr::IntDeltaU8 { ncomp, raws } => {
-            Ok(finish_int_delta_u8(&raws, ncomp, count_u, pred_plan))
+            finish_int_delta_u8(&raws, ncomp, count_u, pred_plan)
         }
         PreparedAttr::IntDeltaU16 { ncomp, raws } => {
             Ok(finish_int_delta_u16(&raws, ncomp, count_u, pred_plan))
@@ -3823,7 +3824,7 @@ pub(crate) fn finish_attr_decode_quantized(
             Ok(QuantizedAttrData::PaletteF32 { ids, palette })
         }
         PreparedAttr::IntDeltaU8 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
-            finish_int_delta_u8(&raws, ncomp, count_u, pred_plan),
+            finish_int_delta_u8(&raws, ncomp, count_u, pred_plan)?,
         )),
         PreparedAttr::IntDeltaU16 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
             finish_int_delta_u16(&raws, ncomp, count_u, pred_plan),
@@ -3857,7 +3858,7 @@ pub(crate) fn decode_attr_quantized_with_par(
 }
 
 fn encode_int_raw(bytes: &[u8], recoil: RecoilConfig) -> Vec<u8> {
-    if bytes.len() >= 64 {
+    if bytes.len() >= 64 && bytes.len() <= MAX_ELEMS {
         let comp = encode_rans_recoil(bytes, recoil);
         if comp.len() < bytes.len() {
             let mut out = Vec::with_capacity(1 + comp.len());
@@ -4730,5 +4731,30 @@ mod tests {
             };
             assert_eq!(parallel, serial, "gather_palette_fixed stride={stride}");
         }
+    }
+
+    #[test]
+    fn oct10_quantize_deterministic_across_std_and_nostd() {
+        // Direction (5, 3, 5) normalized had an exact tie-break between (196, 118) and
+        // (197, 118) when std used `1.0 / x.sqrt()` vs no_std 3-step NR.
+        let len = libm_sqrt(5.0 * 5.0 + 3.0 * 3.0 + 5.0 * 5.0);
+        let (nx, ny, nz) = (5.0 / len, 3.0 / len, 5.0 / len);
+        let (qx, qy) = quantize_oct_precise(nx, ny, nz, 511, 511.0, 1.0 / 511.0);
+        assert_eq!((qx, qy), (196, 118));
+    }
+
+    #[test]
+    fn int_delta_u8_rejects_residuals_over_255() {
+        let mut payload = Vec::new();
+        encode_u16s_with_recoil(&[0u16, 256u16, 1u16], &mut payload, RecoilConfig::auto());
+        assert_eq!(
+            decode_attr(ATTR_INT_DELTA, &payload, 5121, 1, 3, None).unwrap_err(),
+            "int8 residual"
+        );
+        let plan = crate::index_codec::build_pred_plan(&[0, 1, 2], 3).unwrap();
+        assert_eq!(
+            decode_attr(ATTR_INT_DELTA, &payload, 5121, 1, 3, Some(&plan)).unwrap_err(),
+            "int8 residual"
+        );
     }
 }

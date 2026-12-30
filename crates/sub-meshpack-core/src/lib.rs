@@ -34,7 +34,7 @@ pub use codec::{
     encode_gpu_meshlets, encode_with_options, index_prim_offsets, read_header, DecodedMesh,
     DecodedPrimBuffers, EncodeOptions, HeaderInfo, QuantError, QuantizedAttr, QuantizedAttrData,
     QuantizedMesh, QuantizedPrim, SmpHeader, FLAG_GLOBAL_GRID, FLAG_GPU_MESHLETS, FLAG_HAS_SCENE,
-    FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN, MAGIC, VERSION,
+    FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN, MAGIC, MAX_DECODE_BYTES, VERSION,
 };
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;
@@ -818,5 +818,174 @@ mod tests {
         assert!((attr_codec::libm_sqrt(sub) - sub.sqrt()).abs() <= 1e-26);
         assert!(attr_codec::libm_sqrt(f32::INFINITY).is_infinite());
         assert!(attr_codec::libm_sqrt(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn glb_accessor_view_bounds_and_chunk_validation() {
+        // 1. Accessor escaping its declared bufferView (even though BIN chunk is larger) must fail.
+        let pos = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let mut bin = pos.clone();
+        bin.extend_from_slice(&[0u8; 64]); // extra BIN bytes beyond view byteLength=24
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "buffers":[{"byteLength":100}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":24}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+        }"#;
+        let glb_escape = make_glb(json, &bin);
+        assert_eq!(parse_glb(&glb_escape).unwrap_err(), "acc range");
+
+        // 2. Accessor referencing buffer != 0 must fail.
+        let json_buf1 = r#"{
+            "asset":{"version":"2.0"},
+            "buffers":[{"byteLength":36},{"byteLength":36}],
+            "bufferViews":[{"buffer":1,"byteOffset":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+        }"#;
+        let glb_buf1 = make_glb(json_buf1, &pos);
+        assert_eq!(parse_glb(&glb_buf1).unwrap_err(), "multi buffer");
+
+        // 3. Duplicate JSON chunk must fail.
+        let valid_json = r#"{
+            "asset":{"version":"2.0"},
+            "buffers":[{"byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+        }"#;
+        let mut dup = make_glb(valid_json, &pos);
+        let jbytes = valid_json.as_bytes();
+        let jpad = (4 - (jbytes.len() % 4)) % 4;
+        let jlen = jbytes.len() + jpad;
+        dup.extend_from_slice(&(jlen as u32).to_le_bytes());
+        dup.extend_from_slice(b"JSON");
+        dup.extend_from_slice(jbytes);
+        dup.extend(core::iter::repeat_n(b' ', jpad));
+        let new_total = dup.len() as u32;
+        dup[8..12].copy_from_slice(&new_total.to_le_bytes());
+        assert_eq!(parse_glb(&dup).unwrap_err(), "dup chunk");
+
+        // 4. Trailing non-chunk fragment (< 8 bytes, e.g. 4 bytes) must fail.
+        let mut trailing = make_glb(valid_json, &pos);
+        trailing.extend_from_slice(&[0u8; 4]);
+        let tlen = trailing.len() as u32;
+        trailing[8..12].copy_from_slice(&tlen.to_le_bytes());
+        assert_eq!(parse_glb(&trailing).unwrap_err(), "glb trailing");
+    }
+
+    #[test]
+    fn glb_out_compacts_zero_buffer_views_and_pads_non4_vertex_stride() {
+        // Scene with VEC3 u8 COLOR_0 (3 bytes/elem -> must emit byteStride=4), plus an image view
+        // and an animation/other view after the removed mesh views so remapping is exercised.
+        let pos = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        // Strided VEC3 u8 COLOR_0 in source GLB (stride=4: R,G,B,0)
+        let col_strided: Vec<u8> = vec![10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0];
+        let idx: Vec<u8> = vec![0, 1, 2, 0]; // 3 u8 indices + 1 pad
+        let anim_times = f32_bytes(&[0.0, 1.0]); // 8 bytes
+        let fake_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]; // 8 bytes
+
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        bin.extend_from_slice(&pos); // 36
+        let col_off = bin.len();
+        bin.extend_from_slice(&col_strided); // 12
+        let idx_off = bin.len();
+        bin.extend_from_slice(&idx); // 4 (byteLength=3)
+        let anim_off = bin.len();
+        bin.extend_from_slice(&anim_times); // 8
+        let img_off = bin.len();
+        bin.extend_from_slice(&fake_png); // 8
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":{pos_off},"byteLength":36,"target":34962}},
+                    {{"buffer":0,"byteOffset":{col_off},"byteLength":12,"byteStride":4,"target":34962}},
+                    {{"buffer":0,"byteOffset":{idx_off},"byteLength":3,"target":34963}},
+                    {{"buffer":0,"byteOffset":{anim_off},"byteLength":8}},
+                    {{"buffer":0,"byteOffset":{img_off},"byteLength":8}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},
+                    {{"bufferView":1,"componentType":5121,"count":3,"type":"VEC3","normalized":true}},
+                    {{"bufferView":2,"componentType":5121,"count":3,"type":"SCALAR"}},
+                    {{"bufferView":3,"componentType":5126,"count":2,"type":"SCALAR"}}
+                ],
+                "images":[{{"mimeType":"image/png","bufferView":4}}],
+                "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"COLOR_0":1}},"indices":2}}]}}],
+                "nodes":[{{"mesh":0}}],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len()
+        );
+        let src_glb = make_glb(&json, &bin);
+        let smp = pack_glb(&src_glb).expect("pack scene glb");
+        let rebuilt_glb = unpack_glb(&smp).expect("unpack scene glb");
+
+        // Inspect rebuilt JSON: ZERO byteLength==0 bufferViews, image & non-replaced accessor
+        // remapped cleanly, and COLOR_0 view carries byteStride=4 with byteLength=12.
+        let jlen = u32::from_le_bytes(rebuilt_glb[12..16].try_into().unwrap()) as usize;
+        let root = json::parse_json(&rebuilt_glb[20..20 + jlen]).expect("parse rebuilt json");
+        let bvs = root.get("bufferViews").and_then(json::Json::as_arr).unwrap();
+        assert!(
+            bvs.iter()
+                .all(|bv| bv.get("byteLength").and_then(json::Json::as_usize).unwrap_or(0) > 0),
+            "rebuilt GLB must not contain byteLength=0 bufferViews"
+        );
+        let accs = root.get("accessors").and_then(json::Json::as_arr).unwrap();
+        let col_bv_idx = accs[1].get("bufferView").and_then(json::Json::as_usize).unwrap();
+        assert_eq!(
+            bvs[col_bv_idx].get("byteStride").and_then(json::Json::as_usize),
+            Some(4)
+        );
+        assert_eq!(
+            bvs[col_bv_idx].get("byteLength").and_then(json::Json::as_usize),
+            Some(12)
+        );
+        // Image bufferView remapped to valid non-zero PNG slice.
+        let imgs = root.get("images").and_then(json::Json::as_arr).unwrap();
+        let img_bv_idx = imgs[0].get("bufferView").and_then(json::Json::as_usize).unwrap();
+        assert_eq!(
+            bvs[img_bv_idx].get("byteLength").and_then(json::Json::as_usize),
+            Some(8)
+        );
+
+        // Re-parsing rebuilt scene GLB preserves exact COLOR_0 bytes losslessly.
+        let reparsed = parse_glb(&rebuilt_glb).expect("reparse rebuilt scene glb");
+        let col_attr = reparsed.prims[0]
+            .attrs
+            .iter()
+            .find(|a| a.name == "COLOR_0")
+            .unwrap();
+        assert_eq!(col_attr.bytes, vec![10, 20, 30, 40, 50, 60, 70, 80, 90]);
+
+        // Also test minimal writer (`decode` -> `write_glb`, no scene) emits byteStride=4.
+        let dec_mesh = decode(&smp).expect("decode mesh only");
+        let min_glb = write_glb(&dec_mesh).expect("write_glb minimal");
+        let mjlen = u32::from_le_bytes(min_glb[12..16].try_into().unwrap()) as usize;
+        let mroot = json::parse_json(&min_glb[20..20 + mjlen]).expect("parse minimal json");
+        let mbvs = mroot.get("bufferViews").and_then(json::Json::as_arr).unwrap();
+        let maccs = mroot.get("accessors").and_then(json::Json::as_arr).unwrap();
+        let mcol_bv = maccs[1].get("bufferView").and_then(json::Json::as_usize).unwrap();
+        assert_eq!(
+            mbvs[mcol_bv].get("byteStride").and_then(json::Json::as_usize),
+            Some(4)
+        );
+        assert_eq!(
+            mbvs[mcol_bv].get("byteLength").and_then(json::Json::as_usize),
+            Some(12)
+        );
+        let min_reparsed = parse_glb(&min_glb).expect("reparse minimal glb");
+        let mcol_attr = min_reparsed.prims[0]
+            .attrs
+            .iter()
+            .find(|a| a.name == "COLOR_0")
+            .unwrap();
+        assert_eq!(mcol_attr.bytes, vec![10, 20, 30, 40, 50, 60, 70, 80, 90]);
     }
 }

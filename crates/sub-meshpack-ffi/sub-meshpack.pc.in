@@ -8,5 +8,5 @@ Description: SubMeshPack C99 GLB mesh-attribute codec
 URL: https://git.exil.es/algo/SubMeshPack
 Version: @VERSION@
 Libs: -L${libdir} -lsub_meshpack
-Libs.private: -lpthread -ldl -lm
+Libs.private: -lpthread -ldl -lm -lgcc_s
 Cflags: -I${includedir}

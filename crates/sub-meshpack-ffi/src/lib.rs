@@ -89,7 +89,7 @@ fn record_panic(payload: Box<dyn std::any::Any + Send>) {
     }));
 }
 
-unsafe fn copy_in(data: *const u8, len: usize) -> Result<Vec<u8>, (i32, &'static str)> {
+unsafe fn borrow_in<'a>(data: *const u8, len: usize) -> Result<&'a [u8], (i32, &'static str)> {
     if data.is_null() {
         return Err((SUB_MESHPACK_ERR_NULL, "null input pointer"));
     }
@@ -99,14 +99,50 @@ unsafe fn copy_in(data: *const u8, len: usize) -> Result<Vec<u8>, (i32, &'static
     if len > isize::MAX as usize {
         return Err((SUB_MESHPACK_ERR_ARG, "input length too large"));
     }
-    Ok(unsafe { slice::from_raw_parts(data, len) }.to_vec())
+    Ok(unsafe { slice::from_raw_parts(data, len) })
 }
 
-fn leak_buf(bytes: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) -> i32 {
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
+fn validate_out_ptrs(
+    input: *const u8,
+    input_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> Result<(), (i32, &'static str)> {
     if out.is_null() || out_len.is_null() {
-        set_error(SUB_MESHPACK_ERR_NULL, "null output pointer");
-        return SUB_MESHPACK_ERR_NULL;
+        return Err((SUB_MESHPACK_ERR_NULL, "null output pointer"));
     }
+    if !out.is_aligned() || !out_len.is_aligned() {
+        return Err((SUB_MESHPACK_ERR_ARG, "unaligned output pointer"));
+    }
+    let out_addr = out as usize;
+    let out_size = core::mem::size_of::<*mut u8>();
+    let len_addr = out_len as usize;
+    let len_size = core::mem::size_of::<usize>();
+    if ranges_overlap(out_addr, out_size, len_addr, len_size) {
+        return Err((SUB_MESHPACK_ERR_ARG, "overlapping output pointers"));
+    }
+    if !input.is_null() && input_len > 0 {
+        let in_addr = input as usize;
+        if ranges_overlap(out_addr, out_size, in_addr, input_len)
+            || ranges_overlap(len_addr, len_size, in_addr, input_len)
+        {
+            return Err((SUB_MESHPACK_ERR_ARG, "output aliases input buffer"));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn leak_buf(bytes: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) -> i32 {
     let mut boxed = bytes.into_boxed_slice();
     let len = boxed.len();
     let ptr = boxed.as_mut_ptr();
@@ -128,19 +164,20 @@ fn run_codec(
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         clear_error();
-        if out.is_null() || out_len.is_null() {
-            set_error(SUB_MESHPACK_ERR_NULL, "null output pointer");
-            return SUB_MESHPACK_ERR_NULL;
+        if let Err((code, msg)) = validate_out_ptrs(input, input_len, out, out_len) {
+            set_error(code, msg);
+            return code;
         }
-        let owned = match unsafe { copy_in(input, input_len) } {
+        let borrowed = match unsafe { borrow_in(input, input_len) } {
             Ok(v) => v,
             Err((code, msg)) => {
                 set_error(code, msg);
                 return code;
             }
         };
-        match op(&owned) {
-            Ok(bytes) => leak_buf(bytes, out, out_len),
+        let encoded = op(borrowed);
+        match encoded {
+            Ok(bytes) => unsafe { leak_buf(bytes, out, out_len) },
             Err(msg) => {
                 set_error(SUB_MESHPACK_ERR_CODEC, msg);
                 SUB_MESHPACK_ERR_CODEC
@@ -196,7 +233,12 @@ pub extern "C" fn sub_meshpack_error_code() -> i32 {
 }
 
 /// # Safety
-/// `glb` must be readable for `glb_len` bytes. `out` and `out_len` must be writable.
+/// - `glb` must point to a valid, initialized, immutable allocation of at least `glb_len`
+///   bytes for the entire duration of this call.
+/// - `out` and `out_len` must be non-null, properly aligned, writable pointers that do not
+///   overlap with each other or with `[glb, glb + glb_len)`.
+/// - On success, the caller owns `(*out, *out_len)` and must release it at most once by
+///   passing the exact `(ptr, len)` pair to [`sub_meshpack_free`].
 #[no_mangle]
 pub unsafe extern "C" fn sub_meshpack_pack(
     glb: *const u8,
@@ -208,7 +250,12 @@ pub unsafe extern "C" fn sub_meshpack_pack(
 }
 
 /// # Safety
-/// `glb` must be readable for `glb_len` bytes. `out` and `out_len` must be writable.
+/// - `glb` must point to a valid, initialized, immutable allocation of at least `glb_len`
+///   bytes for the entire duration of this call.
+/// - `out` and `out_len` must be non-null, properly aligned, writable pointers that do not
+///   overlap with each other or with `[glb, glb + glb_len)`.
+/// - On success, the caller owns `(*out, *out_len)` and must release it at most once by
+///   passing the exact `(ptr, len)` pair to [`sub_meshpack_free`].
 #[no_mangle]
 pub unsafe extern "C" fn sub_meshpack_pack_profile(
     glb: *const u8,
@@ -222,9 +269,9 @@ pub unsafe extern "C" fn sub_meshpack_pack_profile(
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         clear_error();
-        if out.is_null() || out_len.is_null() {
-            set_error(SUB_MESHPACK_ERR_NULL, "null output pointer");
-            return SUB_MESHPACK_ERR_NULL;
+        if let Err((code, msg)) = validate_out_ptrs(glb, glb_len, out, out_len) {
+            set_error(code, msg);
+            return code;
         }
         let pb = if pos_bits == 0 { 16 } else { pos_bits };
         if !(12..=16).contains(&pb) {
@@ -239,7 +286,7 @@ pub unsafe extern "C" fn sub_meshpack_pack_profile(
                 return SUB_MESHPACK_ERR_ARG;
             }
         };
-        let owned = match unsafe { copy_in(glb, glb_len) } {
+        let borrowed = match unsafe { borrow_in(glb, glb_len) } {
             Ok(v) => v,
             Err((code, msg)) => {
                 set_error(code, msg);
@@ -257,8 +304,8 @@ pub unsafe extern "C" fn sub_meshpack_pack_profile(
             global_grid: global_grid != 0,
             ..EncodeOptions::default()
         };
-        match pack_glb_with_options(&owned, &opts) {
-            Ok(bytes) => leak_buf(bytes, out, out_len),
+        match pack_glb_with_options(borrowed, &opts) {
+            Ok(bytes) => unsafe { leak_buf(bytes, out, out_len) },
             Err(msg) => {
                 set_error(SUB_MESHPACK_ERR_CODEC, msg);
                 SUB_MESHPACK_ERR_CODEC
@@ -275,7 +322,12 @@ pub unsafe extern "C" fn sub_meshpack_pack_profile(
 }
 
 /// # Safety
-/// `smp` must be readable for `smp_len` bytes. `out` and `out_len` must be writable.
+/// - `smp` must point to a valid, initialized, immutable allocation of at least `smp_len`
+///   bytes for the entire duration of this call.
+/// - `out` and `out_len` must be non-null, properly aligned, writable pointers that do not
+///   overlap with each other or with `[smp, smp + smp_len)`.
+/// - On success, the caller owns `(*out, *out_len)` and must release it at most once by
+///   passing the exact `(ptr, len)` pair to [`sub_meshpack_free`].
 #[no_mangle]
 pub unsafe extern "C" fn sub_meshpack_unpack(
     smp: *const u8,
@@ -287,8 +339,9 @@ pub unsafe extern "C" fn sub_meshpack_unpack(
 }
 
 /// # Safety
-/// If `buf` is non-null it must be a buffer previously returned by pack or unpack
-/// with the same `len`, and must not be used after this call.
+/// If `buf` is non-null, `(buf, len)` must be the exact pointer-length pair returned by
+/// a prior successful pack or unpack call, must be freed exactly once, and must not be
+/// accessed after this call.
 #[no_mangle]
 pub unsafe extern "C" fn sub_meshpack_free(buf: *mut u8, len: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -299,4 +352,43 @@ pub unsafe extern "C" fn sub_meshpack_free(buf: *mut u8, len: usize) {
             drop(Box::from_raw(ptr::slice_from_raw_parts_mut(buf, len)));
         }
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unaligned_and_overlapping_output_pointers() {
+        let dummy = [0u8; 32];
+        let mut raw_buf = [0u64; 4];
+        let base = raw_buf.as_mut_ptr().cast::<u8>();
+
+        // Unaligned `out` pointer (offset by 1 byte).
+        let unaligned_out = unsafe { base.add(1) }.cast::<*mut u8>();
+        let mut out_len = 0usize;
+        let rc = unsafe { sub_meshpack_pack(dummy.as_ptr(), dummy.len(), unaligned_out, &mut out_len) };
+        assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
+        assert_eq!(sub_meshpack_error_code(), SUB_MESHPACK_ERR_ARG);
+
+        // Unaligned `out_len` pointer.
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let unaligned_len = unsafe { base.add(1) }.cast::<usize>();
+        let rc = unsafe { sub_meshpack_unpack(dummy.as_ptr(), dummy.len(), &mut out_ptr, unaligned_len) };
+        assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
+
+        // Overlapping `out` and `out_len` (same storage slot).
+        let slot_out = base.cast::<*mut u8>();
+        let slot_len = base.cast::<usize>();
+        let rc = unsafe {
+            sub_meshpack_pack_profile(dummy.as_ptr(), dummy.len(), 16, 10, 0, 0, slot_out, slot_len)
+        };
+        assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
+
+        // Output aliasing input buffer.
+        let rc = unsafe {
+            sub_meshpack_pack(base as *const u8, 32, slot_out, base.add(8).cast::<usize>())
+        };
+        assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
+    }
 }

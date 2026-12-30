@@ -48,6 +48,9 @@ const ALL_FLAGS: u8 = FLAG_HAS_SCENE
 const ATTR_NORMALIZED: u8 = 1;
 const MAX_SCENE_BYTES: usize = MAX_ELEMS;
 
+/// Default aggregate decoded-memory budget across a single `SMP4` decode call (`512 MiB`).
+pub const MAX_DECODE_BYTES: usize = 512 * 1024 * 1024;
+
 /// Castagnoli CRC32C lookup table (polynomial `0x82F6_3B78`, reflected).
 static CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -640,12 +643,16 @@ pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
         return Err("gpu meshlets");
     }
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
-    let prims = decode_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
+    let mesh_bytes = &bytes[HEADER_LEN..mesh_end];
+    let nprims = hdr.nprims as usize;
+    let mesh_budget = preflight_mesh_budget(mesh_bytes, nprims, MAX_DECODE_BYTES)?;
+    let prims = decode_mesh_section(mesh_bytes, nprims)?;
     let scene = if hdr.has_scene() {
         Some(decode_scene_section(
             &bytes[mesh_end..],
             &prims,
             hdr.scene_json_compressed(),
+            MAX_DECODE_BYTES.saturating_sub(mesh_budget),
         )?)
     } else {
         None
@@ -693,6 +700,7 @@ pub fn decode_smp_prim_buffers_at(
         return Err("prim range");
     }
     let slice = &smp[start..end];
+    let _ = preflight_mesh_budget(slice, 1, MAX_DECODE_BYTES)?;
     let mut pos = 0usize;
     let prim = decode_prim(slice, &mut pos, true)?;
     if pos != slice.len() {
@@ -723,6 +731,10 @@ pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<PrimMesh, 
         if p < target {
             skip_prim(mesh_bytes, &mut i)?;
         } else {
+            let start = i;
+            let mut end = i;
+            skip_prim(mesh_bytes, &mut end)?;
+            let _ = preflight_mesh_budget(&mesh_bytes[start..end], 1, MAX_DECODE_BYTES)?;
             return decode_prim(mesh_bytes, &mut i, true);
         }
     }
@@ -1617,17 +1629,80 @@ pub fn decode_phase_stats(bytes: &[u8]) -> Result<DecodePhaseStats, &'static str
     })
 }
 
-fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>, &'static str> {
-    // Each primitive header is at least 17 bytes.
+fn preflight_prim_budget(mesh_bytes: &[u8], i: &mut usize) -> Result<usize, &'static str> {
+    let parsed = parse_prim_slices(mesh_bytes, i)?;
+    let vc = parsed.vertex_count as usize;
+    let ic = parsed.index_count as usize;
+    let mut bytes = 0usize;
+
+    if ic > 0 {
+        let idx_elem = match parsed.index_comp_type {
+            5121 => 1usize,
+            5123 => 2usize,
+            5125 => 4usize,
+            _ => return Err("idx comp_type"),
+        };
+        let idx_bytes = ic.checked_mul(idx_elem).ok_or("decode budget")?;
+        bytes = bytes.checked_add(idx_bytes).ok_or("decode budget")?;
+    }
+
+    if parsed.plan_mode != IndexPlanMode::None && vc > 0 {
+        // Account for `PredPlan` (`16 B/vert` + `1 B/vert` seen) plus temporary `Vec<u32>` indices.
+        let plan_bytes = vc.checked_mul(17).ok_or("decode budget")?;
+        let tmp_idx_bytes = ic.checked_mul(4).ok_or("decode budget")?;
+        bytes = bytes
+            .checked_add(plan_bytes)
+            .and_then(|v| v.checked_add(tmp_idx_bytes))
+            .ok_or("decode budget")?;
+    }
+
+    for a in &parsed.attr_slices {
+        if a.ncomp == 0 || a.ncomp > 4 {
+            return Err("ncomp");
+        }
+        let csize = comp_type_size(a.comp_type)?;
+        let attr_bytes = vc
+            .checked_mul(a.ncomp as usize)
+            .and_then(|v| v.checked_mul(csize))
+            .ok_or("decode budget")?;
+        bytes = bytes.checked_add(attr_bytes).ok_or("decode budget")?;
+    }
+
+    Ok(bytes)
+}
+
+fn preflight_mesh_budget(
+    mesh_bytes: &[u8],
+    nprims: usize,
+    max_bytes: usize,
+) -> Result<usize, &'static str> {
     if nprims > mesh_bytes.len() / 17 {
         return Err("nprims");
     }
+    let mut i = 0usize;
+    let mut total = 0usize;
+    for _ in 0..nprims {
+        let p_bytes = preflight_prim_budget(mesh_bytes, &mut i)?;
+        total = total.checked_add(p_bytes).ok_or("decode budget")?;
+        if total > max_bytes {
+            return Err("decode budget");
+        }
+    }
+    if i != mesh_bytes.len() {
+        return Err("mesh trailing");
+    }
+    Ok(total)
+}
+
+fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>, &'static str> {
+    let _ = preflight_mesh_budget(mesh_bytes, nprims, MAX_DECODE_BYTES)?;
 
     #[cfg(feature = "parallel")]
     if nprims > 1 {
         use rayon::prelude::*;
         let mut i = 0usize;
-        let mut ranges = Vec::with_capacity(nprims);
+        let mut ranges = Vec::new();
+        ranges.try_reserve_exact(nprims).map_err(|_| "oom")?;
         for _ in 0..nprims {
             let start = i;
             skip_prim(mesh_bytes, &mut i)?;
@@ -1650,7 +1725,8 @@ fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>
     }
 
     let mut i = 0usize;
-    let mut prims = Vec::with_capacity(nprims);
+    let mut prims = Vec::new();
+    prims.try_reserve_exact(nprims).map_err(|_| "oom")?;
     for _ in 0..nprims {
         prims.push(decode_prim(mesh_bytes, &mut i, nprims == 1)?);
     }
@@ -1664,15 +1740,14 @@ fn decode_quantized_mesh_section(
     mesh_bytes: &[u8],
     nprims: usize,
 ) -> Result<Vec<QuantizedPrim>, &'static str> {
-    if nprims > mesh_bytes.len() / 17 {
-        return Err("nprims");
-    }
+    let _ = preflight_mesh_budget(mesh_bytes, nprims, MAX_DECODE_BYTES)?;
 
     #[cfg(feature = "parallel")]
     if nprims > 1 {
         use rayon::prelude::*;
         let mut i = 0usize;
-        let mut ranges = Vec::with_capacity(nprims);
+        let mut ranges = Vec::new();
+        ranges.try_reserve_exact(nprims).map_err(|_| "oom")?;
         for _ in 0..nprims {
             let start = i;
             skip_prim(mesh_bytes, &mut i)?;
@@ -1695,7 +1770,8 @@ fn decode_quantized_mesh_section(
     }
 
     let mut i = 0usize;
-    let mut prims = Vec::with_capacity(nprims);
+    let mut prims = Vec::new();
+    prims.try_reserve_exact(nprims).map_err(|_| "oom")?;
     for _ in 0..nprims {
         prims.push(decode_quantized_prim(mesh_bytes, &mut i, nprims == 1)?);
     }
@@ -2096,6 +2172,9 @@ fn encode_scene_section(
     if scene.bindings.len() != prims.len() {
         return Err("scene bindings");
     }
+    if scene.template_json.len() > MAX_SCENE_BYTES || scene.other_bin.len() > MAX_SCENE_BYTES {
+        return Err("scene overflow");
+    }
     let json_raw_len = u32::try_from(scene.template_json.len()).map_err(|_| "scene json len")?;
     let (json_codec, json_comp) =
         compress_optional_recoil(&scene.template_json, compress_scene, recoil);
@@ -2141,9 +2220,14 @@ fn decode_scene_section(
     scene_bytes: &[u8],
     prims: &[PrimMesh],
     allow_compressed: bool,
+    remaining_budget: usize,
 ) -> Result<SceneSkeleton, &'static str> {
     let mut i = 0usize;
     let json_raw_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    if json_raw_len > remaining_budget {
+        return Err("decode budget");
+    }
+    let mut budget = remaining_budget - json_raw_len;
     if i >= scene_bytes.len() {
         return Err("scene hdr");
     }
@@ -2162,10 +2246,14 @@ fn decode_scene_section(
     )?;
     i = json_end;
 
-    let mut bindings = Vec::with_capacity(prims.len());
+    let mut bindings = Vec::new();
+    bindings.try_reserve_exact(prims.len()).map_err(|_| "oom")?;
     for prim in prims {
         let idx_acc = read_u32_le(scene_bytes, &mut i)?;
-        let mut attr_accs = Vec::with_capacity(prim.attrs.len());
+        let mut attr_accs = Vec::new();
+        attr_accs
+            .try_reserve_exact(prim.attrs.len())
+            .map_err(|_| "oom")?;
         for _ in 0..prim.attrs.len() {
             attr_accs.push(read_u32_le(scene_bytes, &mut i)?);
         }
@@ -2178,6 +2266,10 @@ fn decode_scene_section(
     let other_codec = scene_bytes[i];
     i += 1;
     let other_raw_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    if other_raw_len > budget {
+        return Err("decode budget");
+    }
+    budget -= other_raw_len;
     let other_comp_len = read_u32_le(scene_bytes, &mut i)? as usize;
     let other_end = i.checked_add(other_comp_len).ok_or("scene other")?;
     if other_end > scene_bytes.len() {
@@ -2192,11 +2284,16 @@ fn decode_scene_section(
     i = other_end;
 
     let image_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    if image_len > budget {
+        return Err("decode budget");
+    }
     let image_end = i.checked_add(image_len).ok_or("scene image")?;
     if image_end != scene_bytes.len() {
         return Err("scene trailing");
     }
-    let image_bin = scene_bytes[i..image_end].to_vec();
+    let mut image_bin = Vec::new();
+    image_bin.try_reserve_exact(image_len).map_err(|_| "oom")?;
+    image_bin.extend_from_slice(&scene_bytes[i..image_end]);
 
     Ok(SceneSkeleton {
         template_json,
@@ -2974,5 +3071,44 @@ mod tests {
                 _ => assert_eq!(unpacked, da.bytes),
             }
         }
+    }
+
+    #[test]
+    fn preflight_decode_budget_rejects_oversized_multi_prim_stream() {
+        // Craft a tiny SMP4 mesh section with 10 primitives each declaring 10M vec4 f32 verts
+        // (~1.6 GiB aggregate output > MAX_DECODE_BYTES) without allocating any payload.
+        let nprims = 10u32;
+        let mut mesh_sec = Vec::new();
+        for _ in 0..nprims {
+            write_u32_le(&mut mesh_sec, 10_000_000); // vertex_count
+            write_u32_le(&mut mesh_sec, 0); // index_count
+            write_u16_le(&mut mesh_sec, 0); // index_comp_type
+            mesh_sec.push(4); // mode
+            mesh_sec.push(1); // nattr
+            mesh_sec.push(0); // IDX_EMPTY
+            write_u32_le(&mut mesh_sec, 0); // idx_plen
+            mesh_sec.push(8); // name_len
+            mesh_sec.extend_from_slice(b"POSITION");
+            write_u16_le(&mut mesh_sec, 5126); // f32
+            mesh_sec.push(4); // ncomp = 4 -> 160 MB/prim
+            mesh_sec.push(0); // flags
+            mesh_sec.push(0); // codec
+            write_u32_le(&mut mesh_sec, 0); // attr_plen
+        }
+        let mut wire = Vec::with_capacity(HEADER_LEN + mesh_sec.len());
+        wire.extend_from_slice(MAGIC);
+        wire.push(VERSION);
+        wire.push(0);
+        wire.push(16);
+        wire.push(10);
+        write_u32_le(&mut wire, nprims);
+        write_u64_le(&mut wire, mesh_sec.len() as u64);
+        write_u64_le(&mut wire, 0);
+        let crc = crc32c(&wire[0..28]);
+        write_u32_le(&mut wire, crc);
+        wire.extend_from_slice(&mesh_sec);
+
+        assert_eq!(decode(&wire).unwrap_err(), "decode budget");
+        assert_eq!(decode_quantized(&wire).unwrap_err(), "decode budget");
     }
 }

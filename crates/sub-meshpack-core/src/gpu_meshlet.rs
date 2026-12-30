@@ -351,7 +351,12 @@ pub fn build_gpu_meshlets_with_grid(
 
     if let Some(grid) = global_grid {
         for c in 0..3 {
-            if !grid.min[c].is_finite() || !grid.max[c].is_finite() || grid.min[c] > grid.max[c] {
+            if !grid.min[c].is_finite()
+                || !grid.max[c].is_finite()
+                || grid.min[c] > grid.max[c]
+                || grid.min[c] > mn[c]
+                || grid.max[c] < mx[c]
+            {
                 return Err("grid bounds");
             }
         }
@@ -686,6 +691,8 @@ pub fn validate_gpu_meshlet_pack(pack: &GpuMeshletPack) -> Result<(), &'static s
         return Err("meshlet count");
     }
     let max_q = (1u32 << pack.pos_bits) - 1;
+    let mut cur_v_off = 0u32;
+    let mut cur_i_off = 0u32;
 
     for desc in &pack.meshlets {
         if (desc.packed_meta >> 31) != 0 {
@@ -742,20 +749,68 @@ pub fn validate_gpu_meshlet_pack(pack: &GpuMeshletPack) -> Result<(), &'static s
             return Err("payload oob");
         }
 
-        let v_end = desc
-            .vertex_out_off
-            .checked_add(vcount)
-            .ok_or("vertex out oob")?;
-        if v_end > pack.total_vertices {
+        // Enforce contiguous, non-overlapping vertex/index output ranges in descriptor order.
+        if desc.vertex_out_off != cur_v_off {
+            return Err("vertex out overlap");
+        }
+        cur_v_off = cur_v_off.checked_add(vcount).ok_or("vertex out oob")?;
+        if cur_v_off > pack.total_vertices {
             return Err("vertex out oob");
         }
-        let i_end = desc
-            .index_out_off
-            .checked_add(tcount * 3)
-            .ok_or("index out oob")?;
-        if i_end > pack.total_indices {
+        let num_idx = tcount * 3;
+        if desc.index_out_off != cur_i_off {
+            return Err("index out overlap");
+        }
+        cur_i_off = cur_i_off.checked_add(num_idx).ok_or("index out oob")?;
+        if cur_i_off > pack.total_indices {
             return Err("index out oob");
         }
+
+        // Validate packed quantized positions, optional octahedral normals, and local indices
+        // so both CPU and GPU decoders only ever see in-bounds, well-formed payloads.
+        let pos_words_u = pos_words as usize;
+        let norm_words_u = norm_words as usize;
+        let pos_slice = &pack.payload_words[off..off + pos_words_u];
+        let norm_off = off + pos_words_u;
+        let idx_off = norm_off + norm_words_u;
+
+        for v in 0..vcount {
+            let bit_base = v * bits_per_vert;
+            let dx = read_bits_lsb(pos_slice, bit_base, bx);
+            let dy = read_bits_lsb(pos_slice, bit_base + bx, by);
+            let dz = read_bits_lsb(pos_slice, bit_base + bx + by, bz);
+
+            let qx = desc.base_qpos_x.checked_add(dx).ok_or("qpos overflow")?;
+            let qy = desc.base_qpos_y.checked_add(dy).ok_or("qpos overflow")?;
+            let qz = desc.base_qpos_z.checked_add(dz).ok_or("qpos overflow")?;
+            if qx > max_q || qy > max_q || qz > max_q {
+                return Err("qpos range");
+            }
+
+            if pack.has_normals {
+                let packed = pack.payload_words[norm_off + v as usize];
+                let oqx = i32::from((packed as u16) as i16);
+                let oqy = i32::from(((packed >> 16) as u16) as i16);
+                if oqx.abs() > GPU_MESHLET_OCT_MAX || oqy.abs() > GPU_MESHLET_OCT_MAX {
+                    return Err("oct range");
+                }
+            }
+        }
+
+        for k in 0..(num_idx as usize) {
+            let word = pack.payload_words[idx_off + (k >> 2)];
+            let local_id = (word >> ((k & 3) * 8)) & 0xFF;
+            if local_id >= vcount {
+                return Err("local idx oob");
+            }
+        }
+    }
+
+    if cur_v_off != pack.total_vertices {
+        return Err("total vertices mismatch");
+    }
+    if cur_i_off != pack.total_indices {
+        return Err("total indices mismatch");
     }
 
     Ok(())
@@ -860,7 +915,7 @@ pub fn encode_gpu_meshlet_pack(pack: &GpuMeshletPack) -> Vec<u8> {
         0
     };
 
-    let body: Vec<u8> = if raw_body.len() >= 64 {
+    let body: Vec<u8> = if raw_body.len() >= 64 && raw_body.len() <= MAX_ELEMS {
         let comp = encode_rans_recoil(&raw_body, RecoilConfig::auto());
         if comp.len() < raw_body.len() {
             flags |= PACK_FLAG_RANS;
@@ -952,13 +1007,17 @@ pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static 
         body_src
     };
 
-    let mut meshlets = Vec::with_capacity(meshlet_count);
+    let mut meshlets = Vec::new();
+    meshlets.try_reserve_exact(meshlet_count).map_err(|_| "oom")?;
     for chunk in body[..desc_bytes].chunks_exact(64) {
         let arr: &[u8; 64] = chunk.try_into().unwrap();
         meshlets.push(GpuMeshletDesc::from_le_bytes(arr));
     }
 
-    let mut payload_words = Vec::with_capacity(payload_word_count);
+    let mut payload_words = Vec::new();
+    payload_words
+        .try_reserve_exact(payload_word_count)
+        .map_err(|_| "oom")?;
     for chunk in body[desc_bytes..].chunks_exact(4) {
         payload_words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
@@ -1313,24 +1372,47 @@ fn compute_normal_cone(pts: &[[f32; 3]], tris: &[[u8; 3]]) -> [f32; 4] {
     let mut sum = [0.0f32; 3];
 
     for &[i0, i1, i2] in tris {
+        if i0 == i1 || i1 == i2 || i0 == i2 {
+            continue;
+        }
         let p0 = pts[i0 as usize];
         let p1 = pts[i1 as usize];
         let p2 = pts[i2 as usize];
+        if p0 == p1 || p1 == p2 || p0 == p2 {
+            continue;
+        }
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-        let cx = e1[1] * e2[2] - e1[2] * e2[1];
-        let cy = e1[2] * e2[0] - e1[0] * e2[2];
-        let cz = e1[0] * e2[1] - e1[1] * e2[0];
-        let len_sq = cx * cx + cy * cy + cz * cz;
-        if len_sq > 1e-24 {
-            let inv = 1.0 / libm_sqrt(len_sq);
-            let fn_v = [cx * inv, cy * inv, cz * inv];
-            face_normals[nfaces] = fn_v;
-            nfaces += 1;
-            sum[0] += fn_v[0];
-            sum[1] += fn_v[1];
-            sum[2] += fn_v[2];
+        // Scale edge vectors independently before cross product so tiny or huge meshes
+        // never drop valid non-degenerate faces due to absolute-scale underflow/overflow.
+        let e1_max = e1[0].abs().max(e1[1].abs()).max(e1[2].abs());
+        let e2_max = e2[0].abs().max(e2[1].abs()).max(e2[2].abs());
+        if e1_max == 0.0 || e2_max == 0.0 || !e1_max.is_finite() || !e2_max.is_finite() {
+            continue;
         }
+        let inv1 = 1.0 / e1_max;
+        let inv2 = 1.0 / e2_max;
+        let u1 = [e1[0] * inv1, e1[1] * inv1, e1[2] * inv1];
+        let u2 = [e2[0] * inv2, e2[1] * inv2, e2[2] * inv2];
+        let cx = u1[1] * u2[2] - u1[2] * u2[1];
+        let cy = u1[2] * u2[0] - u1[0] * u2[2];
+        let cz = u1[0] * u2[1] - u1[1] * u2[0];
+        let len_sq = cx * cx + cy * cy + cz * cz;
+        if len_sq == 0.0 {
+            continue;
+        }
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            // Non-degenerate sliver whose face orientation cannot be classified reliably:
+            // conservatively disable cone culling rather than risking false backface culling.
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        let inv = 1.0 / libm_sqrt(len_sq);
+        let fn_v = [cx * inv, cy * inv, cz * inv];
+        face_normals[nfaces] = fn_v;
+        nfaces += 1;
+        sum[0] += fn_v[0];
+        sum[1] += fn_v[1];
+        sum[2] += fn_v[2];
     }
 
     if nfaces == 0 {
@@ -1907,13 +1989,67 @@ mod tests {
         );
         assert_eq!(decode_gpu_meshlets_cpu(&bad_vc).unwrap_err(), "meshlet vcount");
 
-        // Corrupt local index >= vcount
+        // Corrupt local index >= vcount (caught by shared validate_gpu_meshlet_pack!)
         let mut bad_idx = pack.clone();
         let d0 = bad_idx.meshlets[0];
         let pos_w = (d0.vertex_count() * (d0.bx() + d0.by() + d0.bz())).div_ceil(32) as usize;
         let idx_off = d0.payload_word_off as usize + pos_w + d0.vertex_count() as usize;
         bad_idx.payload_words[idx_off] |= 0xFF;
+        assert_eq!(validate_gpu_meshlet_pack(&bad_idx).unwrap_err(), "local idx oob");
         assert_eq!(decode_gpu_meshlets_cpu(&bad_idx).unwrap_err(), "local idx oob");
+
+        // Corrupt octahedral normal out of [-511, 511] (caught by validate_gpu_meshlet_pack)
+        let mut bad_oct = pack.clone();
+        let norm_off = d0.payload_word_off as usize + pos_w;
+        bad_oct.payload_words[norm_off] = 600u32;
+        assert_eq!(validate_gpu_meshlet_pack(&bad_oct).unwrap_err(), "oct range");
+
+        // Overlapping vertex_out_off / index_out_off across meshlets rejected
+        let multi = make_grid_prim(16, 16, true, 5123);
+        let multi_pack = build_gpu_meshlets(&multi, 14).unwrap();
+        assert!(multi_pack.meshlets.len() >= 2);
+        let mut overlap_v = multi_pack.clone();
+        overlap_v.meshlets[1].vertex_out_off = 0;
+        assert_eq!(validate_gpu_meshlet_pack(&overlap_v).unwrap_err(), "vertex out overlap");
+
+        let mut overlap_i = multi_pack.clone();
+        overlap_i.meshlets[1].index_out_off = 0;
+        assert_eq!(validate_gpu_meshlet_pack(&overlap_i).unwrap_err(), "index out overlap");
+
+        // Aggregate total mismatch rejected
+        let mut bad_total = multi_pack.clone();
+        bad_total.total_vertices += 1;
+        assert_eq!(
+            validate_gpu_meshlet_pack(&bad_total).unwrap_err(),
+            "total vertices mismatch"
+        );
+
+        // Caller-supplied grid that does not enclose primitive bounds rejected (no silent clipping)
+        let tight_grid = GlobalGridAabb {
+            min: [0.0, 0.0, 0.0],
+            max: [0.5, 0.5, 0.5],
+        };
+        assert_eq!(
+            build_gpu_meshlets_with_grid(&prim, 14, Some(tight_grid)).unwrap_err(),
+            "grid bounds"
+        );
+    }
+
+    #[test]
+    fn normal_cone_scale_independent_and_conservative_on_opposite_small_face() {
+        // Large +Z triangle + tiny -Z triangle (scaled at 1e-7 so unscaled |e1 x e2|^2 = 1e-28):
+        // cone culling MUST be disabled (cutoff == 1.0) rather than silently skipping the tiny face.
+        let pts = [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1e-7, 0.0],
+            [1e-7, 0.0, 0.0],
+        ];
+        let tris = [[0u8, 1, 2], [3, 4, 5]];
+        let cone = compute_normal_cone(&pts, &tris);
+        assert!(cone[3] >= 1.0, "expected cone culling disabled, got {cone:?}");
     }
 
     #[test]

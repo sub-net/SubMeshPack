@@ -3,7 +3,9 @@
 //! Uploads ONLY compressed meshlet descriptors (`64 B` each) and compact bit-packed meshlet
 //! payloads to VRAM, then runs a single baseline-WebGPU compute dispatch (`@workgroup_size(64, 1, 1)`,
 //! 1 workgroup = 1 meshlet) that performs:
-//! 1. Per-meshlet frustum-plane and normal-cone backface culling on thread `0`.
+//! 1. Independent per-meshlet frustum-plane and normal-cone backface culling on thread `0`
+//!    (supporting frustum-only for double-sided materials, flipped winding for mirrored transforms,
+//!    and orthographic projection along a constant view direction).
 //! 2. Atomic triangle-index reservation into `DrawIndexedIndirectArgs`.
 //! 3. Early-exit for culled meshlets (`workgroupBarrier()` + return before touching payload).
 //! 4. O(1) bit-unpacked, crack-free global-grid position decode + optional 10-bit octahedral
@@ -14,9 +16,12 @@ use std::mem::size_of;
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use sub_meshpack_core::{GpuMeshletDesc, GpuMeshletPack};
+use sub_meshpack_core::{validate_gpu_meshlet_pack, GpuMeshletDesc, GpuMeshletPack};
 
-use crate::WgpuError;
+use crate::{
+    check_compute_workgroup_size, check_storage_binding_size, check_storage_buffers_per_stage,
+    check_uniform_binding_size, check_workgroups, WgpuError,
+};
 
 /// WGSL compute shader source for Tier 2 self-contained GPU meshlet cull + unpack.
 pub const MESHLET_UNPACK_WGSL: &str = include_str!("shaders/meshlet_unpack.wgsl");
@@ -24,7 +29,19 @@ pub const MESHLET_UNPACK_WGSL: &str = include_str!("shaders/meshlet_unpack.wgsl"
 /// Compute workgroup size (1 workgroup = 1 meshlet, up to 64 vertices / 126 triangles).
 pub const MESHLET_WORKGROUP_SIZE: u32 = 64;
 
+/// Bit 0 of `FrustumCullConfig::cull_flags`: enable 6-plane frustum culling.
+pub const CULL_FLAG_FRUSTUM: u32 = 1 << 0;
+/// Bit 1 of `FrustumCullConfig::cull_flags`: enable backface normal-cone culling.
+pub const CULL_FLAG_CONE: u32 = 1 << 1;
+/// Bit 2 of `FrustumCullConfig::cull_flags`: invert cone normal axis (mirrored transform / reversed winding).
+pub const CULL_FLAG_FLIP_WINDING: u32 = 1 << 2;
+/// Bit 3 of `FrustumCullConfig::cull_flags`: orthographic cone culling using `view_dir` instead of `sphere - camera_pos`.
+pub const CULL_FLAG_ORTHOGRAPHIC: u32 = 1 << 3;
+
+const ALL_CULL_FLAGS: u32 =
+    CULL_FLAG_FRUSTUM | CULL_FLAG_CONE | CULL_FLAG_FLIP_WINDING | CULL_FLAG_ORTHOGRAPHIC;
 const MAX_WG_PER_DIM: u32 = 65_535;
+const TIER2_STORAGE_BUFFERS_PER_STAGE: u32 = 5;
 const OCT_10_INV_M: f32 = 1.0 / 511.0;
 
 /// GPU-layout mirror of [`wgpu::util::DrawIndexedIndirectArgs`] (`20` bytes).
@@ -90,16 +107,21 @@ impl From<&GpuMeshletDesc> for MeshletDescPod {
 struct MeshletCullParams {
     frustum_planes: [[f32; 4]; 6],
     camera_pos: [f32; 4],
+    view_dir: [f32; 4],
     grid_min: [f32; 4],
     grid_step: [f32; 4],
     meshlet_count: u32,
     has_normals: u32,
     vertex_stride_u32: u32,
     dispatch_row_stride: u32,
+    cull_flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 const _: () = {
-    assert!(size_of::<MeshletCullParams>() == 160);
+    assert!(size_of::<MeshletCullParams>() == 192);
 };
 
 /// Frustum and backface normal-cone culling configuration for [`GpuMeshletPipeline::dispatch_cull_and_decode`].
@@ -107,10 +129,16 @@ const _: () = {
 pub struct FrustumCullConfig {
     /// Six frustum planes `[a, b, c, d]` normalized so `ax + by + cz + d >= -radius` is inside.
     pub frustum_planes: [[f32; 4]; 6],
-    /// Camera world/object-space position used for backface normal-cone culling.
+    /// Camera world/object-space position used for perspective backface normal-cone culling.
     pub camera_pos: [f32; 3],
-    /// When `false`, disables frustum and cone culling and decodes all meshlets deterministically.
-    pub enable_cull: bool,
+    /// View direction pointing from camera toward the scene (used when [`CULL_FLAG_ORTHOGRAPHIC`] is set).
+    pub view_dir: [f32; 3],
+    /// Bitmask controlling culling stages and projection semantics:
+    /// - [`CULL_FLAG_FRUSTUM`] (`1 << 0`): enable 6-plane frustum culling
+    /// - [`CULL_FLAG_CONE`] (`1 << 1`): enable backface normal-cone culling
+    /// - [`CULL_FLAG_FLIP_WINDING`] (`1 << 2`): invert cone normal (mirrored transforms / CW front faces)
+    /// - [`CULL_FLAG_ORTHOGRAPHIC`] (`1 << 3`): use `view_dir` instead of `sphere.xyz - camera_pos.xyz`
+    pub cull_flags: u32,
 }
 
 impl Default for FrustumCullConfig {
@@ -125,32 +153,107 @@ impl FrustumCullConfig {
         Self {
             frustum_planes: [[0.0; 4]; 6],
             camera_pos: [0.0; 3],
-            enable_cull: false,
+            view_dir: [0.0, 0.0, -1.0],
+            cull_flags: 0,
         }
     }
 
-    /// Enable frustum and normal-cone culling with caller-supplied normalized planes and camera position.
+    /// Enable perspective frustum and normal-cone culling with caller-supplied normalized planes
+    /// and camera position.
     pub const fn new(frustum_planes: [[f32; 4]; 6], camera_pos: [f32; 3]) -> Self {
         Self {
             frustum_planes,
             camera_pos,
-            enable_cull: true,
+            view_dir: [0.0, 0.0, -1.0],
+            cull_flags: CULL_FLAG_FRUSTUM | CULL_FLAG_CONE,
         }
     }
 
-    /// Enable culling with all 6 planes set to pass everything (`[0, 0, 0, 1]`) so only
-    /// backface normal-cone culling from `camera_pos` is active.
+    /// Enable 6-plane frustum culling only (cone culling disabled — safe for double-sided materials).
+    pub const fn frustum_only(frustum_planes: [[f32; 4]; 6]) -> Self {
+        Self {
+            frustum_planes,
+            camera_pos: [0.0; 3],
+            view_dir: [0.0, 0.0, -1.0],
+            cull_flags: CULL_FLAG_FRUSTUM,
+        }
+    }
+
+    /// Enable perspective backface normal-cone culling only (frustum planes disabled).
     pub const fn cone_only(camera_pos: [f32; 3]) -> Self {
         Self {
-            frustum_planes: [[0.0, 0.0, 0.0, 1.0]; 6],
+            frustum_planes: [[0.0; 4]; 6],
             camera_pos,
-            enable_cull: true,
+            view_dir: [0.0, 0.0, -1.0],
+            cull_flags: CULL_FLAG_CONE,
         }
+    }
+
+    /// Enable orthographic frustum + backface normal-cone culling along `view_dir`
+    /// (pointing from camera toward the scene).
+    pub const fn orthographic(frustum_planes: [[f32; 4]; 6], view_dir: [f32; 3]) -> Self {
+        Self {
+            frustum_planes,
+            camera_pos: [0.0; 3],
+            view_dir,
+            cull_flags: CULL_FLAG_FRUSTUM | CULL_FLAG_CONE | CULL_FLAG_ORTHOGRAPHIC,
+        }
+    }
+
+    /// Enable orthographic backface normal-cone culling only along `view_dir`.
+    pub const fn orthographic_cone_only(view_dir: [f32; 3]) -> Self {
+        Self {
+            frustum_planes: [[0.0; 4]; 6],
+            camera_pos: [0.0; 3],
+            view_dir,
+            cull_flags: CULL_FLAG_CONE | CULL_FLAG_ORTHOGRAPHIC,
+        }
+    }
+
+    /// Return a copy with [`CULL_FLAG_FRUSTUM`] enabled or disabled.
+    #[inline]
+    pub const fn with_frustum_cull(mut self, enable: bool) -> Self {
+        if enable {
+            self.cull_flags |= CULL_FLAG_FRUSTUM;
+        } else {
+            self.cull_flags &= !CULL_FLAG_FRUSTUM;
+        }
+        self
+    }
+
+    /// Return a copy with [`CULL_FLAG_CONE`] enabled or disabled.
+    #[inline]
+    pub const fn with_cone_cull(mut self, enable: bool) -> Self {
+        if enable {
+            self.cull_flags |= CULL_FLAG_CONE;
+        } else {
+            self.cull_flags &= !CULL_FLAG_CONE;
+        }
+        self
+    }
+
+    /// Return a copy with [`CULL_FLAG_FLIP_WINDING`] enabled or disabled.
+    #[inline]
+    pub const fn with_flip_winding(mut self, flip: bool) -> Self {
+        if flip {
+            self.cull_flags |= CULL_FLAG_FLIP_WINDING;
+        } else {
+            self.cull_flags &= !CULL_FLAG_FLIP_WINDING;
+        }
+        self
+    }
+
+    /// Return a copy configured for orthographic projection along `view_dir`.
+    #[inline]
+    pub const fn with_orthographic(mut self, view_dir: [f32; 3]) -> Self {
+        self.view_dir = view_dir;
+        self.cull_flags |= CULL_FLAG_ORTHOGRAPHIC;
+        self
     }
 
     /// Extract 6 normalized frustum planes from a column-major WebGPU (`z in [0, 1]`)
-    /// view-projection matrix and enable frustum + backface cone culling.
-    pub fn from_view_proj(view_proj: [[f32; 4]; 4], camera_pos: [f32; 3]) -> Self {
+    /// view-projection matrix.
+    pub fn extract_frustum_planes(view_proj: [[f32; 4]; 4]) -> [[f32; 4]; 6] {
         let row = |r: usize| {
             [
                 view_proj[0][r],
@@ -175,16 +278,132 @@ impl FrustumCullConfig {
         let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
         let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
 
-        let planes = [
+        [
             normalize_plane(add(r3, r0)), // Left:   x >= -w
             normalize_plane(sub(r3, r0)), // Right:  x <=  w
             normalize_plane(add(r3, r1)), // Bottom: y >= -w
             normalize_plane(sub(r3, r1)), // Top:    y <=  w
             normalize_plane(r2),          // Near:   z >=  0 (WebGPU NDC)
             normalize_plane(sub(r3, r2)), // Far:    z <=  w
-        ];
-        Self::new(planes, camera_pos)
+        ]
     }
+
+    /// Extract 6 normalized frustum planes from a column-major WebGPU (`z in [0, 1]`)
+    /// view-projection matrix and enable frustum + perspective backface cone culling.
+    pub fn from_view_proj(view_proj: [[f32; 4]; 4], camera_pos: [f32; 3]) -> Self {
+        Self::new(Self::extract_frustum_planes(view_proj), camera_pos)
+    }
+
+    /// Extract 6 normalized frustum planes from a column-major WebGPU (`z in [0, 1]`)
+    /// view-projection matrix and enable frustum culling only (double-sided safe).
+    pub fn from_view_proj_frustum_only(view_proj: [[f32; 4]; 4]) -> Self {
+        Self::frustum_only(Self::extract_frustum_planes(view_proj))
+    }
+
+    /// Validate bitflags and floating-point fields for GPU dispatch.
+    fn validate(&self) -> Result<[f32; 3], WgpuError> {
+        if (self.cull_flags & !ALL_CULL_FLAGS) != 0 {
+            return Err(WgpuError::InvalidInput(
+                "FrustumCullConfig contains unknown cull_flags bits",
+            ));
+        }
+        if (self.cull_flags & CULL_FLAG_FRUSTUM) != 0
+            && self
+                .frustum_planes
+                .iter()
+                .any(|p| p.iter().any(|v| !v.is_finite()))
+        {
+            return Err(WgpuError::InvalidInput(
+                "FrustumCullConfig frustum_planes must be finite",
+            ));
+        }
+        let mut norm_view_dir = [0.0, 0.0, -1.0];
+        if (self.cull_flags & CULL_FLAG_CONE) != 0 {
+            if (self.cull_flags & CULL_FLAG_ORTHOGRAPHIC) != 0 {
+                if self.view_dir.iter().any(|v| !v.is_finite()) {
+                    return Err(WgpuError::InvalidInput(
+                        "FrustumCullConfig view_dir must be finite",
+                    ));
+                }
+                let len = (self.view_dir[0] * self.view_dir[0]
+                    + self.view_dir[1] * self.view_dir[1]
+                    + self.view_dir[2] * self.view_dir[2])
+                    .sqrt();
+                if len <= 1e-20 {
+                    return Err(WgpuError::InvalidInput(
+                        "FrustumCullConfig view_dir must be non-zero for orthographic cone culling",
+                    ));
+                }
+                norm_view_dir = [
+                    self.view_dir[0] / len,
+                    self.view_dir[1] / len,
+                    self.view_dir[2] / len,
+                ];
+            } else if self.camera_pos.iter().any(|v| !v.is_finite()) {
+                return Err(WgpuError::InvalidInput(
+                    "FrustumCullConfig camera_pos must be finite",
+                ));
+            }
+        }
+        Ok(norm_view_dir)
+    }
+}
+
+/// CPU reference matching the exact culling predicate in `meshlet_unpack.wgsl`.
+/// Returns `true` if `desc` is visible under `cfg`, `false` if culled.
+pub fn cull_meshlet_with_config(desc: &GpuMeshletDesc, cfg: &FrustumCullConfig) -> bool {
+    let do_frustum = (cfg.cull_flags & CULL_FLAG_FRUSTUM) != 0;
+    let do_cone = (cfg.cull_flags & CULL_FLAG_CONE) != 0;
+    let flip_winding = (cfg.cull_flags & CULL_FLAG_FLIP_WINDING) != 0;
+    let is_ortho = (cfg.cull_flags & CULL_FLAG_ORTHOGRAPHIC) != 0;
+
+    let [cx, cy, cz, radius] = desc.bound_sphere;
+    if do_frustum {
+        for plane in &cfg.frustum_planes {
+            let d = plane[0] * cx + plane[1] * cy + plane[2] * cz + plane[3];
+            if d < -radius {
+                return false;
+            }
+        }
+    }
+
+    if do_cone {
+        let cutoff = desc.normal_cone[3];
+        if cutoff < 1.0 {
+            let axis = if flip_winding {
+                [
+                    -desc.normal_cone[0],
+                    -desc.normal_cone[1],
+                    -desc.normal_cone[2],
+                ]
+            } else {
+                [
+                    desc.normal_cone[0],
+                    desc.normal_cone[1],
+                    desc.normal_cone[2],
+                ]
+            };
+            if is_ortho {
+                let [vx, vy, vz] = cfg.view_dir;
+                let vlen = (vx * vx + vy * vy + vz * vz).sqrt();
+                if vlen > 1e-20 && (vx * axis[0] + vy * axis[1] + vz * axis[2]) >= cutoff * vlen {
+                    return false;
+                }
+            } else {
+                let vx = cx - cfg.camera_pos[0];
+                let vy = cy - cfg.camera_pos[1];
+                let vz = cz - cfg.camera_pos[2];
+                let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+                if dist > radius
+                    && (vx * axis[0] + vy * axis[1] + vz * axis[2]) >= cutoff * dist + radius
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 /// VRAM-resident compressed meshlet buffers + decoded output and indirect draw buffers.
@@ -234,103 +453,88 @@ impl GpuMeshletBuffers {
 }
 
 fn validate_meshlet_pack(pack: &GpuMeshletPack) -> Result<(), WgpuError> {
-    if pack.grid_min.iter().any(|v| !v.is_finite()) || pack.grid_step.iter().any(|v| !v.is_finite())
-    {
-        return Err(WgpuError::InvalidInput(
-            "GpuMeshletPack grid_min/grid_step must be finite",
-        ));
-    }
+    validate_gpu_meshlet_pack(pack).map_err(WgpuError::InvalidInput)?;
     if u32::try_from(pack.meshlets.len()).is_err() {
         return Err(WgpuError::InvalidInput(
             "GpuMeshletPack meshlet count exceeds u32",
         ));
     }
-    let payload_len = pack.payload_words.len();
-    for desc in &pack.meshlets {
-        let meta = desc.packed_meta;
-        let bx = meta & 31;
-        let by = (meta >> 5) & 31;
-        let bz = (meta >> 10) & 31;
-        let desc_has_normals = ((meta >> 15) & 1) != 0;
-        let vcount = (meta >> 16) & 127;
-        let tcount = (meta >> 23) & 255;
-
-        if bx > 16 || by > 16 || bz > 16 {
-            return Err(WgpuError::InvalidInput(
-                "meshlet position bit width exceeds 16",
-            ));
-        }
-        if vcount == 0 || vcount > MESHLET_WORKGROUP_SIZE {
-            return Err(WgpuError::InvalidInput(
-                "meshlet vertex_count must be in 1..=64",
-            ));
-        }
-        if tcount == 0 || tcount > 126 {
-            return Err(WgpuError::InvalidInput(
-                "meshlet triangle_count must be in 1..=126",
-            ));
-        }
-        let v_end = desc
-            .vertex_out_off
-            .checked_add(vcount)
-            .ok_or(WgpuError::InvalidInput("meshlet vertex_out_off overflow"))?;
-        if v_end > pack.total_vertices {
-            return Err(WgpuError::InvalidInput(
-                "meshlet vertex_out_off + vcount exceeds total_vertices",
-            ));
-        }
-        let t_indices = tcount
-            .checked_mul(3)
-            .ok_or(WgpuError::InvalidInput("meshlet triangle index overflow"))?;
-        let i_end = desc
-            .index_out_off
-            .checked_add(t_indices)
-            .ok_or(WgpuError::InvalidInput("meshlet index_out_off overflow"))?;
-        if i_end > pack.total_indices {
-            return Err(WgpuError::InvalidInput(
-                "meshlet index_out_off + tcount*3 exceeds total_indices",
-            ));
-        }
-        let pos_bits = vcount.saturating_mul(bx + by + bz);
-        let pos_words = pos_bits.div_ceil(32);
-        let norm_words = if desc_has_normals { vcount } else { 0 };
-        let idx_words = t_indices.div_ceil(4);
-        let needed_words = pos_words
-            .checked_add(norm_words)
-            .and_then(|w| w.checked_add(idx_words))
-            .ok_or(WgpuError::InvalidInput("meshlet payload word count overflow"))?;
-        if needed_words > desc.payload_words {
-            return Err(WgpuError::InvalidInput(
-                "meshlet payload_words smaller than required sections",
-            ));
-        }
-        let payload_end = (desc.payload_word_off as usize)
-            .checked_add(desc.payload_words as usize)
-            .ok_or(WgpuError::InvalidInput("meshlet payload_word_off overflow"))?;
-        if payload_end > payload_len {
-            return Err(WgpuError::InvalidInput(
-                "meshlet payload range exceeds payload_words buffer",
-            ));
-        }
-    }
     Ok(())
 }
 
 #[inline]
-fn compute_meshlet_dispatch_grid(meshlet_count: u32) -> (u32, u32) {
-    if meshlet_count <= MAX_WG_PER_DIM {
+fn compute_meshlet_dispatch_grid_for_limits(
+    meshlet_count: u32,
+    limits: &wgpu::Limits,
+) -> Result<(u32, u32), WgpuError> {
+    if meshlet_count == 0 {
+        return Ok((0, 0));
+    }
+    let max_dim = limits
+        .max_compute_workgroups_per_dimension
+        .min(MAX_WG_PER_DIM);
+    if max_dim == 0 {
+        return Err(WgpuError::LimitExceeded(
+            "device max_compute_workgroups_per_dimension is zero",
+        ));
+    }
+    let (wg_x, wg_y) = if meshlet_count <= max_dim {
         (meshlet_count, 1)
     } else {
-        let wg_x = MAX_WG_PER_DIM;
-        let wg_y = meshlet_count.div_ceil(wg_x);
-        (wg_x, wg_y)
-    }
+        (max_dim, meshlet_count.div_ceil(max_dim))
+    };
+    check_workgroups(limits, wg_x, wg_y, 1)?;
+    Ok((wg_x, wg_y))
+}
+
+fn validate_meshlet_device_limits(
+    limits: &wgpu::Limits,
+    meshlet_count: u32,
+    desc_alloc: u64,
+    payload_alloc: u64,
+    vertex_alloc: u64,
+    index_alloc: u64,
+) -> Result<(u32, u32), WgpuError> {
+    check_storage_buffers_per_stage(limits, TIER2_STORAGE_BUFFERS_PER_STAGE)?;
+    check_compute_workgroup_size(limits, MESHLET_WORKGROUP_SIZE)?;
+    check_uniform_binding_size(
+        limits,
+        size_of::<MeshletCullParams>() as u64,
+        "MeshletCullParams exceeds device uniform buffer limit",
+    )?;
+    check_storage_binding_size(
+        limits,
+        desc_alloc,
+        "meshlet descriptor buffer exceeds device storage buffer limit",
+    )?;
+    check_storage_binding_size(
+        limits,
+        payload_alloc,
+        "meshlet payload buffer exceeds device storage buffer limit",
+    )?;
+    check_storage_binding_size(
+        limits,
+        vertex_alloc,
+        "meshlet output vertex buffer exceeds device storage buffer limit",
+    )?;
+    check_storage_binding_size(
+        limits,
+        index_alloc,
+        "meshlet output index buffer exceeds device storage buffer limit",
+    )?;
+    check_storage_binding_size(
+        limits,
+        size_of::<DrawIndexedIndirectArgs>() as u64,
+        "meshlet indirect buffer exceeds device storage buffer limit",
+    )?;
+    compute_meshlet_dispatch_grid_for_limits(meshlet_count, limits)
 }
 
 /// Compiled `wgpu` compute pipeline for Tier 2 self-contained GPU meshlet cull + decode.
 pub struct GpuMeshletPipeline {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    reset_indirect_buf: wgpu::Buffer,
 }
 
 impl GpuMeshletPipeline {
@@ -424,7 +628,32 @@ impl GpuMeshletPipeline {
             cache: None,
         });
 
-        Self { bgl, pipeline }
+        let reset_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("subsmp-meshlet-reset-indirect"),
+            size: size_of::<DrawIndexedIndirectArgs>() as u64,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let reset_args = DrawIndexedIndirectArgs {
+                index_count: 0,
+                instance_count: 1,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
+            };
+            reset_indirect_buf
+                .slice(..)
+                .get_mapped_range_mut()
+                .copy_from_slice(bytemuck::bytes_of(&reset_args));
+        }
+        reset_indirect_buf.unmap();
+
+        Self {
+            bgl,
+            pipeline,
+            reset_indirect_buf,
+        }
     }
 
     /// Upload ONLY the compressed meshlet descriptors and bitstreams from `pack` into VRAM,
@@ -440,11 +669,12 @@ impl GpuMeshletPipeline {
         let meshlet_count = pack.meshlets.len() as u32;
         let vertex_stride_u32 = if pack.has_normals { 6u32 } else { 3u32 };
 
-        let desc_pods: Vec<MeshletDescPod> =
-            pack.meshlets.iter().map(MeshletDescPod::from).collect();
-        let desc_bytes = (desc_pods.len() as u64) * (size_of::<MeshletDescPod>() as u64);
-        let payload_bytes = (pack.payload_words.len() as u64) * 4;
-
+        let desc_bytes = (pack.meshlets.len() as u64)
+            .checked_mul(size_of::<MeshletDescPod>() as u64)
+            .ok_or(WgpuError::InvalidInput("meshlet descriptor byte size overflow"))?;
+        let payload_bytes = (pack.payload_words.len() as u64)
+            .checked_mul(4)
+            .ok_or(WgpuError::InvalidInput("meshlet payload byte size overflow"))?;
         let vertex_bytes = u64::from(pack.total_vertices)
             .checked_mul(u64::from(vertex_stride_u32) * 4)
             .ok_or(WgpuError::InvalidInput("meshlet vertex buffer size overflow"))?;
@@ -452,9 +682,27 @@ impl GpuMeshletPipeline {
             .checked_mul(4)
             .ok_or(WgpuError::InvalidInput("meshlet index buffer size overflow"))?;
 
+        let desc_alloc = desc_bytes.max(size_of::<MeshletDescPod>() as u64);
+        let payload_alloc = payload_bytes.max(4);
+        let vertex_alloc = vertex_bytes.max(16);
+        let index_alloc = index_bytes.max(16);
+
+        let limits = device.limits();
+        validate_meshlet_device_limits(
+            &limits,
+            meshlet_count,
+            desc_alloc,
+            payload_alloc,
+            vertex_alloc,
+            index_alloc,
+        )?;
+
+        let desc_pods: Vec<MeshletDescPod> =
+            pack.meshlets.iter().map(MeshletDescPod::from).collect();
+
         let desc_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subsmp-meshlet-desc"),
-            size: desc_bytes.max(size_of::<MeshletDescPod>() as u64),
+            size: desc_alloc,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -464,7 +712,7 @@ impl GpuMeshletPipeline {
 
         let payload_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subsmp-meshlet-payload"),
-            size: payload_bytes.max(4),
+            size: payload_alloc,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -481,7 +729,7 @@ impl GpuMeshletPipeline {
 
         let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subsmp-meshlet-dst-vertices"),
-            size: vertex_bytes.max(16),
+            size: vertex_alloc,
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC,
@@ -490,7 +738,7 @@ impl GpuMeshletPipeline {
 
         let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subsmp-meshlet-dst-indices"),
-            size: index_bytes.max(16),
+            size: index_alloc,
             usage: wgpu::BufferUsages::INDEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC,
@@ -558,39 +806,55 @@ impl GpuMeshletPipeline {
         })
     }
 
-    /// Reset `buffers.indirect_buf` (`index_count = 0, instance_count = 1`), upload `cull`
-    /// parameters, and record a `(meshlet_count, 1, 1)` compute dispatch (2D-tiled automatically
-    /// if `meshlet_count > 65_535`) to cull and decode visible meshlets directly on the GPU.
+    /// Record an ordered indirect-counter reset (`index_count = 0, instance_count = 1`),
+    /// an ordered per-dispatch `MeshletCullParams` upload, and a `(meshlet_count, 1, 1)` compute
+    /// dispatch (2D-tiled automatically if `meshlet_count > max_compute_workgroups_per_dimension`)
+    /// directly into `encoder`.
+    ///
+    /// Because both the indirect reset and cull-parameter upload are recorded as
+    /// `encoder.copy_buffer_to_buffer` commands, callers can safely record multiple dispatches
+    /// with distinct [`FrustumCullConfig`]s into one `CommandEncoder` prior to `queue.submit`.
     pub fn dispatch_cull_and_decode(
         &self,
-        _device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         buffers: &GpuMeshletBuffers,
         cull: &FrustumCullConfig,
-    ) {
-        let reset_indirect = DrawIndexedIndirectArgs {
-            index_count: 0,
-            instance_count: 1,
-            first_index: 0,
-            base_vertex: 0,
-            first_instance: 0,
-        };
-        queue.write_buffer(&buffers.indirect_buf, 0, bytemuck::bytes_of(&reset_indirect));
+    ) -> Result<(), WgpuError> {
+        let norm_view_dir = cull.validate()?;
+        let limits = device.limits();
+        let (wg_x, wg_y) = validate_meshlet_device_limits(
+            &limits,
+            buffers.meshlet_count,
+            buffers.desc_buf.size(),
+            buffers.payload_buf.size(),
+            buffers.vertex_buf.size(),
+            buffers.index_buf.size(),
+        )?;
+
+        // Ordered in-encoder reset of DrawIndexedIndirectArgs to [0, 1, 0, 0, 0].
+        encoder.copy_buffer_to_buffer(
+            &self.reset_indirect_buf,
+            0,
+            &buffers.indirect_buf,
+            0,
+            size_of::<DrawIndexedIndirectArgs>() as u64,
+        );
 
         if buffers.meshlet_count == 0 {
-            return;
+            return Ok(());
         }
 
-        let (wg_x, wg_y) = compute_meshlet_dispatch_grid(buffers.meshlet_count);
         let params = MeshletCullParams {
             frustum_planes: cull.frustum_planes,
             camera_pos: [
                 cull.camera_pos[0],
                 cull.camera_pos[1],
                 cull.camera_pos[2],
-                if cull.enable_cull { 1.0 } else { 0.0 },
+                0.0,
             ],
+            view_dir: [norm_view_dir[0], norm_view_dir[1], norm_view_dir[2], 0.0],
             grid_min: [
                 buffers.grid_min[0],
                 buffers.grid_min[1],
@@ -607,8 +871,33 @@ impl GpuMeshletPipeline {
             has_normals: u32::from(buffers.has_normals),
             vertex_stride_u32: buffers.vertex_stride_u32,
             dispatch_row_stride: wg_x,
+            cull_flags: cull.cull_flags,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
-        queue.write_buffer(&buffers.params_buf, 0, bytemuck::bytes_of(&params));
+
+        // Ordered in-encoder uniform upload via a tiny per-dispatch mapped staging buffer so
+        // multiple dispatches recorded into one CommandEncoder never clobber each other's params.
+        let params_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("subsmp-meshlet-params-staging"),
+            size: size_of::<MeshletCullParams>() as u64,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        params_staging
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::bytes_of(&params));
+        params_staging.unmap();
+
+        encoder.copy_buffer_to_buffer(
+            &params_staging,
+            0,
+            &buffers.params_buf,
+            0,
+            size_of::<MeshletCullParams>() as u64,
+        );
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("subsmp-meshlet-cull-and-unpack-pass"),
@@ -617,6 +906,8 @@ impl GpuMeshletPipeline {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &buffers.bind_group, &[]);
         pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+        Ok(())
     }
 }
 
@@ -625,14 +916,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frustum_cull_config_helpers_normalize_planes() {
+    fn frustum_cull_config_helpers_and_bitflags() {
         let nc = FrustumCullConfig::no_cull();
-        assert!(!nc.enable_cull);
+        assert_eq!(nc.cull_flags, 0);
+
+        let frustum = FrustumCullConfig::frustum_only([[0.0, 0.0, 0.0, 1.0]; 6]);
+        assert_eq!(frustum.cull_flags, CULL_FLAG_FRUSTUM);
 
         let cone = FrustumCullConfig::cone_only([1.0, 2.0, 3.0]);
-        assert!(cone.enable_cull);
+        assert_eq!(cone.cull_flags, CULL_FLAG_CONE);
         assert_eq!(cone.camera_pos, [1.0, 2.0, 3.0]);
-        assert_eq!(cone.frustum_planes[0], [0.0, 0.0, 0.0, 1.0]);
+
+        let flipped = cone.with_flip_winding(true);
+        assert_eq!(flipped.cull_flags, CULL_FLAG_CONE | CULL_FLAG_FLIP_WINDING);
+
+        let ortho = FrustumCullConfig::orthographic_cone_only([0.0, 0.0, -2.0]);
+        assert_eq!(ortho.cull_flags, CULL_FLAG_CONE | CULL_FLAG_ORTHOGRAPHIC);
+        assert_eq!(ortho.validate().unwrap(), [0.0, 0.0, -1.0]);
+
+        // Zero orthographic view_dir rejected when cone culling is enabled.
+        let bad_ortho = FrustumCullConfig::orthographic_cone_only([0.0, 0.0, 0.0]);
+        assert!(matches!(bad_ortho.validate(), Err(WgpuError::InvalidInput(_))));
+
+        // Unknown flag bit rejected.
+        let mut bad_flags = FrustumCullConfig::no_cull();
+        bad_flags.cull_flags = 1 << 7;
+        assert!(matches!(bad_flags.validate(), Err(WgpuError::InvalidInput(_))));
 
         // Identity view-projection: clip box [-1,1] x [-1,1] x [0,1].
         let ident = [
@@ -642,24 +951,188 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         ];
         let cfg = FrustumCullConfig::from_view_proj(ident, [0.0, 0.0, -5.0]);
-        assert!(cfg.enable_cull);
+        assert_eq!(cfg.cull_flags, CULL_FLAG_FRUSTUM | CULL_FLAG_CONE);
         for p in &cfg.frustum_planes {
             let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
             assert!((len - 1.0).abs() < 1e-6, "plane not normalized: {p:?}");
-            // Point (0, 0, 0.5) must be strictly inside all 6 planes.
             let d = p[0] * 0.0 + p[1] * 0.0 + p[2] * 0.5 + p[3];
             assert!(d > 0.0, "center point outside plane {p:?}: {d}");
         }
-        // Point (2, 0, 0.5) must fail Right plane (index 1).
         let pr = cfg.frustum_planes[1];
         assert!(pr[0] * 2.0 + pr[1] * 0.0 + pr[2] * 0.5 + pr[3] < 0.0);
+
+        let double_sided = FrustumCullConfig::from_view_proj_frustum_only(ident);
+        assert_eq!(double_sided.cull_flags, CULL_FLAG_FRUSTUM);
     }
 
     #[test]
-    fn dispatch_grid_1d_and_2d() {
-        assert_eq!(compute_meshlet_dispatch_grid(1), (1, 1));
-        assert_eq!(compute_meshlet_dispatch_grid(500), (500, 1));
-        assert_eq!(compute_meshlet_dispatch_grid(65_535), (65_535, 1));
-        assert_eq!(compute_meshlet_dispatch_grid(65_536), (65_535, 2));
+    fn cull_meshlet_modes_frustum_cone_flip_and_ortho() {
+        // Meshlet at origin with radius 1.0 and outward +Z normal cone (half-angle ~30 deg, sin=0.5).
+        let desc = GpuMeshletDesc {
+            bound_sphere: [0.0, 0.0, 0.0, 1.0],
+            normal_cone: [0.0, 0.0, 1.0, 0.5],
+            base_qpos_x: 0,
+            base_qpos_y: 0,
+            base_qpos_z: 0,
+            packed_meta: 0,
+            payload_word_off: 0,
+            vertex_out_off: 0,
+            index_out_off: 0,
+            payload_words: 0,
+        };
+
+        // Camera behind meshlet at (0, 0, -10) looking toward +Z:
+        // perspective cone culling rejects it; frustum-only keeps it (double-sided);
+        // flipped winding keeps it (front becomes back, back becomes front)!
+        let pass_planes = [[0.0, 0.0, 0.0, 1.0]; 6];
+        assert!(!cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::cone_only([0.0, 0.0, -10.0])
+        ));
+        assert!(cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::frustum_only(pass_planes)
+        ));
+        assert!(cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::cone_only([0.0, 0.0, -10.0]).with_flip_winding(true)
+        ));
+
+        // Camera in front at (0, 0, +10): visible normally, culled when winding is flipped!
+        assert!(cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::cone_only([0.0, 0.0, 10.0])
+        ));
+        assert!(!cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::cone_only([0.0, 0.0, 10.0]).with_flip_winding(true)
+        ));
+
+        // Orthographic along +Z (looking at back of +Z face): culled normally, visible when flipped.
+        assert!(!cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::orthographic_cone_only([0.0, 0.0, 1.0])
+        ));
+        assert!(cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::orthographic_cone_only([0.0, 0.0, 1.0]).with_flip_winding(true)
+        ));
+
+        // Orthographic along -Z (looking at front of +Z face): visible normally, culled when flipped.
+        assert!(cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::orthographic_cone_only([0.0, 0.0, -1.0])
+        ));
+        assert!(!cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::orthographic_cone_only([0.0, 0.0, -1.0]).with_flip_winding(true)
+        ));
+    }
+
+    #[test]
+    fn tier2_device_limit_checks_and_dispatch_grid() {
+        let default = wgpu::Limits::default();
+        assert_eq!(
+            compute_meshlet_dispatch_grid_for_limits(0, &default).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(
+            compute_meshlet_dispatch_grid_for_limits(1, &default).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            compute_meshlet_dispatch_grid_for_limits(500, &default).unwrap(),
+            (500, 1)
+        );
+        assert_eq!(
+            compute_meshlet_dispatch_grid_for_limits(65_535, &default).unwrap(),
+            (65_535, 1)
+        );
+        assert_eq!(
+            compute_meshlet_dispatch_grid_for_limits(65_536, &default).unwrap(),
+            (65_535, 2)
+        );
+
+        // Storage buffers per shader stage < 5 (Tier 2 binds 5 storage buffers).
+        let few_storage = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 4,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_meshlet_device_limits(&few_storage, 1, 64, 64, 64, 64),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+
+        // max_storage_buffer_binding_size exceeded by vertex/index/payload/desc buffers.
+        let small_bind = wgpu::Limits {
+            max_storage_buffer_binding_size: 1024,
+            ..Default::default()
+        };
+        assert!(validate_meshlet_device_limits(&small_bind, 1, 64, 64, 1024, 64).is_ok());
+        assert!(matches!(
+            validate_meshlet_device_limits(&small_bind, 1, 64, 64, 1028, 64),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            validate_meshlet_device_limits(&small_bind, 1, 64, 2048, 64, 64),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+
+        // max_buffer_size exceeded.
+        let small_buf = wgpu::Limits {
+            max_buffer_size: 512,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_meshlet_device_limits(&small_buf, 1, 64, 64, 64, 1024),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+
+        // max_compute_workgroups_per_dimension exceeded.
+        let small_wg = wgpu::Limits {
+            max_compute_workgroups_per_dimension: 8,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_meshlet_device_limits(&small_wg, 64, 64, 64, 64, 64).unwrap(),
+            (8, 8)
+        );
+        assert!(matches!(
+            validate_meshlet_device_limits(&small_wg, 65, 64, 64, 64, 64),
+            Err(WgpuError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn validate_meshlet_pack_delegates_to_core_validator() {
+        // Construct a pack with 3 vertices, 1 triangle, bit widths (0,0,0), no normals,
+        // and local triangle indices [0, 1, 5] where local index 5 >= vcount (3).
+        let packed_meta = (3u32 << 16) | (1u32 << 23);
+        let bad_idx_word = u32::from_le_bytes([0, 1, 5, 0]);
+        let bad_pack = GpuMeshletPack {
+            pos_bits: 16,
+            has_normals: false,
+            grid_min: [0.0, 0.0, 0.0],
+            grid_step: [1.0, 1.0, 1.0],
+            total_vertices: 3,
+            total_indices: 3,
+            meshlets: vec![GpuMeshletDesc {
+                bound_sphere: [0.0, 0.0, 0.0, 1.0],
+                normal_cone: [0.0, 0.0, 1.0, 1.0],
+                base_qpos_x: 0,
+                base_qpos_y: 0,
+                base_qpos_z: 0,
+                packed_meta,
+                payload_word_off: 0,
+                vertex_out_off: 0,
+                index_out_off: 0,
+                payload_words: 1,
+            }],
+            payload_words: vec![bad_idx_word],
+        };
+        assert!(matches!(
+            validate_meshlet_pack(&bad_pack),
+            Err(WgpuError::InvalidInput(_))
+        ));
     }
 }
