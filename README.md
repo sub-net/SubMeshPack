@@ -6,9 +6,9 @@ SubMeshPack (`SMP4`) is a `#![no_std]` + `alloc` Rust codec for GLB meshes and f
 
 ## Crates
 
-- **`sub-meshpack-core`** (`sub_meshpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. It pairs Recoil decoder-adaptive interleaved rANS (`arxiv:2306.12141`, `arxiv:1402.3392`), meshlet generalized triangle-strip index coding (`arxiv:2404.06359`), selectable `12..=16`-bit position quantization with optional crack-free global-grid bounds, selectable 8-bit (`oct8`) or 10-bit (`oct10`) octahedral unit normals, and lossless integer attribute streams. Optional `parallel` (`rayon`) and `simd` features accelerate multi-lane native decoding without affecting default `#![no_std]` or `wasm32-unknown-unknown` builds.
+- **`sub-meshpack-core`** (`sub_meshpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. It pairs Recoil decoder-adaptive interleaved rANS (`arxiv:2306.12141`, `arxiv:1402.3392`), meshlet generalized triangle-strip index coding (`arxiv:2404.06359`), selectable `12..=16`-bit position quantization with optional crack-free global-grid bounds, selectable 8-bit (`oct8`) or 10-bit (`oct10`) octahedral unit normals, and lossless integer attribute streams. Optional `parallel` (`rayon`) and `simd` features accelerate native decoding. Without `simd` the crate is `#![forbid(unsafe_code)]`; `simd` enables x86_64 AVX2 kernels (Recoil rANS 8/16-lane decode, BP128, Stream VByte, octahedral normals) that are runtime-detected with a scalar fallback (bit-exact for entropy, integer, position, and index streams; octahedral normals agree within `5e-6`), and only relaxes the crate-level `unsafe` ban for those kernels. Default, `parallel`, and `wasm32-unknown-unknown` builds are unaffected, and every build reads and writes identical `SMP4` bytes.
 
-- **`sub-meshpack-cli`** (`sub-meshpack`): command-line tool (`pack`, `unpack`, `info`, `verify`, `measure`) with quality profile flags.
+- **`sub-meshpack-cli`** (`sub-meshpack`): command-line tool (`pack`, `unpack`, `info`, `verify`, `measure`, `--version`) with quality profile flags. The `simd` feature is on by default and safe on every CPU (AVX2 is detected at run time); build with `--no-default-features` for a zero-`unsafe` binary.
 
 - **`sub-meshpack-ffi`** (`libsub_meshpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`). It ships `include/sub_meshpack.h`, ELF SONAME `libsub_meshpack.so.0`, and pkg-config metadata.
 
@@ -94,6 +94,8 @@ Build the shared and static libraries:
 cargo build --release -p sub-meshpack-ffi
 ```
 
+Build with `--features simd` for the AVX2 decode paths (the release `.deb` does).
+
 The C API exposes `sub_meshpack_pack`, `sub_meshpack_pack_profile`, `sub_meshpack_unpack`, `sub_meshpack_free`, `sub_meshpack_version`, `sub_meshpack_error`, and `sub_meshpack_error_code`.
 
 ```bash
@@ -107,6 +109,8 @@ cc -std=c99 -Wall my_app.c $(pkg-config --cflags --libs sub-meshpack) -o my_app
 ```bash
 cargo check -p sub-meshpack-wasm --target wasm32-unknown-unknown
 ```
+
+The `simd` feature with `+simd128` is available but not recommended: a 4-lane `v128` Recoil kernel measured slower than the scalar decoder in V8 (no gather instruction), so `wasm32` keeps the scalar path, which runs in every browser.
 
 Exported `wasm-bindgen` entry points:
 
@@ -135,7 +139,7 @@ Measured in release mode (`lto="thin"`, `linux-amd64`, `RAYON_NUM_THREADS=4` for
 | 100k-tri manifold (1 prim, 100,352 tris) | default (`pos16`, `oct10`, `auto`) | 2.22 MB | 236,040 B | 9.42x | 15.98 / 10.06 ms | 2.70 / 2.38 ms | 2.81 / 2.47 ms | 4.48 / 4.10 ms |
 | 96-prim architectural room (96 prims, 228,096 tris) | `--pos-bits 14 --normal-bits 8` (`auto`) | 5.31 MB | 217,295 B | 24.42x | 27.19 / 7.16 ms | 5.25 / 1.70 ms | 6.08 / 2.22 ms | 9.31 / 8.49 ms |
 
-4 MiB Recoil rANS decode throughput: `912 MiB/s` (`S=1`) and `924 MiB/s` (`S=16`) single-threaded native, `3,534 MiB/s` (`S=16`) at 4 threads, and `690 MiB/s` (`S=1`) / `603 MiB/s` (`S=16`) in Node v22 WASM.
+4 MiB Recoil rANS decode throughput, native single thread: `906` / `932 MiB/s` (`S=1` / `S=16`) scalar; with `--features simd` (AVX2) `902` / `1,416 MiB/s` on a skewed stream and `894` / `1,208 MiB/s` on a uniform stream; `3.5 GiB/s` (`S=16`) at 4 threads with `simd,parallel`. Node v22 WASM (scalar): `695` / `604 MiB/s` (`S=1` / `S=16`). With `simd`, the 100k-triangle manifold unpacks to GLB in `3.09 ms` on one thread (`2.95 ms` mesh decode).
 
 ## License
 
