@@ -1,0 +1,355 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: submeshpack-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: linux-amd64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release CLI
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target"
+          rm -rf "${CARGO_TARGET_DIR}"
+          mkdir -p "${CARGO_TARGET_DIR}"
+          cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack
+      - name: Generate synthetic GLBs
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP:-/tmp}/submeshpack-bench"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+          python3 - "${work}" <<'PY'
+          import array
+          import json
+          import math
+          import os
+          import struct
+          import sys
+          import zlib
+
+          out_dir = sys.argv[1]
+
+
+          def to_le_bytes(arr):
+              if sys.byteorder != "little":
+                  arr = array.array(arr.typecode, arr)
+                  arr.byteswap()
+              return arr.tobytes()
+
+
+          def make_png(width, height):
+              def chunk(tag, data):
+                  crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+              rows = bytearray()
+              for y in range(height):
+                  rows.append(0)
+                  for x in range(width):
+                      r = (x * 8 + y * 3) & 255
+                      g = (y * 8 + 40) & 255
+                      b = ((x ^ y) * 7 + 90) & 255
+                      rows.extend((r, g, b))
+              ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+              return (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+                  + chunk(b"IEND", b"")
+              )
+
+
+          def write_glb(path, doc, chunks):
+              bin_buf = bytearray()
+              bvs = []
+              for data, target in chunks:
+                  pad = (-len(bin_buf)) & 3
+                  if pad:
+                      bin_buf.extend(b"\0" * pad)
+                  off = len(bin_buf)
+                  bin_buf.extend(data)
+                  bv = {"buffer": 0, "byteOffset": off, "byteLength": len(data)}
+                  if target is not None:
+                      bv["target"] = target
+                  bvs.append(bv)
+              pad = (-len(bin_buf)) & 3
+              if pad:
+                  bin_buf.extend(b"\0" * pad)
+              doc["buffers"] = [{"byteLength": len(bin_buf)}]
+              doc["bufferViews"] = bvs
+              js = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+              js += b" " * ((-len(js)) & 3)
+              total = 12 + 8 + len(js) + 8 + len(bin_buf)
+              with open(path, "wb") as fp:
+                  fp.write(b"glTF" + struct.pack("<II", 2, total))
+                  fp.write(struct.pack("<I", len(js)) + b"JSON" + js)
+                  fp.write(struct.pack("<I", len(bin_buf)) + b"BIN\0" + bin_buf)
+
+
+          def build_organic_skinned(path):
+              nu, nv = 255, 127
+              cols, rows = nu + 1, nv + 1
+              nverts = cols * rows
+
+              pos = array.array("f")
+              norm = array.array("f")
+              uv = array.array("f")
+              col = array.array("f")
+              joints = bytearray()
+              weights = array.array("f")
+              idx = array.array("H")
+
+              pmin = [math.inf, math.inf, math.inf]
+              pmax = [-math.inf, -math.inf, -math.inf]
+              two_pi = 2.0 * math.pi
+              major_r = 2.0
+
+              for j in range(rows):
+                  v = j / nv
+                  phi = two_pi * v
+                  cp, sp = math.cos(phi), math.sin(phi)
+                  c2p, s2p = math.cos(2.0 * phi), math.sin(2.0 * phi)
+                  for i in range(cols):
+                      u = i / nu
+                      theta = two_pi * u
+                      ct, st = math.cos(theta), math.sin(theta)
+                      s3t, c3t = math.sin(3.0 * theta), math.cos(3.0 * theta)
+
+                      r = 0.65 + 0.08 * s3t * c2p
+                      dr_dt = 0.24 * c3t * c2p
+                      dr_dp = -0.16 * s3t * s2p
+
+                      rr = major_r + r * cp
+                      x = rr * ct
+                      y = r * sp
+                      z = rr * st
+
+                      drr_dt = dr_dt * cp
+                      tx = drr_dt * ct - rr * st
+                      ty = dr_dt * sp
+                      tz = drr_dt * st + rr * ct
+
+                      drr_dp = dr_dp * cp - r * sp
+                      bx = drr_dp * ct
+                      by = dr_dp * sp + r * cp
+                      bz = drr_dp * st
+
+                      nx = ty * bz - tz * by
+                      ny = tz * bx - tx * bz
+                      nz = tx * by - ty * bx
+                      inv = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
+                      nx *= inv
+                      ny *= inv
+                      nz *= inv
+
+                      pos.extend((x, y, z))
+                      if x < pmin[0]: pmin[0] = x
+                      if y < pmin[1]: pmin[1] = y
+                      if z < pmin[2]: pmin[2] = z
+                      if x > pmax[0]: pmax[0] = x
+                      if y > pmax[1]: pmax[1] = y
+                      if z > pmax[2]: pmax[2] = z
+
+                      norm.extend((nx, ny, nz))
+                      uv.extend((u, v))
+                      g = 0.5 + 0.45 * math.sin(2.0 * theta + phi)
+                      col.extend((g, g, g, 1.0))
+
+                      bf = u * 16.0
+                      b0 = int(bf) % 16
+                      b1 = (b0 + 1) % 16
+                      w1 = bf - math.floor(bf)
+                      w0 = 1.0 - w1
+                      joints.extend((b0, b1, 0, 0))
+                      weights.extend((w0, w1, 0.0, 0.0))
+
+              for j in range(nv):
+                  row0 = j * cols
+                  row1 = (j + 1) * cols
+                  for i in range(nu):
+                      a = row0 + i
+                      b = a + 1
+                      c = row1 + i + 1
+                      d = row1 + i
+                      idx.extend((a, b, c, a, c, d))
+
+              png = make_png(32, 32)
+              chunks = [
+                  (to_le_bytes(pos), 34962),
+                  (to_le_bytes(norm), 34962),
+                  (to_le_bytes(uv), 34962),
+                  (to_le_bytes(col), 34962),
+                  (bytes(joints), 34962),
+                  (to_le_bytes(weights), 34962),
+                  (to_le_bytes(idx), 34963),
+                  (png, None),
+              ]
+              doc = {
+                  "asset": {"version": "2.0"},
+                  "accessors": [
+                      {"bufferView": 0, "componentType": 5126, "count": nverts, "type": "VEC3", "min": pmin, "max": pmax},
+                      {"bufferView": 1, "componentType": 5126, "count": nverts, "type": "VEC3"},
+                      {"bufferView": 2, "componentType": 5126, "count": nverts, "type": "VEC2"},
+                      {"bufferView": 3, "componentType": 5126, "count": nverts, "type": "VEC4"},
+                      {"bufferView": 4, "componentType": 5121, "count": nverts, "type": "VEC4"},
+                      {"bufferView": 5, "componentType": 5126, "count": nverts, "type": "VEC4"},
+                      {"bufferView": 6, "componentType": 5123, "count": len(idx), "type": "SCALAR"},
+                  ],
+                  "images": [{"mimeType": "image/png", "bufferView": 7}],
+                  "textures": [{"source": 0}],
+                  "materials": [
+                      {
+                          "name": "organic_mat",
+                          "pbrMetallicRoughness": {
+                              "baseColorTexture": {"index": 0},
+                              "metallicFactor": 0.1,
+                              "roughnessFactor": 0.7,
+                          },
+                      }
+                  ],
+                  "meshes": [
+                      {
+                          "primitives": [
+                              {
+                                  "attributes": {
+                                      "POSITION": 0,
+                                      "NORMAL": 1,
+                                      "TEXCOORD_0": 2,
+                                      "COLOR_0": 3,
+                                      "JOINTS_0": 4,
+                                      "WEIGHTS_0": 5,
+                                  },
+                                  "indices": 6,
+                                  "material": 0,
+                              }
+                          ]
+                      }
+                  ],
+                  "nodes": [{"name": "organic_torus", "mesh": 0}],
+                  "scenes": [{"nodes": [0]}],
+                  "scene": 0,
+              }
+              write_glb(path, doc, chunks)
+
+
+          def build_voxel_palette(path):
+              palette = []
+              for idx_c in range(512):
+                  r = ((idx_c >> 6) & 7) / 7.0
+                  g = ((idx_c >> 3) & 7) / 7.0
+                  b = (idx_c & 7) / 7.0
+                  palette.append((r, g, b, 1.0))
+
+              faces = (
+                  ((0.0, 1.0, 0.0), ((0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0))),
+                  ((1.0, 0.0, 0.0), ((1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1))),
+                  ((0.0, 0.0, 1.0), ((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))),
+                  ((-1.0, 0.0, 0.0), ((0, 0, 1), (0, 1, 1), (0, 1, 0), (0, 0, 0))),
+              )
+
+              pos = array.array("f")
+              norm = array.array("f")
+              col = array.array("f")
+              idx = array.array("I")
+
+              pmin = [math.inf, math.inf, math.inf]
+              pmax = [-math.inf, -math.inf, -math.inf]
+              vbase = 0
+
+              for gx in range(100):
+                  for gz in range(100):
+                      gy = int(8.0 + 4.0 * math.sin(gx * 0.13) + 3.0 * math.cos(gz * 0.17))
+                      for f_i, (nrm, corners) in enumerate(faces):
+                          c_idx = ((gx // 2) * 17 + (gz // 2) * 31 + gy * 5 + f_i * 7) & 511
+                          rgba = palette[c_idx]
+                          for dx, dy, dz in corners:
+                              x = float(gx + dx)
+                              y = float(gy + dy)
+                              z = float(gz + dz)
+                              pos.extend((x, y, z))
+                              if x < pmin[0]: pmin[0] = x
+                              if y < pmin[1]: pmin[1] = y
+                              if z < pmin[2]: pmin[2] = z
+                              if x > pmax[0]: pmax[0] = x
+                              if y > pmax[1]: pmax[1] = y
+                              if z > pmax[2]: pmax[2] = z
+                              norm.extend(nrm)
+                              col.extend(rgba)
+                          idx.extend((vbase, vbase + 1, vbase + 2, vbase, vbase + 2, vbase + 3))
+                          vbase += 4
+
+              chunks = [
+                  (to_le_bytes(pos), 34962),
+                  (to_le_bytes(norm), 34962),
+                  (to_le_bytes(col), 34962),
+                  (to_le_bytes(idx), 34963),
+              ]
+              doc = {
+                  "asset": {"version": "2.0"},
+                  "accessors": [
+                      {"bufferView": 0, "componentType": 5126, "count": vbase, "type": "VEC3", "min": pmin, "max": pmax},
+                      {"bufferView": 1, "componentType": 5126, "count": vbase, "type": "VEC3"},
+                      {"bufferView": 2, "componentType": 5126, "count": vbase, "type": "VEC4"},
+                      {"bufferView": 3, "componentType": 5125, "count": len(idx), "type": "SCALAR"},
+                  ],
+                  "materials": [{"name": "voxel_palette_mat"}],
+                  "meshes": [
+                      {
+                          "primitives": [
+                              {
+                                  "attributes": {
+                                      "POSITION": 0,
+                                      "NORMAL": 1,
+                                      "COLOR_0": 2,
+                                  },
+                                  "indices": 3,
+                                  "material": 0,
+                              }
+                          ]
+                      }
+                  ],
+                  "nodes": [{"name": "voxel_terrain", "mesh": 0}],
+                  "scenes": [{"nodes": [0]}],
+                  "scene": 0,
+              }
+              write_glb(path, doc, chunks)
+
+
+          organic = os.path.join(out_dir, "organic_skinned.glb")
+          voxel = os.path.join(out_dir, "voxel_palette.glb")
+          build_organic_skinned(organic)
+          build_voxel_palette(voxel)
+          print(f"generated {organic} ({os.path.getsize(organic)} bytes)")
+          print(f"generated {voxel} ({os.path.getsize(voxel)} bytes)")
+          PY
+      - name: Verify and measure release benchmarks
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target/release/sub-meshpack"
+          work="${RUNNER_TEMP:-/tmp}/submeshpack-bench"
+          if command -v zstd >/dev/null 2>&1; then
+            zstd --version
+          else
+            echo "note: zstd not found; zstd-19 baseline skipped"
+          fi
+          "${bin}" verify "${work}/organic_skinned.glb"
+          "${bin}" verify "${work}/voxel_palette.glb"
+          "${bin}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb"
+      - name: Clean up temporary directories
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP:-/tmp}/submeshpack-bench" "${RUNNER_TEMP:-/tmp}/submeshpack-bench-target"
