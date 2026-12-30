@@ -35,6 +35,10 @@ const PACK_FLAG_HAS_NORMALS: u8 = 1 << 0;
 const PACK_FLAG_RANS: u8 = 1 << 1;
 const PACK_ALL_FLAGS: u8 = PACK_FLAG_HAS_NORMALS | PACK_FLAG_RANS;
 const MAX_GPU_MESHLETS: usize = MAX_ELEMS / 3;
+/// Per-vertex cap on newly pushed candidate triangles per meshlet (keeps high-valence fans O(N)).
+const MESHLET_HUB_PUSH_CAP: usize = 64;
+/// Upper bound on active candidate triangles scanned per greedy step (O(1) per meshlet).
+const MESHLET_MAX_CANDS: usize = 384;
 
 /// Exact 64-byte `#[repr(C)]` meshlet descriptor matching WGSL `MeshletDesc` 1:1.
 #[repr(C)]
@@ -422,12 +426,15 @@ pub fn build_gpu_meshlets_with_grid(
         }
     }
 
+    let mut v_start = v_off[..vcount].to_vec();
+    let mut v_end = v_off[1..=vcount].to_vec();
+    let mut v_cursor = v_start.clone();
     let mut v_rem_deg = deg;
     let mut tri_used = vec![false; ntris];
     let mut v_local = vec![u8::MAX; vcount];
     let mut cand_stamp = vec![0u32; ntris];
     let mut stamp = 0u32;
-    let mut cands: Vec<u32> = Vec::with_capacity(256);
+    let mut cands: Vec<u32> = Vec::with_capacity(MESHLET_MAX_CANDS);
 
     let mut cur_verts: Vec<u32> = Vec::with_capacity(GPU_MESHLET_MAX_VERTS);
     let mut cur_tris: Vec<[u8; 3]> = Vec::with_capacity(GPU_MESHLET_MAX_TRIS);
@@ -471,8 +478,10 @@ pub fn build_gpu_meshlets_with_grid(
             seed_ti,
             &tris,
             &qpos,
-            &v_off,
-            &v_tris,
+            &mut v_tris,
+            &mut v_start,
+            &mut v_end,
+            &mut v_cursor,
             &mut tri_used,
             &mut v_rem_deg,
             &mut v_local,
@@ -486,9 +495,46 @@ pub fn build_gpu_meshlets_with_grid(
         );
         remaining -= 1;
 
+        let mut refills_left = 2u32;
+
         // Greedily grow meshlet by choosing the candidate triangle adding the fewest new vertices
         // (with ties broken by lowest remaining valence and smallest quantized AABB expansion).
-        while cur_tris.len() < GPU_MESHLET_MAX_TRIS && !cands.is_empty() {
+        while cur_tris.len() < GPU_MESHLET_MAX_TRIS {
+            if cands.is_empty() {
+                if cur_verts.len() >= GPU_MESHLET_MAX_VERTS || refills_left == 0 {
+                    break;
+                }
+                refills_left -= 1;
+                let mut refilled = false;
+                for &gv in &cur_verts {
+                    if cands.len() >= MESHLET_MAX_CANDS {
+                        break;
+                    }
+                    let vu = gv as usize;
+                    if v_rem_deg[vu] > 0 && v_cursor[vu] < v_end[vu] {
+                        let room = MESHLET_MAX_CANDS - cands.len();
+                        let cap = MESHLET_HUB_PUSH_CAP.min(room);
+                        if push_vertex_candidates(
+                            vu,
+                            &mut v_tris,
+                            &mut v_start,
+                            &mut v_end,
+                            &mut v_cursor,
+                            &tri_used,
+                            &mut cand_stamp,
+                            stamp,
+                            &mut cands,
+                            cap,
+                        ) {
+                            refilled = true;
+                        }
+                    }
+                }
+                if !refilled {
+                    break;
+                }
+            }
+
             let mut best_pos: Option<usize> = None;
             let mut best_new = 4u32;
             let mut best_score = u64::MAX;
@@ -550,6 +596,10 @@ pub fn build_gpu_meshlets_with_grid(
             }
 
             let Some(pos) = best_pos else {
+                // Only attempt refill if `cands` drained while vertex headroom remains.
+                if cands.is_empty() && cur_verts.len() < GPU_MESHLET_MAX_VERTS && refills_left > 0 {
+                    continue;
+                }
                 break;
             };
             let chosen_ti = cands.swap_remove(pos) as usize;
@@ -557,8 +607,10 @@ pub fn build_gpu_meshlets_with_grid(
                 chosen_ti,
                 &tris,
                 &qpos,
-                &v_off,
-                &v_tris,
+                &mut v_tris,
+                &mut v_start,
+                &mut v_end,
+                &mut v_cursor,
                 &mut tri_used,
                 &mut v_rem_deg,
                 &mut v_local,
@@ -607,9 +659,22 @@ pub fn build_gpu_meshlets_with_grid(
             .ok_or("total idx overflow")?;
         meshlets.push(desc);
 
-        // Reset local vertex map for only this meshlet's vertices.
+        // Reset local vertex map and trim/rewind per-vertex adjacency cursors for only
+        // this meshlet's vertices so emitted triangles are skipped at most once overall.
         for &gv in &cur_verts {
-            v_local[gv as usize] = u8::MAX;
+            let vu = gv as usize;
+            v_local[vu] = u8::MAX;
+            let mut s = v_start[vu] as usize;
+            let mut e = v_end[vu] as usize;
+            while s < e && tri_used[v_tris[s] as usize] {
+                s += 1;
+            }
+            while e > s && tri_used[v_tris[e - 1] as usize] {
+                e -= 1;
+            }
+            v_start[vu] = s as u32;
+            v_end[vu] = e as u32;
+            v_cursor[vu] = s as u32;
         }
     }
 
@@ -625,14 +690,18 @@ pub fn build_gpu_meshlets_with_grid(
     })
 }
 
-/// CPU reference frustum + conservative perspective-safe backface cone culling test.
+/// CPU reference frustum + exact conservative perspective-safe backface cone culling test.
 ///
 /// Returns `true` if the meshlet is potentially visible, `false` if culled.
 /// Matches WGSL `meshlet_unpack.wgsl` 1:1:
 /// - Frustum planes `[a, b, c, d]` (inward-pointing unit normals): culled if
 ///   `a*cx + b*cy + c*cz + d < -radius` for any plane.
 /// - Normal cone `[nx, ny, nz, cutoff]` (`cutoff = +sin(theta)` in `[0, 1)`, or `>= 1.0` disabled):
-///   culled if `cutoff < 1.0 && dist > radius && dot(center - cam, cone.xyz) >= cutoff * dist + radius`.
+///   for `v = center - cam`, `dist = ||v||`, `v_hat = v / dist`, `cos_alpha = dot(v_hat, cone.xyz)`,
+///   `sin_alpha = ||v_hat x cone.xyz||`, `sin_t = max(cutoff, 0)`, `cos_t = sqrt(max(0, 1 - sin_t^2))`:
+///   culled iff `cutoff < 1.0 && dist > radius && dist > 1e-30 && cos_alpha >= sin_t &&
+///   (cos_alpha * cos_t - sin_alpha * sin_t) * dist >= radius`.
+///   This is the exact analytical minimum `min_{||u||<=1, angle(n,axis)<=theta} dot(v + radius*u, n) >= 0`.
 #[inline]
 pub fn cull_meshlet(
     desc: &GpuMeshletDesc,
@@ -657,11 +726,24 @@ pub fn cull_meshlet(
         let vy = cy - camera_pos[1];
         let vz = cz - camera_pos[2];
         let dist = libm_sqrt(vx * vx + vy * vy + vz * vz);
-        if dist > radius {
-            let dot =
-                vx * desc.normal_cone[0] + vy * desc.normal_cone[1] + vz * desc.normal_cone[2];
-            if dot >= cutoff * dist + radius {
-                return false;
+        if dist > radius && dist > 1e-30 {
+            let dx = vx / dist;
+            let dy = vy / dist;
+            let dz = vz / dist;
+            let ax = desc.normal_cone[0];
+            let ay = desc.normal_cone[1];
+            let az = desc.normal_cone[2];
+            let sin_t = cutoff.max(0.0);
+            let cos_alpha = dx * ax + dy * ay + dz * az;
+            if cos_alpha >= sin_t {
+                let cx_p = dy * az - dz * ay;
+                let cy_p = dz * ax - dx * az;
+                let cz_p = dx * ay - dy * ax;
+                let sin_alpha = libm_sqrt(cx_p * cx_p + cy_p * cy_p + cz_p * cz_p);
+                let cos_t = libm_sqrt((1.0 - sin_t * sin_t).max(0.0));
+                if (cos_alpha * cos_t - sin_alpha * sin_t) * dist >= radius {
+                    return false;
+                }
             }
         }
     }
@@ -1056,12 +1138,75 @@ fn unique_tri_verts(t: [u32; 3]) -> ([u32; 3], usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_vertex_candidates(
+    vu: usize,
+    v_tris: &mut [u32],
+    v_start: &mut [u32],
+    v_end: &mut [u32],
+    v_cursor: &mut [u32],
+    tri_used: &[bool],
+    cand_stamp: &mut [u32],
+    stamp: u32,
+    cands: &mut Vec<u32>,
+    cap: usize,
+) -> bool {
+    if cap == 0 {
+        return false;
+    }
+    let mut start = v_start[vu] as usize;
+    let mut end = v_end[vu] as usize;
+    let mut cur = (v_cursor[vu] as usize).max(start);
+    let mut pushed = 0usize;
+    let mut live_seen = 0usize;
+    let live_limit = cap.saturating_mul(2);
+
+    while cur < end {
+        let nt = v_tris[cur] as usize;
+        if tri_used[nt] {
+            if cur == start {
+                start += 1;
+                cur += 1;
+            } else if end - start > MESHLET_HUB_PUSH_CAP {
+                // Compact scattered dead entries in high-valence hub slices in O(1) so
+                // total dead-entry work across all meshlets stays strictly O(N).
+                end -= 1;
+                v_tris[cur] = v_tris[end];
+            } else {
+                cur += 1;
+            }
+            continue;
+        }
+        live_seen += 1;
+        if cand_stamp[nt] != stamp {
+            cand_stamp[nt] = stamp;
+            cands.push(nt as u32);
+            pushed += 1;
+            if pushed >= cap {
+                cur += 1;
+                break;
+            }
+        }
+        cur += 1;
+        if live_seen >= live_limit {
+            break;
+        }
+    }
+
+    v_start[vu] = start as u32;
+    v_end[vu] = end as u32;
+    v_cursor[vu] = cur.min(end) as u32;
+    pushed > 0
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_tri_to_meshlet(
     ti: usize,
     tris: &[[u32; 3]],
     qpos: &[[u32; 3]],
-    v_off: &[u32],
-    v_tris: &[u32],
+    v_tris: &mut [u32],
+    v_start: &mut [u32],
+    v_end: &mut [u32],
+    v_cursor: &mut [u32],
     tri_used: &mut [bool],
     v_rem_deg: &mut [u32],
     v_local: &mut [u8],
@@ -1092,14 +1237,21 @@ fn add_tri_to_meshlet(
                     bb_max[c] = qp[c];
                 }
             }
-            let s = v_off[vu] as usize;
-            let e = v_off[vu + 1] as usize;
-            for &nt in &v_tris[s..e] {
-                let ntu = nt as usize;
-                if !tri_used[ntu] && cand_stamp[ntu] != stamp {
-                    cand_stamp[ntu] = stamp;
-                    cands.push(nt);
-                }
+            if v_rem_deg[vu] > 0 && cands.len() < MESHLET_MAX_CANDS {
+                let room = MESHLET_MAX_CANDS - cands.len();
+                let cap = MESHLET_HUB_PUSH_CAP.min(room);
+                push_vertex_candidates(
+                    vu,
+                    v_tris,
+                    v_start,
+                    v_end,
+                    v_cursor,
+                    tri_used,
+                    cand_stamp,
+                    stamp,
+                    cands,
+                    cap,
+                );
             }
         }
     }
@@ -2092,5 +2244,266 @@ mod tests {
         assert_eq!(packs.len(), 2);
         assert_eq!(packs[0], build_gpu_meshlets(&p0, 10).unwrap());
         assert_eq!(packs[1], build_gpu_meshlets(&p1, 10).unwrap());
+    }
+
+    #[test]
+    fn high_valence_fan_partitions_linearly_and_crack_free() {
+        // 2,048 triangles sharing 1 hub vertex (vertex 0) around a closed circle.
+        const FAN_TRIS: usize = 2048;
+        let vcount = (FAN_TRIS + 1) as u32;
+        let mut pos = Vec::with_capacity((FAN_TRIS + 1) * 3);
+        let mut norm = Vec::with_capacity((FAN_TRIS + 1) * 3);
+        // Hub slightly elevated along +Z so normals form a shallow cone.
+        pos.extend_from_slice(&[0.0f32, 0.0, 0.25]);
+        norm.extend_from_slice(&[0.0f32, 0.0, 1.0]);
+        for i in 0..FAN_TRIS {
+            let ang = (i as f32 / FAN_TRIS as f32) * 2.0 * core::f32::consts::PI;
+            let x = ang.cos() * 4.0;
+            let y = ang.sin() * 4.0;
+            pos.extend_from_slice(&[x, y, 0.0]);
+            norm.extend_from_slice(&[0.0f32, 0.0, 1.0]);
+        }
+        let mut idx = Vec::with_capacity(FAN_TRIS * 3 * 4);
+        for i in 0..FAN_TRIS {
+            let a = 0u32;
+            let b = (i + 1) as u32;
+            let c = ((i + 1) % FAN_TRIS + 1) as u32;
+            for v in [a, b, c] {
+                idx.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let prim = PrimMesh {
+            vertex_count: vcount,
+            index_count: (FAN_TRIS * 3) as u32,
+            index_comp_type: 5125,
+            mode: 4,
+            attrs: vec![
+                AttrStream {
+                    name: String::from("POSITION"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: vcount,
+                    bytes: f32_bytes(&pos),
+                },
+                AttrStream {
+                    name: String::from("NORMAL"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: vcount,
+                    bytes: f32_bytes(&norm),
+                },
+            ],
+            indices: idx,
+        };
+
+        let pack = build_gpu_meshlets(&prim, 14).expect("build 2048-tri fan");
+        validate_gpu_meshlet_pack(&pack).expect("validate fan pack");
+        assert_eq!(pack.total_indices, (FAN_TRIS * 3) as u32);
+        // Each meshlet holds 1 hub + up to 63 rim vertices => up to 62 contiguous fan triangles,
+        // so 2,048 triangles should partition cleanly into ~34 meshlets (well below 40).
+        assert!(
+            pack.meshlets.len() >= 33 && pack.meshlets.len() <= 40,
+            "expected compact contiguous fan meshlets (~34), got {}",
+            pack.meshlets.len()
+        );
+
+        let (dec_pos, dec_norm, dec_idx) = decode_gpu_meshlets_cpu(&pack).expect("decode fan");
+        assert_eq!(dec_idx.len(), FAN_TRIS * 3);
+        assert!(dec_norm.is_some());
+
+        // Verify the hub vertex appears in every meshlet with 0.000000 m bit-identical position,
+        // and every shared rim boundary vertex across adjacent meshlets is also bit-identical.
+        let mut expected_hub_bits: Option<[u32; 3]> = None;
+        let mut hub_matches = 0usize;
+        for desc in &pack.meshlets {
+            let v0 = desc.vertex_out_off as usize;
+            let vc = desc.vertex_count() as usize;
+            let mut found_hub = false;
+            for p in &dec_pos[v0..v0 + vc] {
+                if p[2] > 0.1 {
+                    let bits = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+                    if let Some(exp) = expected_hub_bits {
+                        assert_eq!(bits, exp, "SEAM CRACK at shared hub vertex");
+                    } else {
+                        expected_hub_bits = Some(bits);
+                    }
+                    found_hub = true;
+                    hub_matches += 1;
+                }
+            }
+            assert!(found_hub, "every fan meshlet must contain the hub vertex");
+        }
+        assert_eq!(hub_matches, pack.meshlets.len());
+
+        // Verify every rim vertex shared between two meshlets decodes bit-identically (0.000000 m).
+        let mut shared_rim_pairs = 0usize;
+        for (m1, d1) in pack.meshlets.iter().enumerate() {
+            let s1 = d1.vertex_out_off as usize;
+            let e1 = s1 + d1.vertex_count() as usize;
+            for (m2, d2) in pack.meshlets.iter().enumerate().skip(m1 + 1) {
+                let s2 = d2.vertex_out_off as usize;
+                let e2 = s2 + d2.vertex_count() as usize;
+                for p1 in &dec_pos[s1..e1] {
+                    if p1[2] > 0.1 {
+                        continue;
+                    }
+                    for p2 in &dec_pos[s2..e2] {
+                        if p2[2] > 0.1 {
+                            continue;
+                        }
+                        let dist = libm_sqrt(dist_sq_3(*p1, *p2));
+                        if dist < 1e-3 {
+                            assert_eq!(
+                                [p1[0].to_bits(), p1[1].to_bits(), p1[2].to_bits()],
+                                [p2[0].to_bits(), p2[1].to_bits(), p2[2].to_bits()],
+                                "SEAM CRACK at shared rim vertex between meshlets {m1} and {m2}: dist={dist}"
+                            );
+                            shared_rim_pairs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            shared_rim_pairs >= pack.meshlets.len(),
+            "expected shared rim seam vertices across adjacent fan meshlets, got {shared_rim_pairs}"
+        );
+    }
+
+    #[test]
+    fn exact_normal_cone_culling_zero_false_culls_and_strictly_tighter() {
+        let open_frustum = [
+            [1.0, 0.0, 0.0, 1e6],
+            [-1.0, 0.0, 0.0, 1e6],
+            [0.0, 1.0, 0.0, 1e6],
+            [0.0, -1.0, 0.0, 1e6],
+            [0.0, 0.0, 1.0, 1e6],
+            [0.0, 0.0, -1.0, 1e6],
+        ];
+
+        // 1. Exact analytical boundary check on a synthetic meshlet:
+        //    sphere (0,0,0, R=1), axis +Z, theta = 45 deg (sin_t = sqrt(0.5)).
+        let sin45 = libm_sqrt(0.5);
+        let synth = GpuMeshletDesc {
+            bound_sphere: [0.0, 0.0, 0.0, 1.0],
+            normal_cone: [0.0, 0.0, 1.0, sin45],
+            base_qpos_x: 0,
+            base_qpos_y: 0,
+            base_qpos_z: 0,
+            packed_meta: 0,
+            payload_word_off: 0,
+            vertex_out_off: 0,
+            index_out_off: 0,
+            payload_words: 0,
+        };
+        // At cam = (0, 0, -2.0): exact min dot = 2.0 * cos(45°) - 1.0 = +0.414 >= 0 -> CULLED!
+        // (Old linear slack required 2.0 >= 0.707*2.0 + 1.0 = 2.414, so it failed to cull.)
+        assert!(!cull_meshlet(&synth, &open_frustum, [0.0, 0.0, -2.0]));
+        // At cam = (0, 0, -1.3): exact min dot = 1.3 * cos(45°) - 1.0 = -0.081 < 0 -> VISIBLE!
+        assert!(cull_meshlet(&synth, &open_frustum, [0.0, 0.0, -1.3]));
+
+        // 2. Brute-force geometric verification over real curved sphere & dome meshlets
+        //    across 140 camera positions at close, mid-range, and far distances.
+        let old_linear_cull = |desc: &GpuMeshletDesc, cam: [f32; 3]| -> bool {
+            let cutoff = desc.normal_cone[3];
+            if cutoff < 1.0 {
+                let vx = desc.bound_sphere[0] - cam[0];
+                let vy = desc.bound_sphere[1] - cam[1];
+                let vz = desc.bound_sphere[2] - cam[2];
+                let radius = desc.bound_sphere[3];
+                let dist = libm_sqrt(vx * vx + vy * vy + vz * vz);
+                if dist > radius {
+                    let dot = vx * desc.normal_cone[0]
+                        + vy * desc.normal_cone[1]
+                        + vz * desc.normal_cone[2];
+                    if dot >= cutoff * dist + radius {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        let mut cameras = Vec::new();
+        for &r in &[2.6f32, 3.2, 4.0, 5.5, 10.0] {
+            for lat in 0..4 {
+                let phi = ((lat as f32 + 0.5) / 4.0) * core::f32::consts::PI;
+                for lon in 0..7 {
+                    let theta = (lon as f32 / 7.0) * 2.0 * core::f32::consts::PI;
+                    cameras.push([
+                        r * phi.sin() * theta.cos(),
+                        r * phi.cos(),
+                        r * phi.sin() * theta.sin(),
+                    ]);
+                }
+            }
+        }
+
+        let mut exact_culls = 0usize;
+        let mut linear_culls = 0usize;
+
+        for prim in [
+            make_sphere_prim(16, 32),
+            make_grid_prim(16, 16, true, 5123),
+        ] {
+            let pack = build_gpu_meshlets(&prim, 14).expect("build");
+            let (dec_pos, _, dec_idx) = decode_gpu_meshlets_cpu(&pack).expect("decode");
+
+            for desc in &pack.meshlets {
+                let i_start = desc.index_out_off as usize;
+                let i_end = i_start + (desc.triangle_count() as usize) * 3;
+                let m_tris = &dec_idx[i_start..i_end];
+
+                for &cam in &cameras {
+                    let vis_exact = cull_meshlet(desc, &open_frustum, cam);
+                    let vis_linear = old_linear_cull(desc, cam);
+
+                    // Monotonicity: everything culled by old linear slack MUST also be culled by exact.
+                    if !vis_linear {
+                        assert!(
+                            !vis_exact,
+                            "exact cone cull failed to cull a meshlet that linear slack culled"
+                        );
+                        linear_culls += 1;
+                    }
+                    if !vis_exact {
+                        exact_culls += 1;
+                        // Brute-force verify EVERY non-degenerate triangle in this meshlet is
+                        // genuinely backfacing from `cam` (ZERO false culls!).
+                        for tri in m_tris.chunks_exact(3) {
+                            let p0 = dec_pos[tri[0] as usize];
+                            let p1 = dec_pos[tri[1] as usize];
+                            let p2 = dec_pos[tri[2] as usize];
+                            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                            let nlen = libm_sqrt(nx * nx + ny * ny + nz * nz);
+                            if nlen <= 1e-9 {
+                                continue;
+                            }
+                            let n = [nx / nlen, ny / nlen, nz / nlen];
+                            for p in [p0, p1, p2] {
+                                let d = (p[0] - cam[0]) * n[0]
+                                    + (p[1] - cam[1]) * n[1]
+                                    + (p[2] - cam[2]) * n[2];
+                                assert!(
+                                    d >= -1e-4,
+                                    "FALSE CULL detected! tri corner dot(p-cam, n)={d} < 0 at cam={cam:?} desc={desc:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            exact_culls > linear_culls,
+            "expected exact cone cull ({exact_culls}) to cull strictly more than old linear slack ({linear_culls})"
+        );
     }
 }

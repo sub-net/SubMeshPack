@@ -31,13 +31,11 @@ jobs:
           cargo check --locked -p sub-meshpack-wasm
           cargo check --locked -p sub-meshpack-wasm --features simd
           cargo check --locked -p sub-meshpack-wgpu
-          if rustup target list --installed 2>/dev/null | grep -Fx wasm32-unknown-unknown >/dev/null; then
-            cargo check --locked -p sub-meshpack-core --no-default-features --target wasm32-unknown-unknown
-            cargo check --locked -p sub-meshpack-wasm --target wasm32-unknown-unknown
-            cargo check --locked -p sub-meshpack-wgpu --target wasm32-unknown-unknown
-            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-meshpack-core --features simd --target wasm32-unknown-unknown
-            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-meshpack-wasm --features simd --target wasm32-unknown-unknown
-          fi
+          cargo check --locked -p sub-meshpack-core --no-default-features --target wasm32-unknown-unknown
+          cargo check --locked -p sub-meshpack-wasm --target wasm32-unknown-unknown
+          cargo check --locked -p sub-meshpack-wgpu --target wasm32-unknown-unknown
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-meshpack-core --features simd --target wasm32-unknown-unknown
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-meshpack-wasm --features simd --target wasm32-unknown-unknown
       - name: cargo clippy --locked --workspace --all-targets
         run: |
           set -euo pipefail

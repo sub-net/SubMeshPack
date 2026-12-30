@@ -70,12 +70,6 @@ fn read_bits(base_word: u32, bit_off: u32, bit_count: u32) -> u32 {
     return val & mask;
 }
 
-fn read_u8_from_payload(base_word: u32, byte_off: u32) -> u32 {
-    let w = payload[base_word + (byte_off >> 2u)];
-    let shift = (byte_off & 3u) * 8u;
-    return (w >> shift) & 0xffu;
-}
-
 @compute @workgroup_size(64, 1, 1)
 fn meshlet_cull_and_unpack(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -129,12 +123,22 @@ fn meshlet_cull_and_unpack(
                         visible = 0u;
                     }
                 } else {
-                    // Conservative perspective-safe backface normal-cone cull:
-                    // cull iff dist > sphere.w && dot(sphere.xyz - camera_pos.xyz, cone_axis) >= cone.w * dist + sphere.w.
+                    // Exact conservative perspective-safe backface normal-cone cull over sphere (C, R)
+                    // and normal cone (axis, theta) with sin(theta) = max(cone.w, 0):
+                    // min_{||u||<=1, angle(n,axis)<=theta} dot(v + R*u, n) = dist * cos(alpha + theta) - R.
                     let to_center = sphere.xyz - params.camera_pos.xyz;
                     let dist = length(to_center);
-                    if (dist > sphere.w && dot(to_center, cone_axis) >= cone.w * dist + sphere.w) {
-                        visible = 0u;
+                    if (dist > sphere.w && dist > 1e-30) {
+                        let v_hat = to_center / dist;
+                        let sin_t = max(cone.w, 0.0);
+                        let cos_alpha = dot(v_hat, cone_axis);
+                        if (cos_alpha >= sin_t) {
+                            let sin_alpha = length(cross(v_hat, cone_axis));
+                            let cos_t = sqrt(max(0.0, 1.0 - sin_t * sin_t));
+                            if ((cos_alpha * cos_t - sin_alpha * sin_t) * dist >= sphere.w) {
+                                visible = 0u;
+                            }
+                        }
                     }
                 }
             }
@@ -206,13 +210,23 @@ fn meshlet_cull_and_unpack(
         }
     }
 
-    // Section C: decode <= 126 local u8 triangle indices into flat u32 output indices.
+    // Section C: decode <= 126 local u8 triangle indices via word-level u32 loads
+    // (1 load when `byte_off % 4 < 2`, 2 loads only when crossing a u32 boundary),
+    // with defense-in-depth clamp to `[0, vcount - 1]`.
     let idx_base = wg_idx_base;
+    let max_v = max(vcount, 1u) - 1u;
     for (var t = lid; t < tcount; t = t + 64u) {
         let byte_off = t * 3u;
-        let i0 = read_u8_from_payload(idx_word_off, byte_off);
-        let i1 = read_u8_from_payload(idx_word_off, byte_off + 1u);
-        let i2 = read_u8_from_payload(idx_word_off, byte_off + 2u);
+        let w_idx = idx_word_off + (byte_off >> 2u);
+        let b_off = byte_off & 3u;
+        let shift = b_off * 8u;
+        var packed = payload[w_idx] >> shift;
+        if (b_off >= 2u) {
+            packed = packed | (payload[w_idx + 1u] << (32u - shift));
+        }
+        let i0 = min(packed & 0xffu, max_v);
+        let i1 = min((packed >> 8u) & 0xffu, max_v);
+        let i2 = min((packed >> 16u) & 0xffu, max_v);
         let out_off = idx_base + byte_off;
         dst_indices[out_off] = desc.vertex_out_off + i0;
         dst_indices[out_off + 1u] = desc.vertex_out_off + i1;

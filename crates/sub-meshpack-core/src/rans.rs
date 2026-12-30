@@ -2083,6 +2083,17 @@ fn decode_4way_groups(
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+/// Minimum output symbols per active AVX2 lane (`8`-way or `16`-way) required to dispatch to
+/// AVX2 instead of the 4-way `u64`-batched scalar kernel.
+///
+/// Below this threshold (e.g. `32 KiB` lanes at 16 splits = `2 KiB`/lane), the 4-way
+/// `u64`-batched scalar kernel merges splits into 4 longer runs with a 256 B staging buffer and
+/// zero AVX2 LUT-gather/setup/tail overhead. At `>= 8 KiB`/lane (`>= 64 KiB` for 8-way,
+/// `>= 128 KiB` for 16-way — e.g. `160 KiB` lanes at 16 splits = `10 KiB`/lane), the 4-step
+/// `u64`-batched AVX2 kernel amortizes setup and beats scalar.
+const AVX2_MIN_GROUP_SYMS: usize = 8 * 1024;
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[inline(always)]
 fn has_avx2() -> bool {
     #[cfg(target_feature = "avx2")]
@@ -2100,33 +2111,79 @@ fn has_avx2() -> bool {
 }
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[inline(always)]
+fn avx2_target_groups(out_len: usize, num_splits: usize) -> usize {
+    if !has_avx2() {
+        return 4usize.min(num_splits);
+    }
+    if num_splits >= 16 && out_len >= 16 * AVX2_MIN_GROUP_SYMS {
+        16
+    } else if num_splits >= 8 && out_len >= 8 * AVX2_MIN_GROUP_SYMS {
+        8
+    } else {
+        4usize.min(num_splits)
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
 mod avx2 {
     use super::{LaneState, SplitPoint, MAX_SPLITS, PROB_MASK, PROB_SCALE};
     use core::arch::x86_64::*;
 
-    const MAX_GATHER_STREAM_LEN: usize = (i32::MAX as usize) - 4;
+    /// Load 4 consecutive 64-bit stream refill words (each holding 4 `u16` words for 4 steps)
+    /// for logical lanes `0..4` into `w_lo` and `4..8` into `w_hi`.
+    ///
+    /// # Safety
+    /// - Caller must ensure AVX2 is supported.
+    /// - For every `i in 0..8`, `bpos[i] + 8 <= stream_len`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn load_8way_u64(stream_ptr: *const u8, bpos: &[usize; 8]) -> (__m256i, __m256i) {
+        // SAFETY: caller guarantees `bpos[i] + 8 <= stream_len` for all `i in 0..8`.
+        unsafe {
+            let w_lo = _mm256_setr_epi64x(
+                core::ptr::read_unaligned(stream_ptr.add(bpos[0]) as *const i64),
+                core::ptr::read_unaligned(stream_ptr.add(bpos[1]) as *const i64),
+                core::ptr::read_unaligned(stream_ptr.add(bpos[2]) as *const i64),
+                core::ptr::read_unaligned(stream_ptr.add(bpos[3]) as *const i64),
+            );
+            let w_hi = _mm256_setr_epi64x(
+                core::ptr::read_unaligned(stream_ptr.add(bpos[4]) as *const i64),
+                core::ptr::read_unaligned(stream_ptr.add(bpos[5]) as *const i64),
+                core::ptr::read_unaligned(stream_ptr.add(bpos[6]) as *const i64),
+                core::ptr::read_unaligned(stream_ptr.add(bpos[7]) as *const i64),
+            );
+            (w_lo, w_hi)
+        }
+    }
 
-    /// Advance 8 independent Recoil lanes by 1 symbol using 256-bit AVX2 gathers and branchless
-    /// renormalization (`vpblendw` + `vpblendvb`).
+    /// Advance 8 independent Recoil lanes (packed in lane order `[0, 4, 1, 5, 2, 6, 3, 7]`) by 1
+    /// symbol using a single AVX2 LUT gather and in-register `u64`-batched branchless
+    /// renormalization (zero `vpgatherdd` on the compressed byte stream).
     ///
     /// # Safety
     /// - Caller must ensure AVX2 is supported.
     /// - `lut_ptr` points to a valid `[u32; 4096]` table.
-    /// - Every lane in `*bpos` satisfies `0 <= bpos[i]` and `bpos[i] + 4 <= stream.len()`.
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn step_8way_avx2(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn step_8way_avx2_u64<const SHIFT_WORDS: bool>(
         s: &mut __m256i,
-        bpos: &mut __m256i,
+        w_lo: &mut __m256i,
+        w_hi: &mut __m256i,
+        acc_lo: &mut u32,
+        acc_hi: &mut u32,
         lut_ptr: *const i32,
-        stream_ptr: *const i32,
         v_mask: __m256i,
         v_zero: __m256i,
     ) -> __m256i {
         let r = _mm256_and_si256(*s, v_mask);
-        // SAFETY: `r` lanes are masked to `0..4096`; caller guarantees `bpos[i] + 4 <= stream.len()`.
+        // SAFETY: `r` lanes are masked to `0..4096` and `lut_ptr` points to `[u32; 4096]`.
         let e = unsafe { _mm256_i32gather_epi32::<4>(lut_ptr, r) };
-        let words = unsafe { _mm256_i32gather_epi32::<1>(stream_ptr, *bpos) };
+
+        // Pure-integer extraction of the current low `u16` per lane in `[0, 4, 1, 5, 2, 6, 3, 7]`
+        // order from `w_lo = [L0, L1 | L2, L3]` and `w_hi = [L4, L5 | L6, L7]`.
+        let words = _mm256_blend_epi32::<0xAA>(*w_lo, _mm256_slli_epi64::<32>(*w_hi));
 
         let freq = _mm256_srli_epi32::<20>(e);
         let s_hi = _mm256_srli_epi32::<12>(*s);
@@ -2135,297 +2192,429 @@ mod avx2 {
 
         // `s_next < RANS_L` (65536) iff `(s_next >> 16) == 0`, valid for all `u32`.
         let need = _mm256_cmpeq_epi32(_mm256_srli_epi32::<16>(s_next), v_zero);
-        // Combine `(s_next << 16)` in each high u16 with `words` low u16 in one `vpblendw`.
+        // Combine `(s_next << 16)` in each high `u16` with `words` low `u16` in one `vpblendw`.
         let s_refill = _mm256_blend_epi16::<0x55>(_mm256_slli_epi32::<16>(s_next), words);
         *s = _mm256_blendv_epi8(s_next, s_refill, need);
-        // `need` is `-1` (0xFFFF_FFFF) where refilled, so `bpos - (need + need) == bpos + 2`.
-        *bpos = _mm256_sub_epi32(*bpos, _mm256_add_epi32(need, need));
+
+        if SHIFT_WORDS {
+            // Broadcast each lane's 32-bit `need` mask to its 64-bit slot in `w_lo`/`w_hi`.
+            let need_lo = _mm256_shuffle_epi32::<0xA0>(need);
+            let need_hi = _mm256_shuffle_epi32::<0xF5>(need);
+            *w_lo = _mm256_blendv_epi8(*w_lo, _mm256_srli_epi64::<16>(*w_lo), need_lo);
+            *w_hi = _mm256_blendv_epi8(*w_hi, _mm256_srli_epi64::<16>(*w_hi), need_hi);
+        }
+
+        // Accumulate 2-byte refill deltas for 4 steps in two GPRs via carry-free 4-bit SWAR spread:
+        // `(nibble * 0x0040_8102) & 0x0202_0202` maps bits `[b0, b1, b2, b3]` to `[2*b0, 2*b1, 2*b2, 2*b3]`.
+        let mask = _mm256_movemask_ps(_mm256_castsi256_ps(need)) as u32;
+        *acc_lo += (mask & 0xF).wrapping_mul(0x0040_8102) & 0x0202_0202;
+        *acc_hi += (mask >> 4).wrapping_mul(0x0040_8102) & 0x0202_0202;
         e
     }
 
-    /// Transpose two packed 4-byte-per-lane vectors (`p0`, `p1`) into 8 `u64` words (8 contiguous
-    /// bytes per lane) and store into `buf[off..off+8][q]`.
+    #[inline(always)]
+    fn advance_8way_bpos(bpos: &mut [usize; 8], acc_lo: u32, acc_hi: u32) {
+        bpos[0] += (acc_lo & 0xFF) as usize;
+        bpos[4] += ((acc_lo >> 8) & 0xFF) as usize;
+        bpos[1] += ((acc_lo >> 16) & 0xFF) as usize;
+        bpos[5] += (acc_lo >> 24) as usize;
+        bpos[2] += (acc_hi & 0xFF) as usize;
+        bpos[6] += ((acc_hi >> 8) & 0xFF) as usize;
+        bpos[3] += ((acc_hi >> 16) & 0xFF) as usize;
+        bpos[7] += (acc_hi >> 24) as usize;
+    }
+
+    /// Store one packed 4-byte-per-lane vector (`p` in `[0, 4, 1, 5, 2, 6, 3, 7]` order) into
+    /// `buf[off..off+8][q]`.
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn store_2x8_u64_into_buf<const N: usize>(
-        p0: __m256i,
-        p1: __m256i,
-        buf: &mut [[u64; 16]; N],
+    unsafe fn store_8_u32_into_buf<const N: usize>(
+        p: __m256i,
+        buf: &mut [[u32; 16]; N],
         off: usize,
         q: usize,
     ) {
-        let lo = _mm256_unpacklo_epi32(p0, p1);
-        let hi = _mm256_unpackhi_epi32(p0, p1);
-        let lo_l = _mm256_castsi256_si128(lo);
-        let lo_h = _mm256_extracti128_si256::<1>(lo);
-        let hi_l = _mm256_castsi256_si128(hi);
-        let hi_h = _mm256_extracti128_si256::<1>(hi);
-        buf[off][q] = _mm_cvtsi128_si64(lo_l) as u64;
-        buf[off + 1][q] = _mm_extract_epi64::<1>(lo_l) as u64;
-        buf[off + 4][q] = _mm_cvtsi128_si64(lo_h) as u64;
-        buf[off + 5][q] = _mm_extract_epi64::<1>(lo_h) as u64;
-        buf[off + 2][q] = _mm_cvtsi128_si64(hi_l) as u64;
-        buf[off + 3][q] = _mm_extract_epi64::<1>(hi_l) as u64;
-        buf[off + 6][q] = _mm_cvtsi128_si64(hi_h) as u64;
-        buf[off + 7][q] = _mm_extract_epi64::<1>(hi_h) as u64;
+        let lo = _mm256_castsi256_si128(p);
+        let hi = _mm256_extracti128_si256::<1>(p);
+        buf[off][q] = _mm_cvtsi128_si32(lo) as u32;
+        buf[off + 4][q] = _mm_extract_epi32::<1>(lo) as u32;
+        buf[off + 1][q] = _mm_extract_epi32::<2>(lo) as u32;
+        buf[off + 5][q] = _mm_extract_epi32::<3>(lo) as u32;
+        buf[off + 2][q] = _mm_cvtsi128_si32(hi) as u32;
+        buf[off + 6][q] = _mm_extract_epi32::<1>(hi) as u32;
+        buf[off + 3][q] = _mm_extract_epi32::<2>(hi) as u32;
+        buf[off + 7][q] = _mm_extract_epi32::<3>(hi) as u32;
     }
 
-    /// Transpose two packed 4-byte-per-lane vectors (`p0`, `p1`) and write 8 bytes directly to each
-    /// lane pointer `out_ptrs[off..off+8]` at byte offset `base`.
+    /// Run as many 4-symbol quads as possible (up to `max_steps`) across 8 Recoil lanes using
+    /// `u64`-batched scalar stream loads, single-gather AVX2 LUT lookups, and a 64-byte/lane
+    /// staging buffer (512 B total) to eliminate L1d 4K-aliasing conflicts.
+    ///
+    /// Returns the exact number of decoded symbols per lane (always a multiple of 4, `<= max_steps`).
     ///
     /// # Safety
-    /// Every `out_ptrs[off + i]` must be valid for 8 non-aliasing byte writes at `base..base + 8`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    unsafe fn write_2x8_u64_direct(
-        p0: __m256i,
-        p1: __m256i,
-        out_ptrs: &[*mut u8],
-        off: usize,
-        base: usize,
-    ) {
-        let lo = _mm256_unpacklo_epi32(p0, p1);
-        let hi = _mm256_unpackhi_epi32(p0, p1);
-        let lo_l = _mm256_castsi256_si128(lo);
-        let lo_h = _mm256_extracti128_si256::<1>(lo);
-        let hi_l = _mm256_castsi256_si128(hi);
-        let hi_h = _mm256_extracti128_si256::<1>(hi);
-        // SAFETY: caller guarantees `base + 8 <= outs[off + i].len()` for all 8 disjoint lanes.
-        unsafe {
-            core::ptr::write_unaligned(
-                out_ptrs[off].add(base) as *mut u64,
-                _mm_cvtsi128_si64(lo_l) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 1].add(base) as *mut u64,
-                _mm_extract_epi64::<1>(lo_l) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 4].add(base) as *mut u64,
-                _mm_cvtsi128_si64(lo_h) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 5].add(base) as *mut u64,
-                _mm_extract_epi64::<1>(lo_h) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 2].add(base) as *mut u64,
-                _mm_cvtsi128_si64(hi_l) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 3].add(base) as *mut u64,
-                _mm_extract_epi64::<1>(hi_l) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 6].add(base) as *mut u64,
-                _mm_cvtsi128_si64(hi_h) as u64,
-            );
-            core::ptr::write_unaligned(
-                out_ptrs[off + 7].add(base) as *mut u64,
-                _mm_extract_epi64::<1>(hi_h) as u64,
-            );
-        }
-    }
-
-    /// Run `steps` iterations across 8 Recoil lanes using 256-bit AVX2 gathers and a 128-byte
-    /// per-lane staging buffer to avoid L1d 4K-aliasing conflicts on power-of-two split strides.
-    ///
-    /// # Safety
-    /// - Caller must ensure AVX2 is supported and `stream.len() <= MAX_GATHER_STREAM_LEN`.
-    /// - For each `i in 0..8`: `bpos[i] + 2 * steps + 2 <= stream.len()` and
-    ///   `out_ptrs[i]` is valid for `steps` non-aliasing byte writes.
+    /// - Caller must ensure AVX2 is supported.
+    /// - `stream_ptr` is valid for `stream_len` readable bytes; `lut_ptr` points to `[u32; 4096]`.
+    /// - Every `out_ptrs[i]` is valid for `max_steps` non-aliasing byte writes.
     #[target_feature(enable = "avx2")]
     unsafe fn run_8way_chunk(
-        stream_ptr: *const i32,
+        stream_ptr: *const u8,
+        stream_len: usize,
         lut_ptr: *const i32,
         states: &mut [u32; 8],
-        bpos: &mut [i32; 8],
+        bpos: &mut [usize; 8],
         out_ptrs: [*mut u8; 8],
-        steps: usize,
-    ) {
+        max_steps: usize,
+    ) -> usize {
         let v_mask = _mm256_set1_epi32(PROB_MASK as i32);
         let v_zero = _mm256_setzero_si256();
         let v_ff = _mm256_set1_epi32(0xFF);
 
-        // SAFETY: `states` and `bpos` are 32-byte arrays.
-        let mut s = unsafe { _mm256_loadu_si256(states.as_ptr() as *const __m256i) };
-        let mut bp = unsafe { _mm256_loadu_si256(bpos.as_ptr() as *const __m256i) };
-        let mut buf = [[0u64; 16]; 8];
-
-        macro_rules! quad8 {
-            () => {{
-                let e0 = step_8way_avx2(&mut s, &mut bp, lut_ptr, stream_ptr, v_mask, v_zero);
-                let mut p = _mm256_and_si256(e0, v_ff);
-                let e1 = step_8way_avx2(&mut s, &mut bp, lut_ptr, stream_ptr, v_mask, v_zero);
-                p = _mm256_or_si256(p, _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)));
-                let e2 = step_8way_avx2(&mut s, &mut bp, lut_ptr, stream_ptr, v_mask, v_zero);
-                p = _mm256_or_si256(p, _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)));
-                let e3 = step_8way_avx2(&mut s, &mut bp, lut_ptr, stream_ptr, v_mask, v_zero);
-                _mm256_or_si256(p, _mm256_slli_epi32::<24>(e3))
-            }};
-        }
-
+        // Pack states in `[0, 4, 1, 5, 2, 6, 3, 7]` order to match `load_8way_u64` + `vpblendd`.
+        let mut s = _mm256_setr_epi32(
+            states[0] as i32,
+            states[4] as i32,
+            states[1] as i32,
+            states[5] as i32,
+            states[2] as i32,
+            states[6] as i32,
+            states[3] as i32,
+            states[7] as i32,
+        );
+        let mut buf = [[0u32; 16]; 8];
         let mut base = 0usize;
-        while base + 128 <= steps {
-            for q in 0..16 {
-                // SAFETY: `base + 128 <= steps` ensures all 128 steps are strictly in-bounds.
-                unsafe {
-                    let p0 = quad8!();
-                    let p1 = quad8!();
-                    store_2x8_u64_into_buf(p0, p1, &mut buf, 0, q);
+
+        loop {
+            let mut min_avail = usize::MAX;
+            for &bp in bpos.iter() {
+                min_avail = min_avail.min(stream_len.saturating_sub(bp));
+            }
+            // Each quad consumes <= 8 bytes per lane and reads 8 bytes at `bpos[i]..bpos[i] + 8`.
+            // Thus `M = chunk_steps / 4` quads satisfy `bpos_j[i] + 8 <= bpos_0[i] + 8*M <= stream_len`.
+            let chunk_steps = (max_steps - base).min(min_avail >> 1) & !3;
+            if chunk_steps == 0 {
+                break;
+            }
+            let target = base + chunk_steps;
+            while base < target {
+                let blk_quads = ((target - base) >> 2).min(16);
+                for q in 0..blk_quads {
+                    // SAFETY: `8 * M <= min_avail` proves `bpos[i] + 8 <= stream_len` for all lanes.
+                    unsafe {
+                        let (mut w_lo, mut w_hi) = load_8way_u64(stream_ptr, bpos);
+                        let (mut acc_lo, mut acc_hi) = (0u32, 0u32);
+
+                        let e0 = step_8way_avx2_u64::<true>(
+                            &mut s,
+                            &mut w_lo,
+                            &mut w_hi,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        let mut p = _mm256_and_si256(e0, v_ff);
+
+                        let e1 = step_8way_avx2_u64::<true>(
+                            &mut s,
+                            &mut w_lo,
+                            &mut w_hi,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        p = _mm256_or_si256(
+                            p,
+                            _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)),
+                        );
+
+                        let e2 = step_8way_avx2_u64::<true>(
+                            &mut s,
+                            &mut w_lo,
+                            &mut w_hi,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        p = _mm256_or_si256(
+                            p,
+                            _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)),
+                        );
+
+                        let e3 = step_8way_avx2_u64::<false>(
+                            &mut s,
+                            &mut w_lo,
+                            &mut w_hi,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        p = _mm256_or_si256(p, _mm256_slli_epi32::<24>(e3));
+
+                        advance_8way_bpos(bpos, acc_lo, acc_hi);
+                        store_8_u32_into_buf(p, &mut buf, 0, q);
+                    }
                 }
-            }
-            for i in 0..8 {
-                // SAFETY: `base + 128 <= steps <= outs[i].len()`, disjoint stack/output buffers.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        buf[i].as_ptr() as *const u8,
-                        out_ptrs[i].add(base),
-                        128,
-                    );
-                }
-            }
-            base += 128;
-        }
-        while base + 8 <= steps {
-            // SAFETY: `base + 8 <= steps`, all 8 gather steps and 8-byte writes are in-bounds.
-            unsafe {
-                let p0 = quad8!();
-                let p1 = quad8!();
-                write_2x8_u64_direct(p0, p1, &out_ptrs, 0, base);
-            }
-            base += 8;
-        }
-        while base < steps {
-            // SAFETY: `base < steps`, gather and single-byte writes are in-bounds.
-            unsafe {
-                let e = step_8way_avx2(&mut s, &mut bp, lut_ptr, stream_ptr, v_mask, v_zero);
-                let mut tmp = [0u32; 8];
-                _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, e);
+                let nbytes = blk_quads << 2;
                 for i in 0..8 {
-                    *out_ptrs[i].add(base) = tmp[i] as u8;
+                    // SAFETY: `base + nbytes <= target <= max_steps <= outs[i].len()`, disjoint.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            buf[i].as_ptr() as *const u8,
+                            out_ptrs[i].add(base),
+                            nbytes,
+                        );
+                    }
                 }
+                base += nbytes;
             }
-            base += 1;
         }
 
-        // SAFETY: `states` and `bpos` are 32-byte arrays.
+        let mut s_tmp = [0u32; 8];
+        // SAFETY: `s_tmp` is a 32-byte array.
         unsafe {
-            _mm256_storeu_si256(states.as_mut_ptr() as *mut __m256i, s);
-            _mm256_storeu_si256(bpos.as_mut_ptr() as *mut __m256i, bp);
+            _mm256_storeu_si256(s_tmp.as_mut_ptr() as *mut __m256i, s);
         }
+        states[0] = s_tmp[0];
+        states[4] = s_tmp[1];
+        states[1] = s_tmp[2];
+        states[5] = s_tmp[3];
+        states[2] = s_tmp[4];
+        states[6] = s_tmp[5];
+        states[3] = s_tmp[6];
+        states[7] = s_tmp[7];
+        base
     }
 
-    /// Run `steps` iterations across 16 Recoil lanes (two interleaved 8-lane AVX2 vectors) using
-    /// a 128-byte per-lane staging buffer to eliminate L1d 4K-aliasing conflicts and YMM spills.
+    /// Run as many 4-symbol quads as possible (up to `max_steps`) across 16 Recoil lanes (two
+    /// interleaved 8-lane `u64`-batched AVX2 chains) using a 64-byte/lane staging buffer (1 KiB
+    /// total) to eliminate L1d 4K-aliasing conflicts and YMM register spills.
+    ///
+    /// Returns the exact number of decoded symbols per lane (always a multiple of 4, `<= max_steps`).
     ///
     /// # Safety
-    /// - Caller must ensure AVX2 is supported and `stream.len() <= MAX_GATHER_STREAM_LEN`.
-    /// - For each `i in 0..16`: `bpos[i] + 2 * steps + 2 <= stream.len()` and
-    ///   `out_ptrs[i]` is valid for `steps` non-aliasing byte writes.
+    /// - Caller must ensure AVX2 is supported.
+    /// - `stream_ptr` is valid for `stream_len` readable bytes; `lut_ptr` points to `[u32; 4096]`.
+    /// - Every `out_ptrs[i]` is valid for `max_steps` non-aliasing byte writes.
     #[target_feature(enable = "avx2")]
     unsafe fn run_16way_chunk(
-        stream_ptr: *const i32,
+        stream_ptr: *const u8,
+        stream_len: usize,
         lut_ptr: *const i32,
         states: &mut [u32; 16],
-        bpos: &mut [i32; 16],
+        bpos: &mut [usize; 16],
         out_ptrs: [*mut u8; 16],
-        steps: usize,
-    ) {
+        max_steps: usize,
+    ) -> usize {
         let v_mask = _mm256_set1_epi32(PROB_MASK as i32);
         let v_zero = _mm256_setzero_si256();
         let v_ff = _mm256_set1_epi32(0xFF);
 
-        // SAFETY: `states` and `bpos` are 64-byte arrays (two 32-byte halves).
-        let mut s_a = unsafe { _mm256_loadu_si256(states.as_ptr() as *const __m256i) };
-        let mut s_b = unsafe { _mm256_loadu_si256(states.as_ptr().add(8) as *const __m256i) };
-        let mut bp_a = unsafe { _mm256_loadu_si256(bpos.as_ptr() as *const __m256i) };
-        let mut bp_b = unsafe { _mm256_loadu_si256(bpos.as_ptr().add(8) as *const __m256i) };
-        let mut buf = [[0u64; 16]; 16];
-
-        macro_rules! quad16 {
-            () => {{
-                let ea0 = step_8way_avx2(&mut s_a, &mut bp_a, lut_ptr, stream_ptr, v_mask, v_zero);
-                let eb0 = step_8way_avx2(&mut s_b, &mut bp_b, lut_ptr, stream_ptr, v_mask, v_zero);
-                let mut pa = _mm256_and_si256(ea0, v_ff);
-                let mut pb = _mm256_and_si256(eb0, v_ff);
-
-                let ea1 = step_8way_avx2(&mut s_a, &mut bp_a, lut_ptr, stream_ptr, v_mask, v_zero);
-                let eb1 = step_8way_avx2(&mut s_b, &mut bp_b, lut_ptr, stream_ptr, v_mask, v_zero);
-                pa = _mm256_or_si256(pa, _mm256_slli_epi32::<8>(_mm256_and_si256(ea1, v_ff)));
-                pb = _mm256_or_si256(pb, _mm256_slli_epi32::<8>(_mm256_and_si256(eb1, v_ff)));
-
-                let ea2 = step_8way_avx2(&mut s_a, &mut bp_a, lut_ptr, stream_ptr, v_mask, v_zero);
-                let eb2 = step_8way_avx2(&mut s_b, &mut bp_b, lut_ptr, stream_ptr, v_mask, v_zero);
-                pa = _mm256_or_si256(pa, _mm256_slli_epi32::<16>(_mm256_and_si256(ea2, v_ff)));
-                pb = _mm256_or_si256(pb, _mm256_slli_epi32::<16>(_mm256_and_si256(eb2, v_ff)));
-
-                let ea3 = step_8way_avx2(&mut s_a, &mut bp_a, lut_ptr, stream_ptr, v_mask, v_zero);
-                let eb3 = step_8way_avx2(&mut s_b, &mut bp_b, lut_ptr, stream_ptr, v_mask, v_zero);
-                (
-                    _mm256_or_si256(pa, _mm256_slli_epi32::<24>(ea3)),
-                    _mm256_or_si256(pb, _mm256_slli_epi32::<24>(eb3)),
-                )
-            }};
-        }
-
+        let mut s_a = _mm256_setr_epi32(
+            states[0] as i32,
+            states[4] as i32,
+            states[1] as i32,
+            states[5] as i32,
+            states[2] as i32,
+            states[6] as i32,
+            states[3] as i32,
+            states[7] as i32,
+        );
+        let mut s_b = _mm256_setr_epi32(
+            states[8] as i32,
+            states[12] as i32,
+            states[9] as i32,
+            states[13] as i32,
+            states[10] as i32,
+            states[14] as i32,
+            states[11] as i32,
+            states[15] as i32,
+        );
+        let mut buf = [[0u32; 16]; 16];
         let mut base = 0usize;
-        while base + 128 <= steps {
-            for q in 0..16 {
-                // SAFETY: `base + 128 <= steps` ensures all 128 steps are strictly in-bounds.
-                unsafe {
-                    let (pa0, pb0) = quad16!();
-                    let (pa1, pb1) = quad16!();
-                    store_2x8_u64_into_buf(pa0, pa1, &mut buf, 0, q);
-                    store_2x8_u64_into_buf(pb0, pb1, &mut buf, 8, q);
+
+        loop {
+            let mut min_avail = usize::MAX;
+            for &bp in bpos.iter() {
+                min_avail = min_avail.min(stream_len.saturating_sub(bp));
+            }
+            // Each quad consumes <= 8 bytes per lane and reads 8 bytes at `bpos[i]..bpos[i] + 8`.
+            // Thus `M = chunk_steps / 4` quads satisfy `bpos_j[i] + 8 <= bpos_0[i] + 8*M <= stream_len`.
+            let chunk_steps = (max_steps - base).min(min_avail >> 1) & !3;
+            if chunk_steps == 0 {
+                break;
+            }
+            let target = base + chunk_steps;
+            while base < target {
+                let blk_quads = ((target - base) >> 2).min(16);
+                for q in 0..blk_quads {
+                    let (bpos_a, bpos_b) = bpos.split_at_mut(8);
+                    let bpos_a: &mut [usize; 8] = bpos_a.try_into().unwrap();
+                    let bpos_b: &mut [usize; 8] = bpos_b.try_into().unwrap();
+
+                    // SAFETY: `8 * M <= min_avail` proves `bpos[i] + 8 <= stream_len` for all 16 lanes.
+                    unsafe {
+                        let (mut wa_lo, mut wa_hi) = load_8way_u64(stream_ptr, bpos_a);
+                        let (mut wb_lo, mut wb_hi) = load_8way_u64(stream_ptr, bpos_b);
+                        let (mut acc_a_lo, mut acc_a_hi) = (0u32, 0u32);
+                        let (mut acc_b_lo, mut acc_b_hi) = (0u32, 0u32);
+
+                        let ea0 = step_8way_avx2_u64::<true>(
+                            &mut s_a,
+                            &mut wa_lo,
+                            &mut wa_hi,
+                            &mut acc_a_lo,
+                            &mut acc_a_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        let eb0 = step_8way_avx2_u64::<true>(
+                            &mut s_b,
+                            &mut wb_lo,
+                            &mut wb_hi,
+                            &mut acc_b_lo,
+                            &mut acc_b_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        let mut pa = _mm256_and_si256(ea0, v_ff);
+                        let mut pb = _mm256_and_si256(eb0, v_ff);
+
+                        let ea1 = step_8way_avx2_u64::<true>(
+                            &mut s_a,
+                            &mut wa_lo,
+                            &mut wa_hi,
+                            &mut acc_a_lo,
+                            &mut acc_a_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        let eb1 = step_8way_avx2_u64::<true>(
+                            &mut s_b,
+                            &mut wb_lo,
+                            &mut wb_hi,
+                            &mut acc_b_lo,
+                            &mut acc_b_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        pa = _mm256_or_si256(
+                            pa,
+                            _mm256_slli_epi32::<8>(_mm256_and_si256(ea1, v_ff)),
+                        );
+                        pb = _mm256_or_si256(
+                            pb,
+                            _mm256_slli_epi32::<8>(_mm256_and_si256(eb1, v_ff)),
+                        );
+
+                        let ea2 = step_8way_avx2_u64::<true>(
+                            &mut s_a,
+                            &mut wa_lo,
+                            &mut wa_hi,
+                            &mut acc_a_lo,
+                            &mut acc_a_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        let eb2 = step_8way_avx2_u64::<true>(
+                            &mut s_b,
+                            &mut wb_lo,
+                            &mut wb_hi,
+                            &mut acc_b_lo,
+                            &mut acc_b_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        pa = _mm256_or_si256(
+                            pa,
+                            _mm256_slli_epi32::<16>(_mm256_and_si256(ea2, v_ff)),
+                        );
+                        pb = _mm256_or_si256(
+                            pb,
+                            _mm256_slli_epi32::<16>(_mm256_and_si256(eb2, v_ff)),
+                        );
+
+                        let ea3 = step_8way_avx2_u64::<false>(
+                            &mut s_a,
+                            &mut wa_lo,
+                            &mut wa_hi,
+                            &mut acc_a_lo,
+                            &mut acc_a_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        let eb3 = step_8way_avx2_u64::<false>(
+                            &mut s_b,
+                            &mut wb_lo,
+                            &mut wb_hi,
+                            &mut acc_b_lo,
+                            &mut acc_b_hi,
+                            lut_ptr,
+                            v_mask,
+                            v_zero,
+                        );
+                        pa = _mm256_or_si256(pa, _mm256_slli_epi32::<24>(ea3));
+                        pb = _mm256_or_si256(pb, _mm256_slli_epi32::<24>(eb3));
+
+                        advance_8way_bpos(bpos_a, acc_a_lo, acc_a_hi);
+                        advance_8way_bpos(bpos_b, acc_b_lo, acc_b_hi);
+                        store_8_u32_into_buf(pa, &mut buf, 0, q);
+                        store_8_u32_into_buf(pb, &mut buf, 8, q);
+                    }
                 }
-            }
-            for i in 0..16 {
-                // SAFETY: `base + 128 <= steps <= outs[i].len()`, disjoint stack/output buffers.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        buf[i].as_ptr() as *const u8,
-                        out_ptrs[i].add(base),
-                        128,
-                    );
+                let nbytes = blk_quads << 2;
+                for i in 0..16 {
+                    // SAFETY: `base + nbytes <= target <= max_steps <= outs[i].len()`, disjoint.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            buf[i].as_ptr() as *const u8,
+                            out_ptrs[i].add(base),
+                            nbytes,
+                        );
+                    }
                 }
+                base += nbytes;
             }
-            base += 128;
-        }
-        while base + 8 <= steps {
-            // SAFETY: `base + 8 <= steps`, all 8 gather steps and 8-byte writes are in-bounds.
-            unsafe {
-                let (pa0, pb0) = quad16!();
-                let (pa1, pb1) = quad16!();
-                write_2x8_u64_direct(pa0, pa1, &out_ptrs, 0, base);
-                write_2x8_u64_direct(pb0, pb1, &out_ptrs, 8, base);
-            }
-            base += 8;
-        }
-        while base < steps {
-            // SAFETY: `base < steps`, gather and single-byte writes are in-bounds.
-            unsafe {
-                let ea = step_8way_avx2(&mut s_a, &mut bp_a, lut_ptr, stream_ptr, v_mask, v_zero);
-                let eb = step_8way_avx2(&mut s_b, &mut bp_b, lut_ptr, stream_ptr, v_mask, v_zero);
-                let mut tmpa = [0u32; 8];
-                let mut tmpb = [0u32; 8];
-                _mm256_storeu_si256(tmpa.as_mut_ptr() as *mut __m256i, ea);
-                _mm256_storeu_si256(tmpb.as_mut_ptr() as *mut __m256i, eb);
-                for i in 0..8 {
-                    *out_ptrs[i].add(base) = tmpa[i] as u8;
-                    *out_ptrs[8 + i].add(base) = tmpb[i] as u8;
-                }
-            }
-            base += 1;
         }
 
-        // SAFETY: `states` and `bpos` are 64-byte arrays.
+        let mut sa_tmp = [0u32; 8];
+        let mut sb_tmp = [0u32; 8];
+        // SAFETY: `sa_tmp` and `sb_tmp` are 32-byte arrays.
         unsafe {
-            _mm256_storeu_si256(states.as_mut_ptr() as *mut __m256i, s_a);
-            _mm256_storeu_si256(states.as_mut_ptr().add(8) as *mut __m256i, s_b);
-            _mm256_storeu_si256(bpos.as_mut_ptr() as *mut __m256i, bp_a);
-            _mm256_storeu_si256(bpos.as_mut_ptr().add(8) as *mut __m256i, bp_b);
+            _mm256_storeu_si256(sa_tmp.as_mut_ptr() as *mut __m256i, s_a);
+            _mm256_storeu_si256(sb_tmp.as_mut_ptr() as *mut __m256i, s_b);
         }
+        states[0] = sa_tmp[0];
+        states[4] = sa_tmp[1];
+        states[1] = sa_tmp[2];
+        states[5] = sa_tmp[3];
+        states[2] = sa_tmp[4];
+        states[6] = sa_tmp[5];
+        states[3] = sa_tmp[6];
+        states[7] = sa_tmp[7];
+        states[8] = sb_tmp[0];
+        states[12] = sb_tmp[1];
+        states[9] = sb_tmp[2];
+        states[13] = sb_tmp[3];
+        states[10] = sb_tmp[4];
+        states[14] = sb_tmp[5];
+        states[11] = sb_tmp[6];
+        states[15] = sb_tmp[7];
+        base
     }
 
     #[inline(never)]
@@ -2436,30 +2625,6 @@ mod avx2 {
         ranges: [(usize, usize); 8],
         outs: &mut [&mut [u8]; 8],
     ) -> Result<(), &'static str> {
-        if stream.len() > MAX_GATHER_STREAM_LEN {
-            let [o0, o1, o2, o3, o4, o5, o6, o7] = outs;
-            super::decode_4way_groups(
-                stream,
-                lut,
-                splits,
-                [ranges[0], ranges[1], ranges[2], ranges[3]],
-                o0,
-                o1,
-                o2,
-                o3,
-            )?;
-            return super::decode_4way_groups(
-                stream,
-                lut,
-                splits,
-                [ranges[4], ranges[5], ranges[6], ranges[7]],
-                o4,
-                o5,
-                o6,
-                o7,
-            );
-        }
-
         let mut lanes = [
             LaneState::new(splits, ranges[0].0, ranges[0].1),
             LaneState::new(splits, ranges[1].0, ranges[1].1),
@@ -2472,50 +2637,52 @@ mod avx2 {
         ];
 
         while lanes.iter().all(|l| l.cur_split < l.end_split) {
-            let mut safe = usize::MAX;
+            let mut max_steps = usize::MAX;
+            let mut min_avail = usize::MAX;
             for i in 0..8 {
-                let avail_bytes = lanes[i]
-                    .end_bpos
-                    .min(stream.len())
-                    .saturating_sub(lanes[i].bpos);
-                let avail_words = avail_bytes.saturating_sub(2) >> 1;
+                let avail_bytes = stream.len().saturating_sub(lanes[i].bpos);
                 let avail_out = outs[i].len().saturating_sub(lanes[i].out_pos);
-                safe = safe.min(lanes[i].rem_syms).min(avail_words).min(avail_out);
+                max_steps = max_steps.min(lanes[i].rem_syms).min(avail_out);
+                min_avail = min_avail.min(avail_bytes);
             }
 
-            if safe > 0 {
+            if max_steps >= 4 && min_avail >= 8 {
                 let mut states = [0u32; 8];
-                let mut bpos = [0i32; 8];
+                let mut bpos = [0usize; 8];
                 let mut out_ptrs = [core::ptr::null_mut(); 8];
                 for i in 0..8 {
                     states[i] = lanes[i].state;
-                    bpos[i] = lanes[i].bpos as i32;
+                    bpos[i] = lanes[i].bpos;
                     out_ptrs[i] = outs[i][lanes[i].out_pos..].as_mut_ptr();
                 }
-                // SAFETY: `has_avx2()` checked by caller; `stream.len() <= MAX_GATHER_STREAM_LEN`;
-                // `safe` bounds prove every gather (`bpos + 2*safe + 2 <= stream.len()`) and every
-                // disjoint output write (`out_pos + safe <= outs[i].len()`) is strictly in-bounds.
-                unsafe {
+                // SAFETY: `has_avx2()` checked by caller; `max_steps <= outs[i].len() - out_pos`
+                // and `run_8way_chunk` proves `bpos[i] + 8 <= stream.len()` before every quad load.
+                let done = unsafe {
                     run_8way_chunk(
-                        stream.as_ptr() as *const i32,
+                        stream.as_ptr(),
+                        stream.len(),
                         lut.as_ptr() as *const i32,
                         &mut states,
                         &mut bpos,
                         out_ptrs,
-                        safe,
-                    );
-                }
+                        max_steps,
+                    )
+                };
                 for i in 0..8 {
                     lanes[i].state = states[i];
-                    lanes[i].bpos = bpos[i] as usize;
-                    lanes[i].rem_syms -= safe;
-                    lanes[i].out_pos += safe;
+                    lanes[i].bpos = bpos[i];
+                    if lanes[i].bpos > lanes[i].end_bpos {
+                        return Err("rans split mismatch");
+                    }
+                    lanes[i].rem_syms -= done;
+                    lanes[i].out_pos += done;
                 }
             } else {
                 let mut drained = false;
                 for i in 0..8 {
                     if lanes[i].rem_syms > 0
-                        && lanes[i].bpos + 4 > lanes[i].end_bpos.min(stream.len())
+                        && (lanes[i].rem_syms < 4
+                            || stream.len().saturating_sub(lanes[i].bpos) < 8)
                     {
                         lanes[i].drain_current_split(stream, lut, outs[i])?;
                         drained = true;
@@ -2547,76 +2714,58 @@ mod avx2 {
         ranges: [(usize, usize); 16],
         outs: &mut [&mut [u8]; 16],
     ) -> Result<(), &'static str> {
-        if stream.len() > MAX_GATHER_STREAM_LEN {
-            let (first, second) = outs.split_at_mut(8);
-            let first: &mut [&mut [u8]; 8] = first.try_into().unwrap();
-            let second: &mut [&mut [u8]; 8] = second.try_into().unwrap();
-            decode_8way_groups_avx2(
-                stream,
-                lut,
-                splits,
-                ranges[0..8].try_into().unwrap(),
-                first,
-            )?;
-            return decode_8way_groups_avx2(
-                stream,
-                lut,
-                splits,
-                ranges[8..16].try_into().unwrap(),
-                second,
-            );
-        }
-
         let mut lanes = [LaneState::new(splits, ranges[0].0, ranges[0].1); 16];
         for i in 1..16 {
             lanes[i] = LaneState::new(splits, ranges[i].0, ranges[i].1);
         }
 
         while lanes.iter().all(|l| l.cur_split < l.end_split) {
-            let mut safe = usize::MAX;
+            let mut max_steps = usize::MAX;
+            let mut min_avail = usize::MAX;
             for i in 0..16 {
-                let avail_bytes = lanes[i]
-                    .end_bpos
-                    .min(stream.len())
-                    .saturating_sub(lanes[i].bpos);
-                let avail_words = avail_bytes.saturating_sub(2) >> 1;
+                let avail_bytes = stream.len().saturating_sub(lanes[i].bpos);
                 let avail_out = outs[i].len().saturating_sub(lanes[i].out_pos);
-                safe = safe.min(lanes[i].rem_syms).min(avail_words).min(avail_out);
+                max_steps = max_steps.min(lanes[i].rem_syms).min(avail_out);
+                min_avail = min_avail.min(avail_bytes);
             }
 
-            if safe > 0 {
+            if max_steps >= 4 && min_avail >= 8 {
                 let mut states = [0u32; 16];
-                let mut bpos = [0i32; 16];
+                let mut bpos = [0usize; 16];
                 let mut out_ptrs = [core::ptr::null_mut(); 16];
                 for i in 0..16 {
                     states[i] = lanes[i].state;
-                    bpos[i] = lanes[i].bpos as i32;
+                    bpos[i] = lanes[i].bpos;
                     out_ptrs[i] = outs[i][lanes[i].out_pos..].as_mut_ptr();
                 }
-                // SAFETY: `has_avx2()` checked by caller; `stream.len() <= MAX_GATHER_STREAM_LEN`;
-                // `safe` bounds prove every gather (`bpos + 2*safe + 2 <= stream.len()`) and every
-                // disjoint output write (`out_pos + safe <= outs[i].len()`) is strictly in-bounds.
-                unsafe {
+                // SAFETY: `has_avx2()` checked by caller; `max_steps <= outs[i].len() - out_pos`
+                // and `run_16way_chunk` proves `bpos[i] + 8 <= stream.len()` before every quad load.
+                let done = unsafe {
                     run_16way_chunk(
-                        stream.as_ptr() as *const i32,
+                        stream.as_ptr(),
+                        stream.len(),
                         lut.as_ptr() as *const i32,
                         &mut states,
                         &mut bpos,
                         out_ptrs,
-                        safe,
-                    );
-                }
+                        max_steps,
+                    )
+                };
                 for i in 0..16 {
                     lanes[i].state = states[i];
-                    lanes[i].bpos = bpos[i] as usize;
-                    lanes[i].rem_syms -= safe;
-                    lanes[i].out_pos += safe;
+                    lanes[i].bpos = bpos[i];
+                    if lanes[i].bpos > lanes[i].end_bpos {
+                        return Err("rans split mismatch");
+                    }
+                    lanes[i].rem_syms -= done;
+                    lanes[i].out_pos += done;
                 }
             } else {
                 let mut drained = false;
                 for i in 0..16 {
                     if lanes[i].rem_syms > 0
-                        && lanes[i].bpos + 4 > lanes[i].end_bpos.min(stream.len())
+                        && (lanes[i].rem_syms < 4
+                            || stream.len().saturating_sub(lanes[i].bpos) < 8)
                     {
                         lanes[i].drain_current_split(stream, lut, outs[i])?;
                         drained = true;
@@ -2670,6 +2819,10 @@ fn decode_group_range_serial(
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     if has_avx2() {
         while g + 16 <= grp_end {
+            let batch_syms = splits[split_range(g + 15).1].sym - splits[split_range(g).0].sym;
+            if batch_syms < 16 * AVX2_MIN_GROUP_SYMS {
+                break;
+            }
             let mut ranges = [(0usize, 0usize); 16];
             for (i, slot) in ranges.iter_mut().enumerate() {
                 *slot = split_range(g + i);
@@ -2705,6 +2858,10 @@ fn decode_group_range_serial(
         }
 
         while g + 8 <= grp_end {
+            let batch_syms = splits[split_range(g + 7).1].sym - splits[split_range(g).0].sym;
+            if batch_syms < 8 * AVX2_MIN_GROUP_SYMS {
+                break;
+            }
             let mut ranges = [(0usize, 0usize); 8];
             for (i, slot) in ranges.iter_mut().enumerate() {
                 *slot = split_range(g + i);
@@ -2838,11 +2995,7 @@ fn decode_recoil_internal(
             } else {
                 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
                 {
-                    if has_avx2() {
-                        num_splits
-                    } else {
-                        4usize.min(num_splits)
-                    }
+                    avx2_target_groups(out_len, num_splits)
                 }
                 #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
                 {
@@ -3395,6 +3548,246 @@ mod tests {
                     "corrupted payload off={off} active={active} unexpectedly succeeded"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn avx2_dispatch_threshold_boundaries_and_high_compression_parity() {
+        // Exercise exact boundary lengths around 32 KiB (organic_skinned lanes),
+        // 8 * AVX2_MIN_GROUP_SYMS (64 KiB), 16 * AVX2_MIN_GROUP_SYMS (128 KiB),
+        // and 160 KiB (voxel_palette lanes), across 1/2/4/8/16 splits.
+        let boundary_lens = [
+            32 * 1024 - 1,
+            32 * 1024,
+            32 * 1024 + 1,
+            64 * 1024 - 1,
+            64 * 1024,
+            64 * 1024 + 1,
+            128 * 1024 - 1,
+            128 * 1024,
+            128 * 1024 + 1,
+            160_000,
+        ];
+
+        for &len in &boundary_lens {
+            for (kind, data) in [("skewed", gen_skewed(len)), ("uniform", gen_uniform(len))] {
+                for splits in [1u8, 4, 8, 16] {
+                    let enc = encode_rans_recoil(&data, RecoilConfig::splits(splits));
+                    let serial = decode_rans_recoil_serial(&enc, len).unwrap();
+                    assert_eq!(serial, data, "serial mismatch kind={kind} len={len} S={splits}");
+                    let default_dec = decode_rans_recoil(&enc, len).unwrap();
+                    assert_eq!(
+                        default_dec, data,
+                        "default mismatch kind={kind} len={len} S={splits}"
+                    );
+                    for active in [1usize, 2, 4, 8, 16] {
+                        let dec = decode_rans_recoil_with_splits(&enc, len, active).unwrap();
+                        assert_eq!(
+                            dec, data,
+                            "active={active} mismatch kind={kind} len={len} S={splits}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // High-compression (~30x) 131 KiB + 160 KiB streams (JOINTS_0 / voxel_palette profile)
+        // where compressed bytes per split are small relative to output symbols.
+        for len in [128 * 1024, 160_000] {
+            let mut sparse = vec![0u8; len];
+            let mut x = 0xCAFE_BABEu32;
+            for i in (0..len).step_by(37) {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                sparse[i] = ((x >> 24) & 0x0F) as u8;
+            }
+            let enc16 = encode_rans_recoil(&sparse, RecoilConfig::splits(16));
+            assert!(enc16.len() < len / 8, "expected high compression");
+            assert_eq!(decode_rans_recoil_serial(&enc16, len).unwrap(), sparse);
+            for active in [1usize, 2, 4, 8, 16] {
+                assert_eq!(
+                    decode_rans_recoil_with_splits(&enc16, len, active).unwrap(),
+                    sparse,
+                    "sparse len={len} active={active}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_direct_kernels_tiny_to_large_and_corruption() {
+        if !has_avx2() {
+            return;
+        }
+        // Directly invoke `decode_8way_groups_avx2` and `decode_16way_groups_avx2` across tiny,
+        // sub-threshold, high-compression, and above-threshold streams to prove kernel exactness
+        // independent of the dispatch threshold.
+        for len in [32usize, 63, 64, 65, 127, 128, 129, 1023, 4097, 32 * 1024 + 3] {
+            let data = gen_skewed(len);
+            for splits_req in [8u8, 16] {
+                let enc = encode_rans_recoil(&data, RecoilConfig::splits(splits_req));
+                let hdr = parse_freq_header(&enc).unwrap();
+                let mode = enc[hdr.pos];
+                if mode == 0 {
+                    continue;
+                }
+                let lut = build_decode_lut(&hdr.info, &hdr.used[..hdr.n_syms]);
+                let parsed = parse_recoil_table(&enc, hdr.pos + 1, usize::from(mode), len).unwrap();
+
+                if parsed.num_splits >= 8 {
+                    let mut out8 = vec![0u8; len];
+                    let mut ranges = [(0usize, 0usize); 8];
+                    for (i, slot) in ranges.iter_mut().enumerate() {
+                        *slot = ((i * parsed.num_splits) / 8, ((i + 1) * parsed.num_splits) / 8);
+                    }
+                    let rest = out8.as_mut_slice();
+                    let (o0, rest) =
+                        rest.split_at_mut(parsed.splits[ranges[0].1].sym - parsed.splits[ranges[0].0].sym);
+                    let (o1, rest) =
+                        rest.split_at_mut(parsed.splits[ranges[1].1].sym - parsed.splits[ranges[1].0].sym);
+                    let (o2, rest) =
+                        rest.split_at_mut(parsed.splits[ranges[2].1].sym - parsed.splits[ranges[2].0].sym);
+                    let (o3, rest) =
+                        rest.split_at_mut(parsed.splits[ranges[3].1].sym - parsed.splits[ranges[3].0].sym);
+                    let (o4, rest) =
+                        rest.split_at_mut(parsed.splits[ranges[4].1].sym - parsed.splits[ranges[4].0].sym);
+                    let (o5, rest) =
+                        rest.split_at_mut(parsed.splits[ranges[5].1].sym - parsed.splits[ranges[5].0].sym);
+                    let (o6, o7) =
+                        rest.split_at_mut(parsed.splits[ranges[6].1].sym - parsed.splits[ranges[6].0].sym);
+                    let mut outs = [o0, o1, o2, o3, o4, o5, o6, o7];
+                    avx2::decode_8way_groups_avx2(
+                        parsed.stream,
+                        &lut,
+                        &parsed.splits,
+                        ranges,
+                        &mut outs,
+                    )
+                    .unwrap();
+                    assert_eq!(out8, data, "direct 8-way mismatch len={len}");
+                }
+
+                if parsed.num_splits == 16 {
+                    let mut out16 = vec![0u8; len];
+                    let mut ranges = [(0usize, 0usize); 16];
+                    for (i, slot) in ranges.iter_mut().enumerate() {
+                        *slot = (i, i + 1);
+                    }
+                    let rest = out16.as_mut_slice();
+                    let (o0, rest) =
+                        rest.split_at_mut(parsed.splits[1].sym - parsed.splits[0].sym);
+                    let (o1, rest) =
+                        rest.split_at_mut(parsed.splits[2].sym - parsed.splits[1].sym);
+                    let (o2, rest) =
+                        rest.split_at_mut(parsed.splits[3].sym - parsed.splits[2].sym);
+                    let (o3, rest) =
+                        rest.split_at_mut(parsed.splits[4].sym - parsed.splits[3].sym);
+                    let (o4, rest) =
+                        rest.split_at_mut(parsed.splits[5].sym - parsed.splits[4].sym);
+                    let (o5, rest) =
+                        rest.split_at_mut(parsed.splits[6].sym - parsed.splits[5].sym);
+                    let (o6, rest) =
+                        rest.split_at_mut(parsed.splits[7].sym - parsed.splits[6].sym);
+                    let (o7, rest) =
+                        rest.split_at_mut(parsed.splits[8].sym - parsed.splits[7].sym);
+                    let (o8, rest) =
+                        rest.split_at_mut(parsed.splits[9].sym - parsed.splits[8].sym);
+                    let (o9, rest) =
+                        rest.split_at_mut(parsed.splits[10].sym - parsed.splits[9].sym);
+                    let (o10, rest) =
+                        rest.split_at_mut(parsed.splits[11].sym - parsed.splits[10].sym);
+                    let (o11, rest) =
+                        rest.split_at_mut(parsed.splits[12].sym - parsed.splits[11].sym);
+                    let (o12, rest) =
+                        rest.split_at_mut(parsed.splits[13].sym - parsed.splits[12].sym);
+                    let (o13, rest) =
+                        rest.split_at_mut(parsed.splits[14].sym - parsed.splits[13].sym);
+                    let (o14, o15) =
+                        rest.split_at_mut(parsed.splits[15].sym - parsed.splits[14].sym);
+                    let mut outs = [
+                        o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15,
+                    ];
+                    avx2::decode_16way_groups_avx2(
+                        parsed.stream,
+                        &lut,
+                        &parsed.splits,
+                        ranges,
+                        &mut outs,
+                    )
+                    .unwrap();
+                    assert_eq!(out16, data, "direct 16-way mismatch len={len}");
+                }
+            }
+        }
+
+        // Corrupted payload must return Err (never panic/OOB) on direct 8-way and 16-way kernels.
+        let len = 32 * 1024;
+        let data = gen_skewed(len);
+        let enc16 = encode_rans_recoil(&data, RecoilConfig::splits(16));
+        let hdr = parse_freq_header(&enc16).unwrap();
+        let lut = build_decode_lut(&hdr.info, &hdr.used[..hdr.n_syms]);
+        let info = inspect_recoil(&enc16, len).unwrap();
+        let payload_start = hdr.pos + 5 + info.split_table_bytes;
+        for off in [payload_start, (payload_start + enc16.len()) / 2, enc16.len() - 2] {
+            let mut bad = enc16.clone();
+            bad[off] ^= 0xFF;
+            let parsed = parse_recoil_table(&bad, hdr.pos + 1, 16, len).unwrap();
+
+            let mut out8 = vec![0u8; len];
+            let mut r8 = [(0usize, 0usize); 8];
+            for (i, slot) in r8.iter_mut().enumerate() {
+                *slot = (i * 2, (i + 1) * 2);
+            }
+            let rest = out8.as_mut_slice();
+            let (o0, rest) = rest.split_at_mut(parsed.splits[2].sym - parsed.splits[0].sym);
+            let (o1, rest) = rest.split_at_mut(parsed.splits[4].sym - parsed.splits[2].sym);
+            let (o2, rest) = rest.split_at_mut(parsed.splits[6].sym - parsed.splits[4].sym);
+            let (o3, rest) = rest.split_at_mut(parsed.splits[8].sym - parsed.splits[6].sym);
+            let (o4, rest) = rest.split_at_mut(parsed.splits[10].sym - parsed.splits[8].sym);
+            let (o5, rest) = rest.split_at_mut(parsed.splits[12].sym - parsed.splits[10].sym);
+            let (o6, o7) = rest.split_at_mut(parsed.splits[14].sym - parsed.splits[12].sym);
+            let mut outs8 = [o0, o1, o2, o3, o4, o5, o6, o7];
+            assert!(
+                avx2::decode_8way_groups_avx2(parsed.stream, &lut, &parsed.splits, r8, &mut outs8)
+                    .is_err(),
+                "direct 8-way accepted corrupted byte at {off}"
+            );
+
+            let mut out16 = vec![0u8; len];
+            let mut r16 = [(0usize, 0usize); 16];
+            for (i, slot) in r16.iter_mut().enumerate() {
+                *slot = (i, i + 1);
+            }
+            let rest = out16.as_mut_slice();
+            let (o0, rest) = rest.split_at_mut(parsed.splits[1].sym - parsed.splits[0].sym);
+            let (o1, rest) = rest.split_at_mut(parsed.splits[2].sym - parsed.splits[1].sym);
+            let (o2, rest) = rest.split_at_mut(parsed.splits[3].sym - parsed.splits[2].sym);
+            let (o3, rest) = rest.split_at_mut(parsed.splits[4].sym - parsed.splits[3].sym);
+            let (o4, rest) = rest.split_at_mut(parsed.splits[5].sym - parsed.splits[4].sym);
+            let (o5, rest) = rest.split_at_mut(parsed.splits[6].sym - parsed.splits[5].sym);
+            let (o6, rest) = rest.split_at_mut(parsed.splits[7].sym - parsed.splits[6].sym);
+            let (o7, rest) = rest.split_at_mut(parsed.splits[8].sym - parsed.splits[7].sym);
+            let (o8, rest) = rest.split_at_mut(parsed.splits[9].sym - parsed.splits[8].sym);
+            let (o9, rest) = rest.split_at_mut(parsed.splits[10].sym - parsed.splits[9].sym);
+            let (o10, rest) = rest.split_at_mut(parsed.splits[11].sym - parsed.splits[10].sym);
+            let (o11, rest) = rest.split_at_mut(parsed.splits[12].sym - parsed.splits[11].sym);
+            let (o12, rest) = rest.split_at_mut(parsed.splits[13].sym - parsed.splits[12].sym);
+            let (o13, rest) = rest.split_at_mut(parsed.splits[14].sym - parsed.splits[13].sym);
+            let (o14, o15) = rest.split_at_mut(parsed.splits[15].sym - parsed.splits[14].sym);
+            let mut outs16 = [
+                o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15,
+            ];
+            assert!(
+                avx2::decode_16way_groups_avx2(
+                    parsed.stream,
+                    &lut,
+                    &parsed.splits,
+                    r16,
+                    &mut outs16
+                )
+                .is_err(),
+                "direct 16-way accepted corrupted byte at {off}"
+            );
         }
     }
 }

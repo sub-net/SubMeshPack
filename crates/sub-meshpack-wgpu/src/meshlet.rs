@@ -394,10 +394,22 @@ pub fn cull_meshlet_with_config(desc: &GpuMeshletDesc, cfg: &FrustumCullConfig) 
                 let vy = cy - cfg.camera_pos[1];
                 let vz = cz - cfg.camera_pos[2];
                 let dist = (vx * vx + vy * vy + vz * vz).sqrt();
-                if dist > radius
-                    && (vx * axis[0] + vy * axis[1] + vz * axis[2]) >= cutoff * dist + radius
-                {
-                    return false;
+                if dist > radius && dist > 1e-30 {
+                    let dx = vx / dist;
+                    let dy = vy / dist;
+                    let dz = vz / dist;
+                    let sin_t = cutoff.max(0.0);
+                    let cos_alpha = dx * axis[0] + dy * axis[1] + dz * axis[2];
+                    if cos_alpha >= sin_t {
+                        let cx_p = dy * axis[2] - dz * axis[1];
+                        let cy_p = dz * axis[0] - dx * axis[2];
+                        let cz_p = dx * axis[1] - dy * axis[0];
+                        let sin_alpha = (cx_p * cx_p + cy_p * cy_p + cz_p * cz_p).sqrt();
+                        let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
+                        if (cos_alpha * cos_t - sin_alpha * sin_t) * dist >= radius {
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -1006,6 +1018,18 @@ mod tests {
         assert!(!cull_meshlet_with_config(
             &desc,
             &FrustumCullConfig::cone_only([0.0, 0.0, 10.0]).with_flip_winding(true)
+        ));
+
+        // Exact tight cone-sphere boundary: at (0, 0, -1.8), dist=1.8, cos(30°)*1.8 = 1.559 >= 1.0
+        // (strictly tighter than old linear slack 0.5*1.8 + 1.0 = 1.9 > 1.8) -> culled!
+        // At (0, 0, -1.1), cos(30°)*1.1 = 0.953 < 1.0 -> remains visible!
+        assert!(!cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::cone_only([0.0, 0.0, -1.8])
+        ));
+        assert!(cull_meshlet_with_config(
+            &desc,
+            &FrustumCullConfig::cone_only([0.0, 0.0, -1.1])
         ));
 
         // Orthographic along +Z (looking at back of +Z face): culled normally, visible when flipped.

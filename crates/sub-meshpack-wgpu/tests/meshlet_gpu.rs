@@ -501,6 +501,54 @@ fn gpu_meshlet_frustum_and_cone_culling() {
         cone_indirect.index_count, expected_cone_indices,
         "GPU backface cone cull index count should match CPU cull_meshlet_with_config"
     );
+
+    // 2b. Mid-range tight-cone check: camera at (0, 0, 2.0) inside the radius-5 outward sphere
+    //     where every triangle is genuinely backfacing and `R / dist` sits in the band where the
+    //     exact `cos(alpha + theta) * dist >= R` predicate culls strictly more meshlets than the
+    //     old linear slack `dot >= sin(theta) * dist + R`, matching CPU 1:1 on live GPU.
+    let tight_cone_cfg = FrustumCullConfig::cone_only([0.0, 0.0, 2.0]);
+    let mut enc2b = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("subsmp-meshlet-tight-cone-cull"),
+    });
+    pipeline
+        .dispatch_cull_and_decode(&device, &queue, &mut enc2b, &sphere_bufs, &tight_cone_cfg)
+        .expect("dispatch tight cone cull");
+    queue.submit(std::iter::once(enc2b.finish()));
+
+    let tight_indirect_bytes = readback_buffer(&device, &queue, &sphere_bufs.indirect_buf, 20);
+    let tight_indirect: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&tight_indirect_bytes);
+    let expected_tight_indices: u32 = sphere_pack
+        .meshlets
+        .iter()
+        .filter(|d| cull_meshlet_with_config(d, &tight_cone_cfg))
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    let old_linear_tight_indices: u32 = sphere_pack
+        .meshlets
+        .iter()
+        .filter(|d| {
+            let cutoff = d.normal_cone[3];
+            if cutoff >= 1.0 {
+                return true;
+            }
+            let vx = d.bound_sphere[0] - tight_cone_cfg.camera_pos[0];
+            let vy = d.bound_sphere[1] - tight_cone_cfg.camera_pos[1];
+            let vz = d.bound_sphere[2] - tight_cone_cfg.camera_pos[2];
+            let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+            !(dist > d.bound_sphere[3]
+                && (vx * d.normal_cone[0] + vy * d.normal_cone[1] + vz * d.normal_cone[2])
+                    >= cutoff * dist + d.bound_sphere[3])
+        })
+        .map(|d| d.triangle_count() * 3)
+        .sum();
+    assert_eq!(
+        tight_indirect.index_count, expected_tight_indices,
+        "GPU tight cone cull index count should match CPU cull_meshlet_with_config"
+    );
+    assert!(
+        expected_tight_indices < old_linear_tight_indices,
+        "exact cone cull ({expected_tight_indices} indices visible) should cull strictly more than old linear slack ({old_linear_tight_indices} indices visible)"
+    );
     assert!(
         cone_indirect.index_count > 0 && cone_indirect.index_count < sphere_pack.total_indices,
         "expected backface normal-cone culling to keep a strict subset of sphere meshlets: got {} of {}",
@@ -702,10 +750,13 @@ fn gpu_meshlet_frustum_and_cone_culling() {
     assert_eq!(sp_b.index_count, sphere_pack.total_indices);
 
     eprintln!(
-        "[cull] frustum_grid: {}/{} | cone_sphere: {}/{} | ortho_sphere: {}/{} | single-encoder A/B/C: {}/{}/{}",
+        "[cull] frustum_grid: {}/{} | cone_sphere: {}/{} | tight_cone_sphere: {} vs old_linear={} (/{}) | ortho_sphere: {}/{} | single-encoder A/B/C: {}/{}/{}",
         frustum_indirect.index_count,
         grid_pack.total_indices,
         cone_indirect.index_count,
+        sphere_pack.total_indices,
+        tight_indirect.index_count,
+        old_linear_tight_indices,
         sphere_pack.total_indices,
         ortho_indirect.index_count,
         sphere_pack.total_indices,
