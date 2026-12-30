@@ -67,6 +67,16 @@ fn write_primitive(
     }
     attr_json.push('}');
 
+    if prim.index_count == 0 {
+        if !prim.indices.is_empty() {
+            return Err("idx bytes");
+        }
+        return Ok(format!(
+            "{{\"attributes\":{attr_json},\"mode\":{}}}",
+            prim.mode
+        ));
+    }
+
     let idx_acc = push_indices(prim, bin, views, accessors)?;
     Ok(format!(
         "{{\"attributes\":{attr_json},\"indices\":{idx_acc},\"mode\":{}}}",
@@ -87,7 +97,10 @@ fn push_attr(
         4 => "VEC4",
         _ => return Err("ncomp"),
     };
-    let expect = attr.count as usize * attr.ncomp as usize * 4;
+    let expect = (attr.count as usize)
+        .checked_mul(attr.ncomp as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("attr bytes")?;
     if attr.bytes.len() != expect {
         return Err("attr bytes");
     }
@@ -112,11 +125,15 @@ fn push_indices(
     accessors: &mut Vec<Accessor>,
 ) -> Result<usize, &'static str> {
     let width = match prim.index_comp_type {
-        5123 => 2usize,
+        5121 => 1usize,
+        5123 => 2,
         5125 => 4,
         _ => return Err("ict"),
     };
-    if prim.indices.len() != prim.index_count as usize * width {
+    let expect = (prim.index_count as usize)
+        .checked_mul(width)
+        .ok_or("idx bytes")?;
+    if prim.indices.len() != expect {
         return Err("idx bytes");
     }
     let view = append_view(bin, &prim.indices, ELEMENT_ARRAY_BUFFER, views);
@@ -151,7 +168,8 @@ fn component_bounds(
     count: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
     let vals = f32s(bytes)?;
-    if vals.len() != ncomp * count {
+    let expect = ncomp.checked_mul(count).ok_or("bounds")?;
+    if vals.len() != expect {
         return Err("bounds");
     }
     let mut min = Vec::with_capacity(ncomp);
@@ -278,16 +296,16 @@ fn wrap_glb(json: &[u8], bin: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(json_chunk as u32).to_le_bytes());
     out.extend_from_slice(b"JSON");
     out.extend_from_slice(json);
-    out.extend(core::iter::repeat(b' ').take(json_pad));
+    out.extend(core::iter::repeat_n(b' ', json_pad));
     out.extend_from_slice(&(bin_chunk as u32).to_le_bytes());
     out.extend_from_slice(b"BIN\0");
     out.extend_from_slice(bin);
-    out.extend(core::iter::repeat(0u8).take(bin_pad));
+    out.extend(core::iter::repeat_n(0u8, bin_pad));
     out
 }
 
 fn pad4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
+    while buf.len() & 3 != 0 {
         buf.push(0);
     }
 }

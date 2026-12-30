@@ -4,16 +4,19 @@ use std::env;
 use std::fs;
 use std::hint::black_box;
 use std::io::{self, Write};
-use std::path::Path;
-use std::process::{self, Command};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_meshpack_core::{
-    compare_quant, decode, encode, pack_glb, parse_glb, unpack_glb, MAGIC, MODE_QUANT16, VERSION,
+    compare_quant, decode, encode, pack_glb, parse_glb, unpack_glb, GlbMesh, MAGIC, MODE_QUANT16,
+    VERSION,
 };
 
 const WARMUP: usize = 5;
 const ROUNDS: usize = 21;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -182,9 +185,26 @@ fn print_roundtrip(path: &str, report: &Roundtrip) {
     );
 }
 
+fn extract_mesh_bytes(mesh: &GlbMesh) -> Vec<u8> {
+    let cap: usize = mesh
+        .prims
+        .iter()
+        .map(|p| p.attrs.iter().map(|a| a.bytes.len()).sum::<usize>() + p.indices.len())
+        .sum();
+    let mut out = Vec::with_capacity(cap);
+    for prim in &mesh.prims {
+        for attr in &prim.attrs {
+            out.extend_from_slice(&attr.bytes);
+        }
+        out.extend_from_slice(&prim.indices);
+    }
+    out
+}
+
 fn measure_one(path: &str) -> Result<(), String> {
     let glb = fs::read(path).map_err(|e| e.to_string())?;
     let mesh = parse_glb(&glb).map_err(|e| e.to_string())?;
+    let extracted = extract_mesh_bytes(&mesh);
     let packed = encode(&mesh).map_err(|e| e.to_string())?;
     let decoded = decode(&packed).map_err(|e| e.to_string())?;
     let err = compare_quant(&mesh, &decoded).map_err(|e| e.to_string())?;
@@ -196,9 +216,14 @@ fn measure_one(path: &str) -> Result<(), String> {
         let b = fs::read(path).expect("read");
         black_box(b.len());
     });
-    let zstd = zstd_baseline(path);
+    let zstd_glb = zstd_baseline_bytes(&glb, "glb");
+    let zstd_mesh = zstd_baseline_bytes(&extracted, "mesh");
     println!("=== measure {path} ===");
     println!("raw_bytes {}", glb.len());
+    println!("mesh_bytes {}", mesh.mesh_bytes);
+    println!("extracted_mesh_bytes {}", extracted.len());
+    println!("image_bytes {}", mesh.image_bytes);
+    println!("other_view_bytes {}", mesh.other_view_bytes);
     println!("packed_bytes {}", packed.len());
     println!("decode_median_ms {decode_ms:.4}");
     println!("raw_read_median_ms {raw_read_ms:.4}");
@@ -206,19 +231,34 @@ fn measure_one(path: &str) -> Result<(), String> {
     println!("indices_ok {}", err.indices_ok);
     println!("max_pos_m {:.9}", err.max_pos_m);
     println!("max_attr_abs {:.9}", err.max_attr_abs);
-    match zstd {
-        Some((zbytes, zdec_ms)) => {
-            println!("zstd19_bytes {zbytes}");
-            println!("zstd19_decode_median_ms {zdec_ms:.4}");
-            println!("beats_raw_size {}", packed.len() < glb.len());
-            println!("beats_zstd19_size {}", packed.len() < zbytes);
-            println!("faster_than_zstd19_decode {}", decode_ms < zdec_ms);
-            println!("faster_than_raw_read {}", decode_ms < raw_read_ms);
+    println!("beats_raw_size {}", packed.len() < glb.len());
+    println!("beats_extracted_mesh_size {}", packed.len() < extracted.len());
+    println!("faster_than_raw_read {}", decode_ms < raw_read_ms);
+    match zstd_glb {
+        Some(z) => {
+            println!("zstd19_glb_bytes {}", z.bytes);
+            println!("zstd19_glb_decode_median_ms {:.4}", z.decode_median_ms);
+            println!("zstd19_glb_decode_timer {}", z.timer);
+            println!("beats_zstd19_glb_size {}", packed.len() < z.bytes);
+            println!(
+                "faster_than_zstd19_glb_decode {}",
+                decode_ms < z.decode_median_ms
+            );
         }
-        None => {
-            println!("zstd19 unavailable");
-            println!("beats_raw_size {}", packed.len() < glb.len());
+        None => println!("zstd19_glb unavailable"),
+    }
+    match zstd_mesh {
+        Some(z) => {
+            println!("zstd19_mesh_bytes {}", z.bytes);
+            println!("zstd19_mesh_decode_median_ms {:.4}", z.decode_median_ms);
+            println!("zstd19_mesh_decode_timer {}", z.timer);
+            println!("beats_zstd19_mesh_size {}", packed.len() < z.bytes);
+            println!(
+                "faster_than_zstd19_mesh_decode {}",
+                decode_ms < z.decode_median_ms
+            );
         }
+        None => println!("zstd19_mesh unavailable"),
     }
     if !err.counts_ok || !err.indices_ok {
         return Err(format!("measure failed counts/indices for {path}"));
@@ -226,39 +266,111 @@ fn measure_one(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn zstd_baseline(path: &str) -> Option<(usize, f64)> {
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("sub-meshpack-{}-{seq}-{tag}.{ext}", process::id()))
+}
+
+struct ZstdResult {
+    bytes: usize,
+    decode_median_ms: f64,
+    timer: &'static str,
+}
+
+fn zstd_baseline_bytes(data: &[u8], tag: &str) -> Option<ZstdResult> {
     let zstd = which_zstd()?;
-    let tmp = format!(
-        "/srv/rust-tmp/nfa/tmp/sub-meshpack-{}.zst",
-        Path::new(path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sample")
-    );
-    let status = Command::new(&zstd)
-        .args(["-19", "-q", "-f", "-o", &tmp, path])
-        .status()
+    let tmp = TempFileGuard(unique_temp_path(tag, "zst"));
+    let mut child = Command::new(&zstd)
+        .args(["-19", "-q", "-f", "-o"])
+        .arg(&tmp.0)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(data).ok()?;
+    }
+    let status = child.wait().ok()?;
     if !status.success() {
         return None;
     }
-    let zbytes = fs::metadata(&tmp).ok()?.len() as usize;
+    let zbytes = fs::metadata(&tmp.0).ok()?.len() as usize;
+    let (decode_median_ms, timer) = match time_zstd_python(&tmp.0) {
+        Some(ms) => (ms, "python3-zstandard-in-memory"),
+        None => (
+            time_zstd_cli(&zstd, &tmp.0)?,
+            "zstd-cli-decompress-with-spawn",
+        ),
+    };
+    Some(ZstdResult {
+        bytes: zbytes,
+        decode_median_ms,
+        timer,
+    })
+}
+
+fn time_zstd_python(zst_path: &Path) -> Option<f64> {
     let script = format!(
-        "import time,zstandard\ncomp=open({tmp:?},'rb').read()\nd=zstandard.ZstdDecompressor()\n[d.decompress(comp) for _ in range(8)]\nts=[]\nfor _ in range(31):\n t=time.perf_counter(); d.decompress(comp); ts.append((time.perf_counter()-t)*1000)\nts.sort(); print(ts[len(ts)//2])\n"
+        "import sys, time, zstandard\n\
+         comp = open(sys.argv[1], 'rb').read()\n\
+         d = zstandard.ZstdDecompressor()\n\
+         for _ in range({WARMUP}): d.decompress(comp)\n\
+         ts = []\n\
+         for _ in range({ROUNDS}):\n\
+             t = time.perf_counter(); d.decompress(comp); ts.append((time.perf_counter() - t) * 1000.0)\n\
+         ts.sort(); print(ts[len(ts) // 2])\n"
     );
     let out = Command::new("python3")
-        .args(["-c", &script])
+        .arg("-c")
+        .arg(&script)
+        .arg(zst_path)
         .output()
         .ok()?;
-    let _ = fs::remove_file(&tmp);
     if !out.status.success() {
-        return Some((zbytes, -1.0));
+        return None;
     }
-    let zdec = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(-1.0);
-    Some((zbytes, zdec))
+    let ms: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    if ms.is_finite() && ms >= 0.0 {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+fn time_zstd_cli(zstd: &str, zst_path: &Path) -> Option<f64> {
+    let ok = Command::new(zstd)
+        .args(["-dq", "-c"])
+        .arg(zst_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?
+        .success();
+    if !ok {
+        return None;
+    }
+    let ms = median_ms(|| {
+        let status = Command::new(zstd)
+            .args(["-dq", "-c"])
+            .arg(zst_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("zstd decompress");
+        assert!(status.success(), "zstd decompress failed");
+    });
+    Some(ms)
 }
 
 fn which_zstd() -> Option<String> {
@@ -287,4 +399,120 @@ fn median_ms(mut f: impl FnMut()) -> f64 {
     }
     ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ts[ROUNDS / 2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_meshpack_core::{AttrStream, PrimMesh};
+
+    fn make_triangle_glb() -> Vec<u8> {
+        let mut pos = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            pos.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut idx = Vec::new();
+        for i in [0u32, 1, 2] {
+            idx.extend_from_slice(&i.to_le_bytes());
+        }
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&pos);
+        bin.extend_from_slice(&idx);
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            bin.len(),
+            pos.len(),
+            pos.len(),
+            idx.len()
+        );
+        let mut js = json_str.into_bytes();
+        while js.len() % 4 != 0 {
+            js.push(b' ');
+        }
+        let total = 12 + 8 + js.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(js.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&js);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn extract_mesh_bytes_concatenates_attrs_and_indices() {
+        let mesh = GlbMesh {
+            file_bytes: 100,
+            json_bytes: 40,
+            bin_bytes: 60,
+            image_bytes: 20,
+            mesh_bytes: 10,
+            other_view_bytes: 30,
+            prims: vec![PrimMesh {
+                vertex_count: 1,
+                index_count: 2,
+                index_comp_type: 5123,
+                mode: 4,
+                attrs: vec![
+                    AttrStream {
+                        name: "POSITION".into(),
+                        ncomp: 3,
+                        count: 1,
+                        bytes: vec![1, 2, 3, 4],
+                    },
+                    AttrStream {
+                        name: "TEXCOORD_0".into(),
+                        ncomp: 2,
+                        count: 1,
+                        bytes: vec![5, 6],
+                    },
+                ],
+                indices: vec![7, 8, 9, 10],
+            }],
+        };
+        assert_eq!(extract_mesh_bytes(&mesh), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn temp_path_uses_env_temp_dir_and_cleans_up() {
+        let p1 = unique_temp_path("a", "zst");
+        let p2 = unique_temp_path("a", "zst");
+        assert!(p1.starts_with(env::temp_dir()));
+        assert_ne!(p1, p2);
+        let name = p1.file_name().unwrap().to_str().unwrap();
+        assert!(name.contains(&process::id().to_string()));
+        {
+            let guard = TempFileGuard(p1.clone());
+            fs::write(&guard.0, b"test").unwrap();
+            assert!(guard.0.exists());
+        }
+        assert!(!p1.exists());
+    }
+
+    #[test]
+    fn roundtrip_and_zstd_baseline_work_on_synthetic_glb() {
+        let glb = make_triangle_glb();
+        let tmp = TempFileGuard(unique_temp_path("tri", "glb"));
+        fs::write(&tmp.0, &glb).unwrap();
+        let report = roundtrip(tmp.0.to_str().unwrap()).unwrap();
+        assert!(report.counts_ok);
+        assert!(report.indices_ok);
+        assert!(report.glb_ok);
+        assert!(report.max_pos_m < 1e-4);
+
+        if which_zstd().is_some() {
+            let mesh = parse_glb(&glb).unwrap();
+            let extracted = extract_mesh_bytes(&mesh);
+            let res = zstd_baseline_bytes(&extracted, "test").unwrap();
+            assert!(res.bytes > 0);
+            assert!(res.decode_median_ms >= 0.0);
+        }
+    }
 }

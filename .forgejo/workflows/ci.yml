@@ -28,7 +28,12 @@ jobs:
             cargo check --locked -p sub-meshpack-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-meshpack-wasm --target wasm32-unknown-unknown
           fi
-      - name: C99 smoke
+      - name: cargo test --locked --workspace
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo test --locked --workspace --no-fail-fast
+      - name: CLI and C99 smoke
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -73,7 +78,9 @@ jobs:
           open(sys.argv[1], "wb").write(out)
           PY
           "${target_dir}/debug/sub-meshpack" pack "${work}/tri.glb" "${work}/tri.smp"
+          "${target_dir}/debug/sub-meshpack" info "${work}/tri.smp"
           "${target_dir}/debug/sub-meshpack" unpack "${work}/tri.smp" "${work}/tri.out.glb"
+          "${target_dir}/debug/sub-meshpack" verify "${work}/tri.glb"
           cc -std=c99 -Wall -Wextra -Werror -pedantic \
             packaging/smoke_c_ffi.c \
             -Icrates/sub-meshpack-ffi/include \

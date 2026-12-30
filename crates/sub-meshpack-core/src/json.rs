@@ -3,6 +3,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+const MAX_DEPTH: usize = 64;
+
 #[derive(Clone, Debug)]
 pub enum Json {
     Null,
@@ -30,7 +32,9 @@ impl Json {
 
     pub fn as_usize(&self) -> Option<usize> {
         match self {
-            Json::Num(n) if *n >= 0.0 && *n <= (usize::MAX as f64) => Some(*n as usize),
+            Json::Num(n) if n.is_finite() && *n >= 0.0 && *n <= (usize::MAX as f64) => {
+                Some(*n as usize)
+            }
             _ => None,
         }
     }
@@ -48,7 +52,11 @@ impl Json {
 }
 
 pub fn parse_json(bytes: &[u8]) -> Result<Json, &'static str> {
-    let mut p = Parser { b: bytes, i: 0 };
+    let mut p = Parser {
+        b: bytes,
+        i: 0,
+        depth: 0,
+    };
     p.skip_ws();
     let v = p.value()?;
     p.skip_ws();
@@ -61,6 +69,7 @@ pub fn parse_json(bytes: &[u8]) -> Result<Json, &'static str> {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -95,7 +104,7 @@ impl<'a> Parser<'a> {
     }
 
     fn lit(&mut self, s: &[u8], v: Json) -> Result<Json, &'static str> {
-        if self.b.get(self.i..self.i + s.len()) == Some(s) {
+        if self.b.get(self.i..self.i.saturating_add(s.len())) == Some(s) {
             self.i += s.len();
             Ok(v)
         } else {
@@ -103,16 +112,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn read_hex4(&mut self) -> Result<u16, &'static str> {
+        let mut n = 0u16;
+        for _ in 0..4 {
+            let h = self.bump()?;
+            n = (n << 4)
+                | match h {
+                    b'0'..=b'9' => (h - b'0') as u16,
+                    b'a'..=b'f' => (h - b'a' + 10) as u16,
+                    b'A'..=b'F' => (h - b'A' + 10) as u16,
+                    _ => return Err("bad hex"),
+                };
+        }
+        Ok(n)
+    }
+
     fn string(&mut self) -> Result<String, &'static str> {
         if self.bump()? != b'"' {
             return Err("string");
         }
         let mut out = String::new();
+        let mut seg_start = self.i;
         loop {
             let c = self.bump()?;
             match c {
-                b'"' => return Ok(out),
+                b'"' => {
+                    let seg =
+                        core::str::from_utf8(&self.b[seg_start..self.i - 1]).map_err(|_| "utf8")?;
+                    out.push_str(seg);
+                    return Ok(out);
+                }
                 b'\\' => {
+                    let seg =
+                        core::str::from_utf8(&self.b[seg_start..self.i - 1]).map_err(|_| "utf8")?;
+                    out.push_str(seg);
                     let e = self.bump()?;
                     match e {
                         b'"' | b'\\' | b'/' => out.push(e as char),
@@ -122,23 +155,31 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let mut n = 0u32;
-                            for _ in 0..4 {
-                                let h = self.bump()?;
-                                n = (n << 4)
-                                    | match h {
-                                        b'0'..=b'9' => (h - b'0') as u32,
-                                        b'a'..=b'f' => (h - b'a' + 10) as u32,
-                                        b'A'..=b'F' => (h - b'A' + 10) as u32,
-                                        _ => return Err("bad hex"),
-                                    };
-                            }
-                            out.push(char::from_u32(n).ok_or("bad unicode")?);
+                            let u1 = self.read_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                                if self.bump()? != b'\\' || self.bump()? != b'u' {
+                                    return Err("bad surrogate");
+                                }
+                                let u2 = self.read_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return Err("bad surrogate");
+                                }
+                                let cp = 0x10000
+                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                char::from_u32(cp).ok_or("bad unicode")?
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return Err("bad surrogate");
+                            } else {
+                                char::from_u32(u1 as u32).ok_or("bad unicode")?
+                            };
+                            out.push(ch);
                         }
                         _ => return Err("bad escape"),
                     }
+                    seg_start = self.i;
                 }
-                _ => out.push(c as char),
+                0..=0x1f => return Err("control char"),
+                _ => {}
             }
         }
     }
@@ -187,6 +228,16 @@ impl<'a> Parser<'a> {
     }
 
     fn array(&mut self) -> Result<Json, &'static str> {
+        if self.depth >= MAX_DEPTH {
+            return Err("json depth");
+        }
+        self.depth += 1;
+        let res = self.array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn array_inner(&mut self) -> Result<Json, &'static str> {
         self.bump()?;
         let mut items = Vec::new();
         self.skip_ws();
@@ -206,6 +257,16 @@ impl<'a> Parser<'a> {
     }
 
     fn object(&mut self) -> Result<Json, &'static str> {
+        if self.depth >= MAX_DEPTH {
+            return Err("json depth");
+        }
+        self.depth += 1;
+        let res = self.object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn object_inner(&mut self) -> Result<Json, &'static str> {
         self.bump()?;
         let mut pairs = Vec::new();
         self.skip_ws();

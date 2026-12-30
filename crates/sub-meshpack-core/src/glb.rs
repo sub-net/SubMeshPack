@@ -16,6 +16,7 @@ pub struct AttrStream {
 pub struct PrimMesh {
     pub vertex_count: u32,
     pub index_count: u32,
+    /// glTF index accessor componentType (`5121` u8, `5123` u16, `5125` u32), or `0` for non-indexed primitives.
     pub index_comp_type: u32,
     /// glTF primitive mode. `4` is TRIANGLES.
     pub mode: u32,
@@ -49,20 +50,21 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
     let mut off = 12usize;
     let mut json_chunk: Option<&[u8]> = None;
     let mut bin_chunk: Option<&[u8]> = None;
-    while off + 8 <= length {
+    while length.saturating_sub(off) >= 8 {
         let clen = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
         let ctype = &data[off + 4..off + 8];
         off += 8;
-        if off + clen > length {
+        let end = off.checked_add(clen).ok_or("chunk overrun")?;
+        if end > length {
             return Err("chunk overrun");
         }
-        let payload = &data[off..off + clen];
+        let payload = &data[off..end];
         if ctype == b"JSON" {
             json_chunk = Some(payload);
         } else if ctype == b"BIN\0" {
             bin_chunk = Some(payload);
         }
-        off += clen;
+        off = end;
     }
     let json_bytes = json_chunk.ok_or("no json")?;
     let bin = bin_chunk.ok_or("no bin")?;
@@ -84,11 +86,13 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
         for im in images {
             if let Some(bv) = im.get("bufferView").and_then(Json::as_usize) {
                 image_views.push(bv);
-                image_bytes += buffer_views
-                    .get(bv)
-                    .and_then(|v| v.get("byteLength"))
-                    .and_then(Json::as_usize)
-                    .unwrap_or(0);
+                image_bytes = image_bytes.saturating_add(
+                    buffer_views
+                        .get(bv)
+                        .and_then(|v| v.get("byteLength"))
+                        .and_then(Json::as_usize)
+                        .unwrap_or(0),
+                );
             }
         }
     }
@@ -107,15 +111,18 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
                 _ => return Err("attributes obj"),
             };
             let mut attrs = Vec::new();
-            let mut vertex_count = 0u32;
+            let mut vertex_count: Option<u32> = None;
             for (name, idx) in pairs {
                 let acc_i = idx.as_usize().ok_or("attr index")?;
-                let (bytes, count, ncomp, view) =
+                let (bytes, count, ncomp, ctype, view) =
                     read_accessor(accessors, buffer_views, bin, acc_i)?;
-                if vertex_count == 0 {
-                    vertex_count = count;
-                } else if vertex_count != count {
-                    return Err("attr count mismatch");
+                if ctype != 5126 {
+                    return Err("attr ctype");
+                }
+                match vertex_count {
+                    None => vertex_count = Some(count),
+                    Some(vc) if vc != count => return Err("attr count mismatch"),
+                    _ => {}
                 }
                 if !mesh_views.contains(&view) {
                     mesh_views.push(view);
@@ -127,23 +134,27 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
                     bytes,
                 });
             }
-            let idx_i = prim
-                .get("indices")
-                .and_then(Json::as_usize)
-                .ok_or("indices")?;
-            let (indices, index_count, ncomp, view) =
-                read_accessor(accessors, buffer_views, bin, idx_i)?;
-            if ncomp != 1 {
-                return Err("index ncomp");
-            }
-            if !mesh_views.contains(&view) {
-                mesh_views.push(view);
-            }
-            let acc = &accessors[idx_i];
-            let index_comp_type = acc
-                .get("componentType")
-                .and_then(Json::as_u32)
-                .ok_or("ict")?;
+            let vertex_count = vertex_count.ok_or("no attrs")?;
+
+            let (indices, index_count, index_comp_type) = match prim.get("indices") {
+                Some(idx_val) => {
+                    let idx_i = idx_val.as_usize().ok_or("indices")?;
+                    let (indices, index_count, ncomp, ctype, view) =
+                        read_accessor(accessors, buffer_views, bin, idx_i)?;
+                    if ncomp != 1 {
+                        return Err("index ncomp");
+                    }
+                    if !matches!(ctype, 5121 | 5123 | 5125) {
+                        return Err("ict");
+                    }
+                    if !mesh_views.contains(&view) {
+                        mesh_views.push(view);
+                    }
+                    (indices, index_count, ctype)
+                }
+                None => (Vec::new(), 0, 0),
+            };
+
             let mode = prim.get("mode").and_then(Json::as_u32).unwrap_or(4);
             if mode > 6 {
                 return Err("mode");
@@ -161,18 +172,21 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
 
     let mut mesh_bytes = 0usize;
     for &v in &mesh_views {
-        mesh_bytes += buffer_views
-            .get(v)
-            .and_then(|bv| bv.get("byteLength"))
-            .and_then(Json::as_usize)
-            .unwrap_or(0);
+        mesh_bytes = mesh_bytes.saturating_add(
+            buffer_views
+                .get(v)
+                .and_then(|bv| bv.get("byteLength"))
+                .and_then(Json::as_usize)
+                .unwrap_or(0),
+        );
     }
     let mut other_view_bytes = 0usize;
     for (i, bv) in buffer_views.iter().enumerate() {
         if mesh_views.contains(&i) || image_views.contains(&i) {
             continue;
         }
-        other_view_bytes += bv.get("byteLength").and_then(Json::as_usize).unwrap_or(0);
+        other_view_bytes = other_view_bytes
+            .saturating_add(bv.get("byteLength").and_then(Json::as_usize).unwrap_or(0));
     }
 
     Ok(GlbMesh {
@@ -199,7 +213,7 @@ fn read_accessor(
     views: &[Json],
     bin: &[u8],
     acc_i: usize,
-) -> Result<(Vec<u8>, u32, u8, usize), &'static str> {
+) -> Result<(Vec<u8>, u32, u8, u32, usize), &'static str> {
     let acc = accessors.get(acc_i).ok_or("accessor")?;
     if acc.get("sparse").is_some() {
         return Err("sparse");
@@ -228,28 +242,41 @@ fn read_accessor(
         5125 | 5126 => 4,
         _ => return Err("ctype"),
     };
-    let packed = csize * ncomp as usize;
+    let packed = csize.checked_mul(ncomp as usize).ok_or("acc range")?;
     let stride = view
         .get("byteStride")
         .and_then(Json::as_usize)
         .unwrap_or(packed);
+    if stride < packed {
+        return Err("stride");
+    }
     let view_off = view.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
     let acc_off = acc.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
-    let start = view_off + acc_off;
-    let mut out = Vec::with_capacity(count as usize * packed);
-    for i in 0..count as usize {
-        let a = start + i * stride;
-        let b = a + packed;
-        if b > bin.len() {
+    let start = view_off.checked_add(acc_off).ok_or("acc range")?;
+    let count_u = count as usize;
+    let total_bytes = count_u.checked_mul(packed).ok_or("acc range")?;
+    if count_u > 0 {
+        let last_end = (count_u - 1)
+            .checked_mul(stride)
+            .and_then(|v| start.checked_add(v))
+            .and_then(|v| v.checked_add(packed))
+            .ok_or("acc range")?;
+        if last_end > bin.len() {
             return Err("acc range");
         }
-        out.extend_from_slice(&bin[a..b]);
+    } else if start > bin.len() {
+        return Err("acc range");
     }
-    Ok((out, count, ncomp, view_i))
+    let mut out = Vec::with_capacity(total_bytes);
+    for i in 0..count_u {
+        let a = start + i * stride;
+        out.extend_from_slice(&bin[a..a + packed]);
+    }
+    Ok((out, count, ncomp, ctype, view_i))
 }
 
 pub fn f32s(bytes: &[u8]) -> Result<Vec<f32>, &'static str> {
-    if bytes.len() % 4 != 0 {
+    if bytes.len() & 3 != 0 {
         return Err("f32 align");
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
@@ -262,7 +289,7 @@ pub fn f32s(bytes: &[u8]) -> Result<Vec<f32>, &'static str> {
 pub fn u32s_from_indices(bytes: &[u8], comp_type: u32) -> Result<Vec<u32>, &'static str> {
     match comp_type {
         5125 => {
-            if bytes.len() % 4 != 0 {
+            if bytes.len() & 3 != 0 {
                 return Err("u32 idx");
             }
             Ok(bytes
@@ -271,7 +298,7 @@ pub fn u32s_from_indices(bytes: &[u8], comp_type: u32) -> Result<Vec<u32>, &'sta
                 .collect())
         }
         5123 => {
-            if bytes.len() % 2 != 0 {
+            if bytes.len() & 1 != 0 {
                 return Err("u16 idx");
             }
             Ok(bytes
@@ -279,6 +306,8 @@ pub fn u32s_from_indices(bytes: &[u8], comp_type: u32) -> Result<Vec<u32>, &'sta
                 .map(|c| u16::from_le_bytes(c.try_into().unwrap()) as u32)
                 .collect())
         }
+        5121 => Ok(bytes.iter().map(|&b| b as u32).collect()),
+        0 if bytes.is_empty() => Ok(Vec::new()),
         _ => Err("idx type"),
     }
 }
