@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.partial
+*.smp
+*.smd
+*.zst
+*.glb

@@ -1,0 +1,17 @@
+[package]
+name = "sub-meshpack-cli"
+description = "Command-line pack, unpack, info, verify, and measure tool for SubMeshPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "sub-meshpack"
+path = "src/main.rs"
+
+[dependencies]
+sub-meshpack-core = { path = "../sub-meshpack-core" }

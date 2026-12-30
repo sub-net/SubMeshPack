@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-meshpack-core",
+    "crates/sub-meshpack-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubMeshPack"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubMeshPack contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
