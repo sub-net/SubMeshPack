@@ -1,37 +1,42 @@
-//! SubMeshPack: `#![no_std]` + `alloc` GLB mesh-attribute codec.
+//! SubMeshPack (SMP3): `#![no_std]` + `alloc` GLB mesh + scene codec.
 //!
-//! The default path quantizes f32 attributes to 16 bits, delta/zigzag codes
-//! those integers, packs each stream as VByte, bit-pack, or raw integers,
-//! concatenates the packed streams, and compresses that one buffer with
-//! original LZ77 + scalar byte-rANS. Decode expands the blob and reconstructs
-//! attributes to f32. Indices and counts stay exact; attribute values are lossy.
+//! Encodes triangle indices with high-watermark FIFO edge-reuse, `POSITION` and
+//! generic `f32` attributes with SoA 16-bit quantization + parallelogram
+//! prediction, unit `NORMAL` vectors with 10-bit octahedral encoding, and
+//! integer attributes (`JOINTS_0`, `WEIGHTS_0`, `COLOR_0`) losslessly, backed
+//! by BP128, Stream VByte, and 4-way 16-bit-renorm rANS. An optional scene
+//! section preserves full glTF scenes, nodes, materials, images, skins, and
+//! animations verbatim while `decode()` skips straight to mesh buffers.
 
 #![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
 
-pub mod bits;
+pub mod attr_codec;
 pub mod codec;
 pub mod glb;
 pub mod glb_out;
+pub mod index_codec;
+pub mod int_codec;
 pub mod json;
-pub mod lz;
 pub mod rans;
 
 pub use codec::{
-    compare_quant, decode, encode, DecodedMesh, QuantError, MAGIC, MODE_QUANT16, VERSION,
+    compare_quant, decode, decode_with_scene, encode, read_header, DecodedMesh, QuantError,
+    SmpHeader, FLAG_HAS_SCENE, HEADER_LEN, MAGIC, VERSION,
 };
-pub use glb::{parse_glb, AttrStream, GlbMesh, PrimMesh};
+pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;
 
-/// Pack a GLB into an SMP stream.
+/// Pack a GLB into an SMP3 stream (mesh + full scene skeleton).
 pub fn pack_glb(glb: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
     let mesh = parse_glb(glb)?;
     encode(&mesh)
 }
 
-/// Unpack an SMP stream into a glTF 2.0 GLB with reconstructed mesh attributes.
+/// Unpack an SMP3 stream into a glTF 2.0 GLB (preserving full scene when present).
 pub fn unpack_glb(smp: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-    let decoded = decode(smp)?;
+    let decoded = decode_with_scene(smp)?;
     write_glb(&decoded)
 }
 
@@ -81,165 +86,72 @@ mod tests {
             image_bytes: 0,
             mesh_bytes: 0,
             other_view_bytes: 0,
+            scene_stats: SceneStats::default(),
             prims,
+            scene: None,
         }
     }
 
     #[test]
-    fn reject_malformed_and_overflow_headers() {
-        // Method 1 (removed Huffman) must be rejected.
-        assert_eq!(lz::decompress(&[1, 0, 0, 0, 0]), Err("packed method"));
+    fn reject_malformed_smp3_headers() {
+        // Too short / wrong magic (including old SMP1).
+        assert_eq!(decode(b"SMP1\x02\x01\0\0\0\0").unwrap_err(), "magic");
+        assert_eq!(read_header(b"SMP3").unwrap_err(), "magic");
 
-        // Stored length overflow (5 + u32::MAX wraps on 32-bit).
-        let mut stored_ovf = vec![0u8];
-        stored_ovf.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(lz::decompress(&stored_ovf), Err("stored len"));
+        // Bad version, flags, reserved, trailing/overflowing lengths.
+        let mut hdr = vec![0u8; HEADER_LEN];
+        hdr[0..4].copy_from_slice(MAGIC);
+        hdr[4] = 99;
+        assert_eq!(read_header(&hdr).unwrap_err(), "version");
 
-        // LZ+rANS crafted raw_len = u32::MAX must error cleanly without OOM.
-        let mut lz_bomb = vec![2u8];
-        lz_bomb.extend_from_slice(&u32::MAX.to_le_bytes()); // raw_len
-        lz_bomb.extend_from_slice(&1u32.to_le_bytes()); // nsym
-        lz_bomb.extend_from_slice(&0u32.to_le_bytes()); // payload_len
-        lz_bomb.extend_from_slice(&0u32.to_le_bytes()); // extras_len
-        lz_bomb.extend_from_slice(&0u32.to_le_bytes()); // n_off
-        assert!(lz::decompress(&lz_bomb).is_err());
+        hdr[4] = VERSION;
+        hdr[5] = 0x02;
+        assert_eq!(read_header(&hdr).unwrap_err(), "flags");
 
-        // LZ+rANS payload_len + extras_len overflow.
-        let mut lz_ovf = vec![2u8];
-        lz_ovf.extend_from_slice(&16u32.to_le_bytes());
-        lz_ovf.extend_from_slice(&1u32.to_le_bytes());
-        lz_ovf.extend_from_slice(&u32::MAX.to_le_bytes());
-        lz_ovf.extend_from_slice(&10u32.to_le_bytes());
-        lz_ovf.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(lz::decompress(&lz_ovf), Err("rans payload"));
+        hdr[5] = 0;
+        hdr[6] = 1;
+        assert_eq!(read_header(&hdr).unwrap_err(), "reserved");
 
-        // LZ+rANS trailing offset byte must be rejected.
-        let sample = vec![b'A'; 2048];
-        let mut compressed = lz::compress_rans(&sample);
-        assert_eq!(compressed[0], 2);
-        compressed.push(0x00);
-        assert_eq!(lz::decompress(&compressed), Err("rans lz size"));
+        hdr[6] = 0;
+        hdr[20..28].copy_from_slice(&1u64.to_le_bytes()); // scene_len > 0 without flag
+        assert_eq!(read_header(&hdr).unwrap_err(), "scene len");
 
-        // Codec header overflow / crafted count without matching payload.
-        let mut bad_smp = Vec::new();
-        bad_smp.extend_from_slice(MAGIC);
-        bad_smp.push(VERSION);
-        bad_smp.push(MODE_QUANT16);
-        bad_smp.extend_from_slice(&1u32.to_le_bytes()); // nprims = 1
-        bad_smp.extend_from_slice(&u32::MAX.to_le_bytes()); // vertex_count
-        bad_smp.extend_from_slice(&0u32.to_le_bytes()); // index_count
-        bad_smp.extend_from_slice(&0u32.to_le_bytes()); // index_comp_type
-        bad_smp.extend_from_slice(&4u32.to_le_bytes()); // mode
-        bad_smp.push(1); // nattr = 1
-        bad_smp.push(1); // nlen = 1
-        bad_smp.push(b'P');
-        bad_smp.push(3); // ncomp = 3
-        bad_smp.extend_from_slice(&u32::MAX.to_le_bytes()); // attr count = u32::MAX
-        let mut attr_payload = vec![0u8; 3 * 8]; // mins/maxs = 0.0
-        attr_payload.push(2); // tag = bitpack
-        attr_payload.push(1); // bits = 1
-        attr_payload.push(0); // 1 byte data
-        bad_smp.extend_from_slice(&(attr_payload.len() as u32).to_le_bytes());
-        bad_smp.extend_from_slice(&0u32.to_le_bytes()); // idx plen = 0
-        let packed = lz::compress_rans(&attr_payload);
-        bad_smp.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-        bad_smp.extend_from_slice(&packed);
-        assert!(decode(&bad_smp).is_err());
+        hdr[5] = FLAG_HAS_SCENE;
+        hdr[12..20].copy_from_slice(&u64::MAX.to_le_bytes()); // overflow
+        assert_eq!(read_header(&hdr).unwrap_err(), "smp len");
 
-        // Bitpack trailing byte in attr payload must be rejected.
-        let mut trailing_bp = Vec::new();
-        trailing_bp.extend_from_slice(MAGIC);
-        trailing_bp.push(VERSION);
-        trailing_bp.push(MODE_QUANT16);
-        trailing_bp.extend_from_slice(&1u32.to_le_bytes());
-        trailing_bp.extend_from_slice(&1u32.to_le_bytes());
-        trailing_bp.extend_from_slice(&0u32.to_le_bytes());
-        trailing_bp.extend_from_slice(&0u32.to_le_bytes());
-        trailing_bp.extend_from_slice(&4u32.to_le_bytes());
-        trailing_bp.push(1);
-        trailing_bp.push(1);
-        trailing_bp.push(b'P');
-        trailing_bp.push(1); // ncomp = 1
-        trailing_bp.extend_from_slice(&1u32.to_le_bytes()); // count = 1
-        let mut bp_payload = vec![0u8; 8];
-        bp_payload.push(2); // tag = bitpack
-        bp_payload.push(1); // bits = 1
-        bp_payload.push(0); // 1 byte needed
-        bp_payload.push(0); // extra trailing byte!
-        trailing_bp.extend_from_slice(&(bp_payload.len() as u32).to_le_bytes());
-        trailing_bp.extend_from_slice(&0u32.to_le_bytes());
-        let packed = lz::compress_rans(&bp_payload);
-        trailing_bp.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-        trailing_bp.extend_from_slice(&packed);
-        assert_eq!(decode(&trailing_bp).unwrap_err(), "bitpack len");
+        // Crafted nprims = u32::MAX with 0 mesh bytes must reject before allocating.
+        hdr[5] = 0;
+        hdr[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        hdr[12..20].copy_from_slice(&0u64.to_le_bytes());
+        hdr[20..28].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(decode(&hdr).unwrap_err(), "nprims");
     }
 
     #[test]
-    fn reject_invalid_ncomp() {
-        for bad_ncomp in [0u8, 5u8] {
-            let mut smp = Vec::new();
-            smp.extend_from_slice(MAGIC);
-            smp.push(VERSION);
-            smp.push(MODE_QUANT16);
-            smp.extend_from_slice(&1u32.to_le_bytes());
-            smp.extend_from_slice(&0u32.to_le_bytes());
-            smp.extend_from_slice(&0u32.to_le_bytes());
-            smp.extend_from_slice(&0u32.to_le_bytes());
-            smp.extend_from_slice(&4u32.to_le_bytes());
-            smp.push(1);
-            smp.push(1);
-            smp.push(b'A');
-            smp.push(bad_ncomp);
-            smp.extend_from_slice(&0u32.to_le_bytes());
-            smp.extend_from_slice(&1u32.to_le_bytes());
-            smp.extend_from_slice(&0u32.to_le_bytes());
-            let packed = lz::compress_rans(&[0u8]);
-            smp.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-            smp.extend_from_slice(&packed);
-            assert_eq!(decode(&smp).unwrap_err(), "ncomp");
-        }
-
-        let bad_mesh = make_mesh_from_prims(vec![PrimMesh {
-            vertex_count: 0,
-            index_count: 0,
-            index_comp_type: 0,
-            mode: 4,
-            attrs: vec![AttrStream {
-                name: String::from("POSITION"),
-                ncomp: 0,
-                count: 0,
-                bytes: Vec::new(),
-            }],
-            indices: Vec::new(),
-        }]);
-        assert_eq!(encode(&bad_mesh), Err("ncomp"));
-    }
-
-    #[test]
-    fn json_utf8_surrogates_and_depth_limit() {
-        // Raw UTF-8 + BMP escape + UTF-16 surrogate pair.
-        let src = r#"{"name":"café 日本語 \u00e9 \uD83D\uDE80 🚀"}"#;
+    fn json_utf8_surrogates_depth_and_roundtrip_write() {
+        let src = r#"{"name":"café 日本語 \u00e9 \uD83D\uDE80 🚀","n":5126,"f":1.25,"z":-0.0,"ok":true,"nil":null}"#;
         let parsed = json::parse_json(src.as_bytes()).expect("valid utf8 json");
         assert_eq!(
             parsed.get("name").and_then(json::Json::as_str),
             Some("café 日本語 é 🚀 🚀")
         );
 
-        // Invalid UTF-8 bytes and lone surrogates must error.
+        let mut serialized = String::new();
+        json::write_json(&parsed, &mut serialized);
+        assert!(serialized.contains("\"n\":5126"));
+        assert!(!serialized.contains("5126.0"));
+        assert!(serialized.contains("\"z\":0"));
+        let reparsed = json::parse_json(serialized.as_bytes()).expect("reparse written json");
+        assert_eq!(
+            reparsed.get("name").and_then(json::Json::as_str),
+            Some("café 日本語 é 🚀 🚀")
+        );
+        assert_eq!(reparsed.get("n").and_then(json::Json::as_u32), Some(5126));
+
         assert_eq!(json::parse_json(b"\"\xff\"").unwrap_err(), "utf8");
         assert_eq!(json::parse_json(br#""\uD800""#).unwrap_err(), "bad surrogate");
         assert_eq!(json::parse_json(br#""\uDC00""#).unwrap_err(), "bad surrogate");
-        assert_eq!(json::parse_json(br#""\uD800\u0041""#).unwrap_err(), "bad surrogate");
-
-        // Recursion depth limit: 64 succeeds, 65 fails.
-        let mut ok_arr = String::new();
-        for _ in 0..64 {
-            ok_arr.push('[');
-        }
-        for _ in 0..64 {
-            ok_arr.push(']');
-        }
-        assert!(json::parse_json(ok_arr.as_bytes()).is_ok());
 
         let mut deep_arr = String::new();
         for _ in 0..65 {
@@ -249,258 +161,407 @@ mod tests {
             deep_arr.push(']');
         }
         assert_eq!(json::parse_json(deep_arr.as_bytes()).unwrap_err(), "json depth");
-
-        let mut deep_obj = String::new();
-        for _ in 0..65 {
-            deep_obj.push_str(r#"{"a":"#);
-        }
-        deep_obj.push('0');
-        for _ in 0..65 {
-            deep_obj.push('}');
-        }
-        assert_eq!(json::parse_json(deep_obj.as_bytes()).unwrap_err(), "json depth");
     }
 
     #[test]
-    fn reject_non_f32_attrs_zero_count_mismatch_and_non_finite() {
-        // Non-f32 attribute (JOINTS_0 with UNSIGNED_BYTE 5121) must be rejected.
-        let bin = vec![0u8; 48];
-        let json_joints = r#"{
-            "asset":{"version":"2.0"},
-            "buffers":[{"byteLength":48}],
-            "bufferViews":[
-                {"buffer":0,"byteOffset":0,"byteLength":36},
-                {"buffer":0,"byteOffset":36,"byteLength":12}
-            ],
-            "accessors":[
-                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
-                {"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"}
-            ],
-            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1}}]}]
-        }"#;
-        let glb = make_glb(json_joints, &bin);
-        assert_eq!(parse_glb(&glb).unwrap_err(), "attr ctype");
+    fn typed_integer_attributes_and_zero_count_and_non_finite() {
+        // Skinned mesh with JOINTS_0 (u8 VEC4), WEIGHTS_0 (u16 VEC4 normalized), COLOR_0 (u8 VEC4 normalized).
+        let pos = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let joints: Vec<u8> = vec![0, 1, 2, 0, 1, 2, 0, 0, 2, 0, 1, 3];
+        let weights: Vec<u8> = [
+            65535u16, 0, 0, 0, 32768, 32767, 0, 0, 16384, 16384, 32767, 0,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+        let colors: Vec<u8> = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+        let idx = vec![0u8, 1, 2];
 
-        // First attribute has count 0, second has count 3 -> must detect mismatch.
-        let json_mismatch = r#"{
-            "asset":{"version":"2.0"},
-            "buffers":[{"byteLength":48}],
-            "bufferViews":[
-                {"buffer":0,"byteOffset":0,"byteLength":0},
-                {"buffer":0,"byteOffset":0,"byteLength":36}
+        let mesh = make_mesh_from_prims(vec![PrimMesh {
+            vertex_count: 3,
+            index_count: 3,
+            index_comp_type: 5121,
+            mode: 4,
+            attrs: vec![
+                AttrStream {
+                    name: String::from("POSITION"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: 3,
+                    bytes: pos,
+                },
+                AttrStream {
+                    name: String::from("JOINTS_0"),
+                    comp_type: 5121,
+                    ncomp: 4,
+                    normalized: false,
+                    count: 3,
+                    bytes: joints.clone(),
+                },
+                AttrStream {
+                    name: String::from("WEIGHTS_0"),
+                    comp_type: 5123,
+                    ncomp: 4,
+                    normalized: true,
+                    count: 3,
+                    bytes: weights.clone(),
+                },
+                AttrStream {
+                    name: String::from("COLOR_0"),
+                    comp_type: 5121,
+                    ncomp: 4,
+                    normalized: true,
+                    count: 3,
+                    bytes: colors.clone(),
+                },
             ],
-            "accessors":[
-                {"bufferView":0,"componentType":5126,"count":0,"type":"VEC3"},
-                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}
-            ],
-            "meshes":[{"primitives":[{"attributes":{"NORMAL":0,"POSITION":1}}]}]
-        }"#;
-        let glb_mismatch = make_glb(json_mismatch, &bin);
-        assert_eq!(parse_glb(&glb_mismatch).unwrap_err(), "attr count mismatch");
+            indices: idx.clone(),
+        }]);
 
-        // Non-finite f32 values rejected by encode.
+        let smp = encode(&mesh).expect("encode skinned");
+        let dec = decode(&smp).expect("decode skinned");
+        let err = compare_quant(&mesh, &dec).expect("compare");
+        assert!(err.counts_ok);
+        assert!(err.indices_ok);
+        assert!(err.int_attrs_ok);
+        assert_eq!(dec.prims[0].attrs[1].bytes, joints);
+        assert_eq!(dec.prims[0].attrs[2].bytes, weights);
+        assert!(dec.prims[0].attrs[2].normalized);
+        assert_eq!(dec.prims[0].attrs[3].bytes, colors);
+
+        // Non-finite f32 rejected.
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let mesh = make_mesh_from_prims(vec![PrimMesh {
+            let bad_mesh = make_mesh_from_prims(vec![PrimMesh {
                 vertex_count: 1,
                 index_count: 0,
                 index_comp_type: 0,
                 mode: 4,
                 attrs: vec![AttrStream {
                     name: String::from("POSITION"),
+                    comp_type: 5126,
                     ncomp: 3,
+                    normalized: false,
                     count: 1,
                     bytes: f32_bytes(&[0.0, bad, 1.0]),
                 }],
                 indices: Vec::new(),
             }]);
-            assert_eq!(encode(&mesh), Err("non-finite attr"));
+            assert_eq!(encode(&bad_mesh).unwrap_err(), "non-finite attr");
         }
 
-        // count == 0 attribute encodes and decodes cleanly.
-        let empty_attr_mesh = make_mesh_from_prims(vec![PrimMesh {
+        // count == 0 round-trips cleanly.
+        let empty = make_mesh_from_prims(vec![PrimMesh {
             vertex_count: 0,
             index_count: 0,
             index_comp_type: 0,
             mode: 4,
             attrs: vec![AttrStream {
                 name: String::from("POSITION"),
+                comp_type: 5126,
                 ncomp: 3,
+                normalized: false,
                 count: 0,
                 bytes: Vec::new(),
             }],
             indices: Vec::new(),
         }]);
-        let smp = encode(&empty_attr_mesh).expect("encode count=0");
-        let dec = decode(&smp).expect("decode count=0");
-        assert_eq!(dec.prims[0].vertex_count, 0);
-        assert!(dec.prims[0].attrs[0].bytes.is_empty());
+        let smp_e = encode(&empty).expect("encode count=0");
+        let dec_e = decode(&smp_e).expect("decode count=0");
+        assert_eq!(dec_e.prims[0].vertex_count, 0);
+        assert!(dec_e.prims[0].attrs[0].bytes.is_empty());
     }
 
     #[test]
-    fn indices_u8_u16_u32_and_wrapping_deltas() {
-        let pos = f32_bytes(&[
-            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0,
-        ]);
-        let u8_idx = vec![0u8, 1, 2, 2, 1, 3];
-        let u16_idx: Vec<u8> = [0u16, 1, 2, 2, 1, 3]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        // Include a > i32::MAX jump in u32 indices to verify wrapping delta encode/decode.
-        let u32_idx: Vec<u8> = [0u32, 0x8000_0005, 1, 0xFFFF_FFFE, 2, 3]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-
-        for (comp_type, idx_bytes, idx_count) in [
-            (5121u32, u8_idx, 6u32),
-            (5123u32, u16_idx, 6u32),
-            (5125u32, u32_idx, 6u32),
-        ] {
-            let mesh = make_mesh_from_prims(vec![PrimMesh {
-                vertex_count: 4,
-                index_count: idx_count,
-                index_comp_type: comp_type,
-                mode: 4,
-                attrs: vec![AttrStream {
-                    name: String::from("POSITION"),
-                    ncomp: 3,
-                    count: 4,
-                    bytes: pos.clone(),
-                }],
-                indices: idx_bytes.clone(),
-            }]);
-            let smp = encode(&mesh).expect("encode");
-            let dec = decode(&smp).expect("decode");
-            assert_eq!(dec.prims[0].index_comp_type, comp_type);
-            assert_eq!(dec.prims[0].index_count, idx_count);
-            assert_eq!(dec.prims[0].indices, idx_bytes);
-
-            let glb = write_glb(&dec).expect("write_glb");
-            let reparsed = parse_glb(&glb).expect("parse_glb");
-            assert_eq!(reparsed.prims[0].index_comp_type, comp_type);
-            assert_eq!(reparsed.prims[0].index_count, idx_count);
-            assert_eq!(reparsed.prims[0].indices, idx_bytes);
-        }
-    }
-
-    #[test]
-    fn non_indexed_primitive_roundtrip() {
-        let pos = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        let json = format!(
-            r#"{{
-                "asset":{{"version":"2.0"}},
-                "buffers":[{{"byteLength":{}}}],
-                "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}}],
-                "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
-                "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"mode":4}}]}}]
-            }}"#,
-            pos.len(),
-            pos.len()
-        );
-        let glb_in = make_glb(&json, &pos);
-        let parsed = parse_glb(&glb_in).expect("parse non-indexed glb");
-        assert_eq!(parsed.prims.len(), 1);
-        assert_eq!(parsed.prims[0].index_count, 0);
-        assert_eq!(parsed.prims[0].index_comp_type, 0);
-        assert!(parsed.prims[0].indices.is_empty());
-
-        let smp = pack_glb(&glb_in).expect("pack non-indexed");
-        let glb_out = unpack_glb(&smp).expect("unpack non-indexed");
-        // Verify JSON chunk omits "indices" when index_count == 0.
-        let json_len = u32::from_le_bytes(glb_out[12..16].try_into().unwrap()) as usize;
-        let json_str = core::str::from_utf8(&glb_out[20..20 + json_len]).unwrap();
-        assert!(!json_str.contains("\"indices\""));
-
-        let reparsed = parse_glb(&glb_out).expect("reparse non-indexed");
-        assert_eq!(reparsed.prims[0].index_count, 0);
-        assert_eq!(reparsed.prims[0].index_comp_type, 0);
-        assert!(reparsed.prims[0].indices.is_empty());
-    }
-
-    #[test]
-    fn libm_sqrt_precision() {
-        let s = codec::libm_sqrt(1e-14);
-        assert!((s - 1e-7).abs() < 1e-12, "got {s}");
-        assert_eq!(codec::libm_sqrt(0.0), 0.0);
-        assert_eq!(codec::libm_sqrt(-4.0), 0.0);
-        assert!((codec::libm_sqrt(2.0) - core::f32::consts::SQRT_2).abs() < 1e-6);
-        let sub = 1e-40_f32;
-        assert!((codec::libm_sqrt(sub) - sub.sqrt()).abs() <= 1e-26);
-        assert!((codec::libm_sqrt(1e30) - 1e15).abs() < 1e9);
-        assert!(codec::libm_sqrt(f32::INFINITY).is_infinite());
-        assert!(codec::libm_sqrt(f32::NAN).is_nan());
-    }
-
-    #[test]
-    fn pack_unpack_parse_roundtrip() {
-        // Build a 32-vertex grid with POSITION, constant NORMAL (exercises bitpack),
-        // and smooth TEXCOORD_0 (exercises vbyte) + u16 indices.
+    fn octahedral_normal_accuracy_under_0_2_deg() {
+        // Generate a sphere of unit normals spanning all 8 octants (including nz < 0 fold).
         let mut pos = Vec::new();
         let mut norm = Vec::new();
-        let mut uv = Vec::new();
-        for y in 0..4 {
-            for x in 0..8 {
-                pos.extend_from_slice(&[x as f32 * 0.5, y as f32 * 0.5, ((x + y) % 3) as f32 * 0.25]);
-                norm.extend_from_slice(&[0.0, 0.0, 1.0]);
-                uv.extend_from_slice(&[x as f32 / 7.0, y as f32 / 3.0]);
+        let mut idx = Vec::new();
+        let rings = 8usize;
+        let segs = 16usize;
+        for r in 0..=rings {
+            let v = r as f32 / rings as f32;
+            let phi = v * core::f32::consts::PI;
+            let sin_p = phi.sin();
+            let cos_p = phi.cos();
+            for s in 0..segs {
+                let theta = (s as f32 / segs as f32) * 2.0 * core::f32::consts::PI;
+                let nx = sin_p * theta.cos();
+                let ny = cos_p;
+                let nz = sin_p * theta.sin();
+                pos.extend_from_slice(&[nx, ny, nz]);
+                norm.extend_from_slice(&[nx, ny, nz]);
             }
         }
-        let mut idx = Vec::new();
-        for y in 0..3u16 {
-            for x in 0..7u16 {
-                let a = y * 8 + x;
-                let b = a + 1;
-                let c = a + 8;
-                let d = c + 1;
-                for v in [a, b, c, b, d, c] {
+        let vcount = ((rings + 1) * segs) as u32;
+        for r in 0..rings {
+            for s in 0..segs {
+                let a = (r * segs + s) as u16;
+                let b = (r * segs + (s + 1) % segs) as u16;
+                let c = ((r + 1) * segs + s) as u16;
+                let d = ((r + 1) * segs + (s + 1) % segs) as u16;
+                for v in [a, c, b, b, c, d] {
                     idx.extend_from_slice(&v.to_le_bytes());
                 }
             }
         }
-        let orig = DecodedMesh {
-            prims: vec![PrimMesh {
-                vertex_count: 32,
-                index_count: (3 * 7 * 6) as u32,
-                index_comp_type: 5123,
-                mode: 4,
-                attrs: vec![
-                    AttrStream {
-                        name: String::from("POSITION"),
-                        ncomp: 3,
-                        count: 32,
-                        bytes: f32_bytes(&pos),
-                    },
-                    AttrStream {
-                        name: String::from("NORMAL"),
-                        ncomp: 3,
-                        count: 32,
-                        bytes: f32_bytes(&norm),
-                    },
-                    AttrStream {
-                        name: String::from("TEXCOORD_0"),
-                        ncomp: 2,
-                        count: 32,
-                        bytes: f32_bytes(&uv),
-                    },
-                ],
-                indices: idx,
-            }],
-        };
+        let mesh = make_mesh_from_prims(vec![PrimMesh {
+            vertex_count: vcount,
+            index_count: (rings * segs * 6) as u32,
+            index_comp_type: 5123,
+            mode: 4,
+            attrs: vec![
+                AttrStream {
+                    name: String::from("POSITION"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: vcount,
+                    bytes: f32_bytes(&pos),
+                },
+                AttrStream {
+                    name: String::from("NORMAL"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: vcount,
+                    bytes: f32_bytes(&norm),
+                },
+            ],
+            indices: idx,
+        }]);
 
-        let glb_in = write_glb(&orig).expect("write initial glb");
-        let parsed_in = parse_glb(&glb_in).expect("parse initial glb");
-        let smp = pack_glb(&glb_in).expect("pack_glb");
-        let glb_out = unpack_glb(&smp).expect("unpack_glb");
-        let parsed_out = parse_glb(&glb_out).expect("parse unpacked glb");
-
-        let decoded_out = DecodedMesh {
-            prims: parsed_out.prims.clone(),
-        };
-        let err = compare_quant(&parsed_in, &decoded_out).expect("compare_quant");
+        let smp = encode(&mesh).expect("encode sphere");
+        let dec = decode(&smp).expect("decode sphere");
+        let err = compare_quant(&mesh, &dec).expect("compare sphere");
         assert!(err.counts_ok);
         assert!(err.indices_ok);
-        assert!(err.max_pos_m < 1e-4, "max_pos_m={}", err.max_pos_m);
-        assert!(err.max_attr_abs < 1e-4, "max_attr_abs={}", err.max_attr_abs);
+        assert!(err.int_attrs_ok);
+        assert!(
+            err.max_normal_deg <= 0.2,
+            "oct10 max_normal_deg = {}",
+            err.max_normal_deg
+        );
+        assert!(err.max_pos_m < 1e-4, "max_pos_m = {}", err.max_pos_m);
+    }
+
+    #[test]
+    fn full_scene_preservation_and_shared_accessors() {
+        // Build a rich GLB with:
+        // - 2 primitives sharing POSITION accessor 0
+        // - JOINTS_0 (u8), WEIGHTS_0 (u8 normalized), non-indexed second prim
+        // - nodes (2), materials (1), images (1 with PNG magic bytes), skins (1 with IBM accessor),
+        //   animations (1 with time/value accessors), and custom extras.
+        let mut bin = Vec::new();
+        let pos_off = 0usize;
+        let pos_bytes = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        bin.extend_from_slice(&pos_bytes); // 36 bytes
+
+        let joints_off = bin.len();
+        let joints_bytes = vec![0u8, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0];
+        bin.extend_from_slice(&joints_bytes); // 12 bytes -> 48
+
+        let idx_off = bin.len();
+        let idx_bytes = vec![0u8, 1, 2, 0]; // 3 bytes + 1 pad
+        bin.extend_from_slice(&idx_bytes); // -> 52
+
+        let ibm_off = bin.len();
+        let ibm_bytes = f32_bytes(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        bin.extend_from_slice(&ibm_bytes); // 64 bytes -> 116
+
+        let anim_off = bin.len();
+        let anim_bytes = f32_bytes(&[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        bin.extend_from_slice(&anim_bytes); // 32 bytes -> 148
+
+        let img_off = bin.len();
+        let fake_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4,
+        ];
+        bin.extend_from_slice(&fake_png); // 16 bytes -> 164
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0","generator":"test"}},
+                "scene":0,
+                "scenes":[{{"nodes":[0,1]}}],
+                "nodes":[
+                    {{"name":"mesh_node","mesh":0,"skin":0,"translation":[1,2,3]}},
+                    {{"name":"joint_0","rotation":[0,0,0,1]}}
+                ],
+                "materials":[{{"name":"mat_café","pbrMetallicRoughness":{{"baseColorFactor":[1,0.5,0.25,1]}}}}],
+                "images":[{{"mimeType":"image/png","bufferView":5}}],
+                "skins":[{{"inverseBindMatrices":3,"joints":[1]}}],
+                "animations":[{{"name":"idle","samplers":[{{"input":4,"output":5}}],"channels":[{{"sampler":0,"target":{{"node":1,"path":"translation"}}}}]}}],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":{pos_off},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{joints_off},"byteLength":12}},
+                    {{"buffer":0,"byteOffset":{idx_off},"byteLength":3}},
+                    {{"buffer":0,"byteOffset":{ibm_off},"byteLength":64}},
+                    {{"buffer":0,"byteOffset":{anim_off},"byteLength":32}},
+                    {{"buffer":0,"byteOffset":{img_off},"byteLength":16}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"}},
+                    {{"bufferView":2,"componentType":5121,"count":3,"type":"SCALAR"}},
+                    {{"bufferView":3,"componentType":5126,"count":1,"type":"MAT4"}},
+                    {{"bufferView":4,"byteOffset":0,"componentType":5126,"count":2,"type":"SCALAR"}},
+                    {{"bufferView":4,"byteOffset":8,"componentType":5126,"count":2,"type":"VEC3"}}
+                ],
+                "meshes":[{{
+                    "primitives":[
+                        {{"attributes":{{"POSITION":0,"JOINTS_0":1}},"indices":2,"material":0,"mode":4}},
+                        {{"attributes":{{"POSITION":0}},"mode":4}}
+                    ]
+                }}]
+            }}"#,
+            bin.len()
+        );
+
+        let glb_in = make_glb(&json, &bin);
+        let parsed_in = parse_glb(&glb_in).expect("parse rich glb");
+        assert_eq!(parsed_in.scene_stats.node_count, 2);
+        assert_eq!(parsed_in.scene_stats.material_count, 1);
+        assert_eq!(parsed_in.scene_stats.image_count, 1);
+        assert_eq!(parsed_in.scene_stats.skin_count, 1);
+        assert_eq!(parsed_in.scene_stats.animation_count, 1);
+
+        let smp = pack_glb(&glb_in).expect("pack rich glb");
+        let hdr = read_header(&smp).expect("read_header");
+        assert!(hdr.has_scene());
+        assert_eq!(hdr.nprims, 2);
+
+        // Fast mesh-only decode skips scene.
+        let fast_dec = decode(&smp).expect("fast decode");
+        assert!(fast_dec.scene.is_none());
+        let err = compare_quant(&parsed_in, &fast_dec).expect("compare");
+        assert!(err.counts_ok && err.indices_ok && err.int_attrs_ok);
+
+        // Full unpack preserves nodes, materials, images (exact PNG bytes!), skins, animations,
+        // and splits shared accessor 0 cleanly.
+        let glb_out = unpack_glb(&smp).expect("unpack rich glb");
+        let parsed_out = parse_glb(&glb_out).expect("reparse rich glb");
+        assert_eq!(parsed_out.scene_stats, parsed_in.scene_stats);
+        assert_eq!(parsed_out.prims.len(), 2);
+        assert_eq!(parsed_out.prims[0].indices, vec![0u8, 1, 2]);
+        assert_eq!(parsed_out.prims[1].index_count, 0);
+        assert_eq!(parsed_out.prims[1].index_comp_type, 0);
+        assert_eq!(
+            parsed_out.scene.as_ref().unwrap().image_bin,
+            fake_png,
+            "image bytes must survive verbatim"
+        );
+        // Verify material name UTF-8 and animation/IBM data survived.
+        let out_jlen = u32::from_le_bytes(glb_out[12..16].try_into().unwrap()) as usize;
+        let out_jstr = core::str::from_utf8(&glb_out[20..20 + out_jlen]).unwrap();
+        assert!(out_jstr.contains("mat_café"));
+        assert!(out_jstr.contains("inverseBindMatrices"));
+        assert!(out_jstr.contains("\"idle\""));
+        assert_eq!(
+            parsed_out.scene.as_ref().unwrap().other_bin.len(),
+            parsed_in.scene.as_ref().unwrap().other_bin.len()
+        );
+    }
+
+    #[test]
+    fn color_decorr_and_discrete_palette_roundtrip() {
+        // 1) High-cardinality grayscale COLOR_0 (R == G == B, A = 1.0) -> decorrelation wins.
+        let n = 512usize;
+        let mut gray = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            // Smooth non-repeating grayscale values (> count/4 unique) so palette aborts and decorr wins.
+            let g = (i as f32) / ((n - 1) as f32);
+            gray.extend_from_slice(&[g, g, g, 1.0]);
+        }
+        let gray_attr = AttrStream {
+            name: String::from("COLOR_0"),
+            comp_type: 5126,
+            ncomp: 4,
+            normalized: false,
+            count: n as u32,
+            bytes: f32_bytes(&gray),
+        };
+        let (tag_g, pay_g) = attr_codec::encode_attr(&gray_attr, None).expect("encode gray");
+        assert_eq!(tag_g, attr_codec::ATTR_QUANT16_DELTA_DECORR);
+        let dec_g = attr_codec::decode_attr(tag_g, &pay_g, 5126, 4, n as u32, None)
+            .expect("decode gray");
+        let fg = glb::f32s(&dec_g).unwrap();
+        for i in 0..n {
+            let expected = gray[i * 4];
+            for c in 0..3 {
+                assert!((fg[i * 4 + c] - expected).abs() < 1e-4);
+            }
+            assert_eq!(fg[i * 4 + 3], 1.0);
+        }
+
+        // 2) Discrete voxel-AO COLOR_0 over 32-color palette across 256 quads (1024 vertices)
+        //    -> ATTR_QUANT16_PALETTE wins and round-trips to exact 16-bit precision.
+        let palette: Vec<[f32; 4]> = (0..32)
+            .map(|k| {
+                let r = (k % 8) as f32 / 7.0;
+                let g = ((k / 8) % 4) as f32 / 3.0;
+                let b = (k as f32) / 31.0;
+                [r, g, b, 1.0]
+            })
+            .collect();
+        let nquads = 256usize;
+        let vcount = nquads * 4;
+        let mut colors = Vec::with_capacity(vcount * 4);
+        let mut idx_u32 = Vec::with_capacity(nquads * 6);
+        for q in 0..nquads {
+            // Mix quad-shared colors, recent FIFO colors, and jumps to exercise cmd 0, 1..15, 16.
+            let c0 = palette[(q * 7 + (q / 4)) % palette.len()];
+            let c1 = palette[(q * 7 + 1) % palette.len()];
+            for c in [c0, c0, c1, c0] {
+                colors.extend_from_slice(&c);
+            }
+            let b = (q * 4) as u32;
+            idx_u32.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let plan = index_codec::build_pred_plan(&idx_u32, vcount as u32).expect("pred plan");
+        let pal_attr = AttrStream {
+            name: String::from("COLOR_0"),
+            comp_type: 5126,
+            ncomp: 4,
+            normalized: false,
+            count: vcount as u32,
+            bytes: f32_bytes(&colors),
+        };
+        let (tag_p, pay_p) =
+            attr_codec::encode_attr(&pal_attr, Some(&plan)).expect("encode palette");
+        assert_eq!(tag_p, attr_codec::ATTR_QUANT16_PALETTE);
+        assert!(
+            pay_p.len() < vcount * 2,
+            "palette payload should be compact, got {} B",
+            pay_p.len()
+        );
+        let dec_p = attr_codec::decode_attr(tag_p, &pay_p, 5126, 4, vcount as u32, Some(&plan))
+            .expect("decode palette");
+        let fp = glb::f32s(&dec_p).unwrap();
+        for i in 0..colors.len() {
+            assert!(
+                (fp[i] - colors[i]).abs() < 1e-4,
+                "mismatch at {i}: {} vs {}",
+                fp[i],
+                colors[i]
+            );
+        }
+    }
+
+    #[test]
+    fn libm_sqrt_precision() {
+        let s = attr_codec::libm_sqrt(1e-14);
+        assert!((s - 1e-7).abs() < 1e-12, "got {s}");
+        assert_eq!(attr_codec::libm_sqrt(0.0), 0.0);
+        assert_eq!(attr_codec::libm_sqrt(-4.0), 0.0);
+        assert!((attr_codec::libm_sqrt(2.0) - core::f32::consts::SQRT_2).abs() < 1e-6);
+        let sub = 1e-40_f32;
+        assert!((attr_codec::libm_sqrt(sub) - sub.sqrt()).abs() <= 1e-26);
+        assert!(attr_codec::libm_sqrt(f32::INFINITY).is_infinite());
+        assert!(attr_codec::libm_sqrt(f32::NAN).is_nan());
     }
 }

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_meshpack_core::{
-    compare_quant, decode, encode, pack_glb, parse_glb, unpack_glb, GlbMesh, MAGIC, MODE_QUANT16,
-    VERSION,
+    compare_quant, decode, encode, pack_glb, parse_glb, read_header, unpack_glb, DecodedMesh,
+    GlbMesh, SceneStats, MAGIC,
 };
 
 const WARMUP: usize = 5;
@@ -82,23 +82,23 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
         return Err("info needs <in.smp>".into());
     }
     let packed = fs::read(&args[0]).map_err(|e| e.to_string())?;
-    if packed.len() < 10 || &packed[0..4] != MAGIC {
-        return Err("not an SMP1 file".into());
-    }
+    let hdr = read_header(&packed).map_err(|e| e.to_string())?;
     let decoded = decode(&packed).map_err(|e| e.to_string())?;
-    let mut verts = 0u32;
-    let mut indices = 0u32;
+    let mut verts = 0u64;
+    let mut indices = 0u64;
     let mut attrs = 0usize;
     for prim in &decoded.prims {
-        verts += prim.vertex_count;
-        indices += prim.index_count;
+        verts += prim.vertex_count as u64;
+        indices += prim.index_count as u64;
         attrs += prim.attrs.len();
     }
     println!("path {}", args[0]);
     println!("bytes {}", packed.len());
     println!("magic {}", String::from_utf8_lossy(MAGIC));
-    println!("version {VERSION}");
-    println!("mode {MODE_QUANT16}");
+    println!("version {}", hdr.version);
+    println!("has_scene {}", hdr.has_scene());
+    println!("mesh_packed_bytes {}", hdr.mesh_len);
+    println!("scene_packed_bytes {}", hdr.scene_len);
     println!("prims {}", decoded.prims.len());
     println!("vertices {verts}");
     println!("indices {indices}");
@@ -112,8 +112,15 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     }
     let report = roundtrip(&args[0])?;
     print_roundtrip(&args[0], &report);
-    if !report.counts_ok || !report.indices_ok || !report.glb_ok {
-        return Err("verify failed: counts, indices, or GLB rebuild mismatch".into());
+    if !report.counts_ok
+        || !report.indices_ok
+        || !report.int_attrs_ok
+        || !report.scene_ok
+        || !report.glb_ok
+    {
+        return Err(
+            "verify failed: counts, indices, int attributes, scene, or GLB rebuild mismatch".into(),
+        );
     }
     Ok(())
 }
@@ -131,57 +138,84 @@ fn cmd_measure(args: &[String]) -> Result<(), String> {
 struct Roundtrip {
     raw_bytes: usize,
     packed_bytes: usize,
+    mesh_packed_bytes: u64,
+    scene_packed_bytes: u64,
     glb_bytes: usize,
     counts_ok: bool,
     indices_ok: bool,
+    int_attrs_ok: bool,
+    scene_ok: bool,
     glb_ok: bool,
     max_pos_m: f32,
+    max_normal_deg: f32,
     max_attr_abs: f32,
+    scene_stats: SceneStats,
 }
 
 fn roundtrip(path: &str) -> Result<Roundtrip, String> {
     let glb = fs::read(path).map_err(|e| e.to_string())?;
     let mesh = parse_glb(&glb).map_err(|e| e.to_string())?;
     let packed = encode(&mesh).map_err(|e| e.to_string())?;
+    let hdr = read_header(&packed).map_err(|e| e.to_string())?;
     let decoded = decode(&packed).map_err(|e| e.to_string())?;
     let err = compare_quant(&mesh, &decoded).map_err(|e| e.to_string())?;
     let rebuilt = unpack_glb(&packed).map_err(|e| e.to_string())?;
     let rebuilt_mesh = parse_glb(&rebuilt).map_err(|e| e.to_string())?;
     let rebuilt_err =
         compare_quant(&mesh, &as_decoded(&rebuilt_mesh)).map_err(|e| e.to_string())?;
+    let scene_ok = mesh.scene_stats == rebuilt_mesh.scene_stats;
     let glb_ok = rebuilt_err.counts_ok
         && rebuilt_err.indices_ok
+        && rebuilt_err.int_attrs_ok
+        && scene_ok
         && rebuilt.len() >= 12
         && &rebuilt[0..4] == b"glTF";
     Ok(Roundtrip {
         raw_bytes: glb.len(),
         packed_bytes: packed.len(),
+        mesh_packed_bytes: hdr.mesh_len,
+        scene_packed_bytes: hdr.scene_len,
         glb_bytes: rebuilt.len(),
         counts_ok: err.counts_ok && rebuilt_err.counts_ok,
         indices_ok: err.indices_ok && rebuilt_err.indices_ok,
+        int_attrs_ok: err.int_attrs_ok && rebuilt_err.int_attrs_ok,
+        scene_ok,
         glb_ok,
         max_pos_m: err.max_pos_m.max(rebuilt_err.max_pos_m),
+        max_normal_deg: err.max_normal_deg.max(rebuilt_err.max_normal_deg),
         max_attr_abs: err.max_attr_abs.max(rebuilt_err.max_attr_abs),
+        scene_stats: rebuilt_mesh.scene_stats,
     })
 }
 
-fn as_decoded(mesh: &sub_meshpack_core::GlbMesh) -> sub_meshpack_core::DecodedMesh {
-    sub_meshpack_core::DecodedMesh {
+fn as_decoded(mesh: &GlbMesh) -> DecodedMesh {
+    DecodedMesh {
         prims: mesh.prims.clone(),
+        scene: None,
     }
 }
 
 fn print_roundtrip(path: &str, report: &Roundtrip) {
     println!(
-        "verify path {path} raw_bytes {} packed_bytes {} glb_bytes {} counts_ok {} indices_ok {} glb_ok {} max_pos_m {:.9} max_attr_abs {:.9}",
+        "verify path {path} raw_bytes {} packed_bytes {} mesh_packed_bytes {} scene_packed_bytes {} glb_bytes {} counts_ok {} indices_ok {} int_attrs_ok {} scene_ok {} glb_ok {} max_pos_m {:.9} max_normal_deg {:.6} max_attr_abs {:.9} nodes {} materials {} images {} skins {} animations {}",
         report.raw_bytes,
         report.packed_bytes,
+        report.mesh_packed_bytes,
+        report.scene_packed_bytes,
         report.glb_bytes,
         report.counts_ok,
         report.indices_ok,
+        report.int_attrs_ok,
+        report.scene_ok,
         report.glb_ok,
         report.max_pos_m,
-        report.max_attr_abs
+        report.max_normal_deg,
+        report.max_attr_abs,
+        report.scene_stats.node_count,
+        report.scene_stats.material_count,
+        report.scene_stats.image_count,
+        report.scene_stats.skin_count,
+        report.scene_stats.animation_count,
     );
 }
 
@@ -206,62 +240,84 @@ fn measure_one(path: &str) -> Result<(), String> {
     let mesh = parse_glb(&glb).map_err(|e| e.to_string())?;
     let extracted = extract_mesh_bytes(&mesh);
     let packed = encode(&mesh).map_err(|e| e.to_string())?;
+    let hdr = read_header(&packed).map_err(|e| e.to_string())?;
     let decoded = decode(&packed).map_err(|e| e.to_string())?;
     let err = compare_quant(&mesh, &decoded).map_err(|e| e.to_string())?;
-    let decode_ms = median_ms(|| {
+    let decode_mesh_ms = median_ms(|| {
         let d = decode(&packed).expect("decode");
         black_box(d.prims.len());
+    });
+    let unpack_glb_ms = median_ms(|| {
+        let g = unpack_glb(&packed).expect("unpack");
+        black_box(g.len());
     });
     let raw_read_ms = median_ms(|| {
         let b = fs::read(path).expect("read");
         black_box(b.len());
     });
-    let zstd_glb = zstd_baseline_bytes(&glb, "glb");
     let zstd_mesh = zstd_baseline_bytes(&extracted, "mesh");
+    let zstd_glb = zstd_baseline_bytes(&glb, "glb");
+    let mesh_packed_bytes = hdr.mesh_len as usize;
+    let total_packed_bytes = packed.len();
+
     println!("=== measure {path} ===");
     println!("raw_bytes {}", glb.len());
     println!("mesh_bytes {}", mesh.mesh_bytes);
     println!("extracted_mesh_bytes {}", extracted.len());
     println!("image_bytes {}", mesh.image_bytes);
     println!("other_view_bytes {}", mesh.other_view_bytes);
-    println!("packed_bytes {}", packed.len());
-    println!("decode_median_ms {decode_ms:.4}");
+    println!("mesh_packed_bytes {mesh_packed_bytes}");
+    println!("scene_packed_bytes {}", hdr.scene_len);
+    println!("total_packed_bytes {total_packed_bytes}");
+    println!("decode_mesh_ms {decode_mesh_ms:.4}");
+    println!("unpack_glb_ms {unpack_glb_ms:.4}");
     println!("raw_read_median_ms {raw_read_ms:.4}");
     println!("counts_ok {}", err.counts_ok);
     println!("indices_ok {}", err.indices_ok);
+    println!("int_attrs_ok {}", err.int_attrs_ok);
     println!("max_pos_m {:.9}", err.max_pos_m);
+    println!("max_normal_deg {:.6}", err.max_normal_deg);
     println!("max_attr_abs {:.9}", err.max_attr_abs);
-    println!("beats_raw_size {}", packed.len() < glb.len());
-    println!("beats_extracted_mesh_size {}", packed.len() < extracted.len());
-    println!("faster_than_raw_read {}", decode_ms < raw_read_ms);
-    match zstd_glb {
-        Some(z) => {
-            println!("zstd19_glb_bytes {}", z.bytes);
-            println!("zstd19_glb_decode_median_ms {:.4}", z.decode_median_ms);
-            println!("zstd19_glb_decode_timer {}", z.timer);
-            println!("beats_zstd19_glb_size {}", packed.len() < z.bytes);
-            println!(
-                "faster_than_zstd19_glb_decode {}",
-                decode_ms < z.decode_median_ms
-            );
-        }
-        None => println!("zstd19_glb unavailable"),
-    }
+    println!(
+        "scene_counts nodes={} materials={} images={} skins={} animations={}",
+        mesh.scene_stats.node_count,
+        mesh.scene_stats.material_count,
+        mesh.scene_stats.image_count,
+        mesh.scene_stats.skin_count,
+        mesh.scene_stats.animation_count,
+    );
+    println!("beats_extracted_mesh_size {}", mesh_packed_bytes < extracted.len());
+    println!("beats_raw_size {}", total_packed_bytes < glb.len());
+    println!("faster_than_raw_read {}", decode_mesh_ms < raw_read_ms);
+
     match zstd_mesh {
         Some(z) => {
             println!("zstd19_mesh_bytes {}", z.bytes);
             println!("zstd19_mesh_decode_median_ms {:.4}", z.decode_median_ms);
             println!("zstd19_mesh_decode_timer {}", z.timer);
-            println!("beats_zstd19_mesh_size {}", packed.len() < z.bytes);
+            println!("beats_zstd19_mesh_size {}", mesh_packed_bytes < z.bytes);
             println!(
                 "faster_than_zstd19_mesh_decode {}",
-                decode_ms < z.decode_median_ms
+                decode_mesh_ms < z.decode_median_ms
             );
         }
         None => println!("zstd19_mesh unavailable"),
     }
-    if !err.counts_ok || !err.indices_ok {
-        return Err(format!("measure failed counts/indices for {path}"));
+    match zstd_glb {
+        Some(z) => {
+            println!("zstd19_glb_bytes {}", z.bytes);
+            println!("zstd19_glb_decode_median_ms {:.4}", z.decode_median_ms);
+            println!("zstd19_glb_decode_timer {}", z.timer);
+            println!("beats_zstd19_glb_size {}", total_packed_bytes < z.bytes);
+            println!(
+                "faster_than_zstd19_glb_decode {}",
+                unpack_glb_ms < z.decode_median_ms
+            );
+        }
+        None => println!("zstd19_glb unavailable"),
+    }
+    if !err.counts_ok || !err.indices_ok || !err.int_attrs_ok {
+        return Err(format!("measure failed counts/indices/int_attrs for {path}"));
     }
     Ok(())
 }
@@ -406,27 +462,45 @@ mod tests {
     use super::*;
     use sub_meshpack_core::{AttrStream, PrimMesh};
 
-    fn make_triangle_glb() -> Vec<u8> {
+    fn make_scene_triangle_glb() -> Vec<u8> {
         let mut pos = Vec::new();
         for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
             pos.extend_from_slice(&v.to_le_bytes());
         }
+        let mut norm = Vec::new();
+        for v in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0] {
+            norm.extend_from_slice(&v.to_le_bytes());
+        }
+        let joints: Vec<u8> = vec![0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0];
         let mut idx = Vec::new();
         for i in [0u32, 1, 2] {
             idx.extend_from_slice(&i.to_le_bytes());
         }
+        let fake_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+
         let mut bin = Vec::new();
+        let pos_off = 0usize;
         bin.extend_from_slice(&pos);
+        let norm_off = bin.len();
+        bin.extend_from_slice(&norm);
+        let joints_off = bin.len();
+        bin.extend_from_slice(&joints);
+        let idx_off = bin.len();
         bin.extend_from_slice(&idx);
+        let img_off = bin.len();
+        bin.extend_from_slice(&fake_png);
         while bin.len() % 4 != 0 {
             bin.push(0);
         }
+
         let json_str = format!(
-            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5125,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":{pos_off},"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{norm_off},"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{joints_off},"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{idx_off},"byteLength":{},"target":34963}},{{"buffer":0,"byteOffset":{img_off},"byteLength":{}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"}},{{"bufferView":3,"componentType":5125,"count":3,"type":"SCALAR"}}],"materials":[{{"name":"m0"}}],"images":[{{"mimeType":"image/png","bufferView":4}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2}},"indices":3,"material":0}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}"#,
             bin.len(),
             pos.len(),
-            pos.len(),
-            idx.len()
+            norm.len(),
+            joints.len(),
+            idx.len(),
+            fake_png.len(),
         );
         let mut js = json_str.into_bytes();
         while js.len() % 4 != 0 {
@@ -455,6 +529,7 @@ mod tests {
             image_bytes: 20,
             mesh_bytes: 10,
             other_view_bytes: 30,
+            scene_stats: SceneStats::default(),
             prims: vec![PrimMesh {
                 vertex_count: 1,
                 index_count: 2,
@@ -463,19 +538,24 @@ mod tests {
                 attrs: vec![
                     AttrStream {
                         name: "POSITION".into(),
+                        comp_type: 5126,
                         ncomp: 3,
+                        normalized: false,
                         count: 1,
                         bytes: vec![1, 2, 3, 4],
                     },
                     AttrStream {
                         name: "TEXCOORD_0".into(),
+                        comp_type: 5126,
                         ncomp: 2,
+                        normalized: false,
                         count: 1,
                         bytes: vec![5, 6],
                     },
                 ],
                 indices: vec![7, 8, 9, 10],
             }],
+            scene: None,
         };
         assert_eq!(extract_mesh_bytes(&mesh), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
@@ -497,15 +577,23 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_and_zstd_baseline_work_on_synthetic_glb() {
-        let glb = make_triangle_glb();
+    fn roundtrip_and_zstd_baseline_work_on_scene_glb() {
+        let glb = make_scene_triangle_glb();
         let tmp = TempFileGuard(unique_temp_path("tri", "glb"));
         fs::write(&tmp.0, &glb).unwrap();
         let report = roundtrip(tmp.0.to_str().unwrap()).unwrap();
         assert!(report.counts_ok);
         assert!(report.indices_ok);
+        assert!(report.int_attrs_ok);
+        assert!(report.scene_ok);
         assert!(report.glb_ok);
         assert!(report.max_pos_m < 1e-4);
+        assert!(report.max_normal_deg <= 0.2);
+        assert_eq!(report.scene_stats.node_count, 1);
+        assert_eq!(report.scene_stats.material_count, 1);
+        assert_eq!(report.scene_stats.image_count, 1);
+        assert!(report.mesh_packed_bytes > 0);
+        assert!(report.scene_packed_bytes > 0);
 
         if which_zstd().is_some() {
             let mesh = parse_glb(&glb).unwrap();

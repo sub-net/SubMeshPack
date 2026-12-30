@@ -79,13 +79,13 @@ int main(int argc, char **argv) {
     }
 
     rc = sub_meshpack_pack(glb, glb_len, &smp, &smp_len);
-    if (rc != SUB_MESHPACK_OK || !smp || smp_len < 10) {
+    if (rc != SUB_MESHPACK_OK || !smp || smp_len < 28) {
         fprintf(stderr, "smoke: pack failed: %s\n", sub_meshpack_error());
         free(glb);
         return 1;
     }
-    if (memcmp(smp, "SMP1", 4) != 0) {
-        fprintf(stderr, "smoke: packed magic is not SMP1\n");
+    if (memcmp(smp, "SMP3", 4) != 0) {
+        fprintf(stderr, "smoke: packed magic is not SMP3\n");
         sub_meshpack_free(smp, smp_len);
         free(glb);
         return 1;

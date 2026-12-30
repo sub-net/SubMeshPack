@@ -1,7 +1,8 @@
-//! Tiny JSON reader for the glTF subset used by the sample GLBs.
+//! Tiny JSON reader and serializer for glTF 2.0 JSON chunks (`#![no_std]` + `alloc`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 const MAX_DEPTH: usize = 64;
 
@@ -23,9 +24,71 @@ impl Json {
         }
     }
 
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn set_key(&mut self, key: &str, val: Json) -> bool {
+        let Json::Obj(pairs) = self else {
+            return false;
+        };
+        if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == key) {
+            *slot = val;
+        } else {
+            pairs.push((String::from(key), val));
+        }
+        true
+    }
+
+    pub fn remove_key(&mut self, key: &str) -> Option<Json> {
+        let Json::Obj(pairs) = self else {
+            return None;
+        };
+        let pos = pairs.iter().position(|(k, _)| k == key)?;
+        Some(pairs.remove(pos).1)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn as_arr(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_arr_mut(&mut self) -> Option<&mut Vec<Json>> {
+        match self {
+            Json::Arr(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_obj(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_obj_mut(&mut self) -> Option<&mut Vec<(String, Json)>> {
+        match self {
+            Json::Obj(v) => Some(v),
             _ => None,
         }
     }
@@ -64,6 +127,72 @@ pub fn parse_json(bytes: &[u8]) -> Result<Json, &'static str> {
         return Err("trailing json");
     }
     Ok(v)
+}
+
+pub fn write_json(v: &Json, out: &mut String) {
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Num(n) => {
+            if !n.is_finite() || *n == 0.0 {
+                out.push('0');
+                return;
+            }
+            let abs = if *n < 0.0 { -*n } else { *n };
+            if abs < 9_007_199_254_740_992.0 {
+                let iv = *n as i64;
+                if (iv as f64) == *n {
+                    let _ = write!(out, "{iv}");
+                    return;
+                }
+            }
+            let _ = write!(out, "{n}");
+        }
+        Json::Str(s) => write_json_str(s, out),
+        Json::Arr(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json(item, out);
+            }
+            out.push(']');
+        }
+        Json::Obj(pairs) => {
+            out.push('{');
+            for (idx, (k, val)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(k, out);
+                out.push(':');
+                write_json(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 struct Parser<'a> {

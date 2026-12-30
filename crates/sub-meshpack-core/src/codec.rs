@@ -1,337 +1,317 @@
-//! Fast-path mesh codec: 16-bit quantization, delta/zigzag, packed integers,
-//! then one concatenated LZ77 + rANS blob.
+//! SMP3 container framing: 28-byte header, independent per-stream mesh section,
+//! and optional scene/GLB-skeleton section.
 
-use crate::bits::{
-    bitpack_encode, read_u16_le, read_u32_le, unzigzag_u32, vbyte_encode, write_u16_le,
-    write_u32_le, zigzag_i32,
+use crate::attr_codec::{decode_attr, encode_attr, libm_sqrt};
+use crate::glb::{
+    comp_type_size, f32s, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton,
 };
-use crate::glb::{f32s, u32s_from_indices, AttrStream, GlbMesh, PrimMesh};
-use crate::lz;
+use crate::index_codec::{build_pred_plan, decode_indices, encode_indices};
+use crate::int_codec::{
+    read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le, MAX_ELEMS,
+};
+use crate::rans::{decode_rans4, encode_rans4};
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// Public wire magic. Decoder accepts only this format.
-pub const MAGIC: &[u8; 4] = b"SMP1";
-pub const VERSION: u8 = 2;
-/// Default codec: 16-bit attribute quantization, concatenated packed streams.
-pub const MODE_QUANT16: u8 = 1;
+pub const MAGIC: &[u8; 4] = b"SMP3";
+pub const VERSION: u8 = 1;
+pub const FLAG_HAS_SCENE: u8 = 1;
+pub const HEADER_LEN: usize = 28;
+
+const ATTR_NORMALIZED: u8 = 1;
+const MAX_SCENE_BYTES: usize = MAX_ELEMS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmpHeader {
+    pub version: u8,
+    pub flags: u8,
+    pub nprims: u32,
+    pub mesh_len: u64,
+    pub scene_len: u64,
+}
+
+impl SmpHeader {
+    pub fn has_scene(&self) -> bool {
+        (self.flags & FLAG_HAS_SCENE) != 0
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DecodedMesh {
     pub prims: Vec<PrimMesh>,
+    pub scene: Option<SceneSkeleton>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct QuantError {
     pub max_pos_m: f32,
+    pub max_normal_deg: f32,
     pub max_attr_abs: f32,
     pub counts_ok: bool,
     pub indices_ok: bool,
+    pub int_attrs_ok: bool,
+}
+
+pub fn read_header(bytes: &[u8]) -> Result<SmpHeader, &'static str> {
+    if bytes.len() < HEADER_LEN || &bytes[0..4] != MAGIC {
+        return Err("magic");
+    }
+    let version = bytes[4];
+    if version != VERSION {
+        return Err("version");
+    }
+    let flags = bytes[5];
+    if (flags & !FLAG_HAS_SCENE) != 0 {
+        return Err("flags");
+    }
+    let mut i = 6usize;
+    let reserved = read_u16_le(bytes, &mut i)?;
+    if reserved != 0 {
+        return Err("reserved");
+    }
+    let nprims = read_u32_le(bytes, &mut i)?;
+    let mesh_len = read_u64_le(bytes, &mut i)?;
+    let scene_len = read_u64_le(bytes, &mut i)?;
+    if (flags & FLAG_HAS_SCENE) == 0 && scene_len != 0 {
+        return Err("scene len");
+    }
+    let mesh_len_u = usize::try_from(mesh_len).map_err(|_| "mesh len")?;
+    let scene_len_u = usize::try_from(scene_len).map_err(|_| "scene len")?;
+    let total = HEADER_LEN
+        .checked_add(mesh_len_u)
+        .and_then(|v| v.checked_add(scene_len_u))
+        .ok_or("smp len")?;
+    if total != bytes.len() {
+        return Err("smp len");
+    }
+    Ok(SmpHeader {
+        version,
+        flags,
+        nprims,
+        mesh_len,
+        scene_len,
+    })
 }
 
 pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
-    out.push(VERSION);
-    out.push(MODE_QUANT16);
-    write_u32_le(&mut out, mesh.prims.len() as u32);
-    let mut cat = Vec::new();
+    let nprims = u32::try_from(mesh.prims.len()).map_err(|_| "nprims")?;
+    let mut mesh_sec = Vec::new();
     for prim in &mesh.prims {
         if prim.mode > 6 {
             return Err("mode");
         }
-        if prim.attrs.len() > 255 {
+        if prim.attrs.is_empty() || prim.attrs.len() > 255 {
             return Err("nattr");
         }
-        write_u32_le(&mut out, prim.vertex_count);
-        write_u32_le(&mut out, prim.index_count);
-        write_u32_le(&mut out, prim.index_comp_type);
-        write_u32_le(&mut out, prim.mode);
-        out.push(prim.attrs.len() as u8);
-        for attr in &prim.attrs {
-            let name = attr.name.as_bytes();
-            if name.len() > 255 {
-                return Err("name");
+        let idx_ct_u16 = u16::try_from(prim.index_comp_type).map_err(|_| "ict")?;
+        let expect_idx_bytes = if prim.index_comp_type == 0 {
+            if prim.index_count != 0 {
+                return Err("idx count");
             }
-            out.push(name.len() as u8);
-            out.extend_from_slice(name);
-            out.push(attr.ncomp);
-            write_u32_le(&mut out, attr.count);
-            let payload = pack_quant_attr_payload(attr)?;
-            write_u32_le(&mut out, payload.len() as u32);
-            cat.extend_from_slice(&payload);
-        }
-        let payload =
-            pack_quant_index_payload(&prim.indices, prim.index_comp_type, prim.index_count)?;
-        write_u32_le(&mut out, payload.len() as u32);
-        cat.extend_from_slice(&payload);
-    }
-    let packed = lz::compress_rans(&cat);
-    write_u32_le(&mut out, packed.len() as u32);
-    out.extend_from_slice(&packed);
-    Ok(out)
-}
-
-fn pack_quant_attr_payload(attr: &AttrStream) -> Result<Vec<u8>, &'static str> {
-    if attr.ncomp == 0 || attr.ncomp > 4 {
-        return Err("ncomp");
-    }
-    let ncomp = attr.ncomp as usize;
-    let count = attr.count as usize;
-    let total_elems = count.checked_mul(ncomp).ok_or("attr overflow")?;
-    let expect_bytes = total_elems.checked_mul(4).ok_or("attr overflow")?;
-    if attr.bytes.len() != expect_bytes {
-        return Err("attr bytes");
-    }
-    if count == 0 {
-        let mut out = Vec::with_capacity(ncomp * 8 + 1);
-        for _ in 0..ncomp {
-            out.extend_from_slice(&0.0f32.to_le_bytes());
-            out.extend_from_slice(&0.0f32.to_le_bytes());
-        }
-        out.push(0u8);
-        return Ok(out);
-    }
-
-    let vals = f32s(&attr.bytes)?;
-    for &v in &vals {
-        if !v.is_finite() {
-            return Err("non-finite attr");
-        }
-    }
-
-    let mut mins = vec![0.0f32; ncomp];
-    let mut maxs = vec![0.0f32; ncomp];
-    for c in 0..ncomp {
-        let mut mn = f32::INFINITY;
-        let mut mx = f32::NEG_INFINITY;
-        for i in 0..count {
-            let v = vals[i * ncomp + c];
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
-        }
-        mins[c] = mn;
-        maxs[c] = mx;
-    }
-
-    let mut q = Vec::with_capacity(total_elems);
-    for i in 0..count {
-        for c in 0..ncomp {
-            q.push(quantize(vals[i * ncomp + c], mins[c], maxs[c]));
-        }
-    }
-
-    // Delta/zigzag per channel, then pick the most compact integer packing directly.
-    let mut zz = Vec::with_capacity(q.len());
-    let mut prev = vec![0u16; ncomp];
-    for i in 0..count {
-        for c in 0..ncomp {
-            let v = q[i * ncomp + c];
-            let d = (v as i32).wrapping_sub(prev[c] as i32);
-            zz.push(zigzag_i32(d));
-            prev[c] = v;
-        }
-    }
-
-    let mut raw16 = Vec::with_capacity(q.len() * 2);
-    for &v in &q {
-        write_u16_le(&mut raw16, v);
-    }
-    let mut vb = Vec::new();
-    vbyte_encode(&zz, &mut vb);
-    let mut bp = Vec::new();
-    bitpack_encode(&zz, &mut bp);
-
-    let (tag, data) = if vb.len() <= raw16.len() && vb.len() <= bp.len() {
-        (1u8, vb)
-    } else if bp.len() < raw16.len() {
-        (2u8, bp)
-    } else {
-        (0u8, raw16)
-    };
-
-    let mut out = Vec::with_capacity(ncomp * 8 + 1 + data.len());
-    for c in 0..ncomp {
-        out.extend_from_slice(&mins[c].to_le_bytes());
-        out.extend_from_slice(&maxs[c].to_le_bytes());
-    }
-    out.push(tag);
-    out.extend_from_slice(&data);
-    Ok(out)
-}
-
-fn pack_quant_index_payload(
-    raw: &[u8],
-    comp_type: u32,
-    count: u32,
-) -> Result<Vec<u8>, &'static str> {
-    if count == 0 {
-        if !raw.is_empty() {
+            0usize
+        } else {
+            let w = match prim.index_comp_type {
+                5121 => 1usize,
+                5123 => 2,
+                5125 => 4,
+                _ => return Err("ict"),
+            };
+            (prim.index_count as usize)
+                .checked_mul(w)
+                .ok_or("idx overflow")?
+        };
+        if prim.indices.len() != expect_idx_bytes {
             return Err("idx bytes");
         }
-        if comp_type != 0 && !matches!(comp_type, 5121 | 5123 | 5125) {
-            return Err("ict");
+        let (idx_codec, idx_payload) =
+            encode_indices(&prim.indices, prim.index_comp_type, prim.mode)?;
+        let idx_u32s = if prim.index_count > 0 && prim.mode == 4 {
+            crate::glb::u32s_from_indices(&prim.indices, prim.index_comp_type)?
+        } else {
+            Vec::new()
+        };
+        let pred_plan = if prim.mode == 4 && !idx_u32s.is_empty() {
+            build_pred_plan(&idx_u32s, prim.vertex_count)
+        } else {
+            None
+        };
+
+        write_u32_le(&mut mesh_sec, prim.vertex_count);
+        write_u32_le(&mut mesh_sec, prim.index_count);
+        write_u16_le(&mut mesh_sec, idx_ct_u16);
+        mesh_sec.push(prim.mode as u8);
+        mesh_sec.push(prim.attrs.len() as u8);
+        mesh_sec.push(idx_codec);
+        write_u32_le(
+            &mut mesh_sec,
+            u32::try_from(idx_payload.len()).map_err(|_| "idx payload len")?,
+        );
+        mesh_sec.extend_from_slice(&idx_payload);
+
+        for attr in &prim.attrs {
+            let name = attr.name.as_bytes();
+            if name.is_empty() || name.len() > 255 {
+                return Err("name");
+            }
+            if attr.count != prim.vertex_count {
+                return Err("attr count mismatch");
+            }
+            let ct_u16 = u16::try_from(attr.comp_type).map_err(|_| "ctype")?;
+            let _ = comp_type_size(attr.comp_type)?;
+            let (attr_codec, attr_payload) = encode_attr(attr, pred_plan.as_ref())?;
+            mesh_sec.push(name.len() as u8);
+            mesh_sec.extend_from_slice(name);
+            write_u16_le(&mut mesh_sec, ct_u16);
+            mesh_sec.push(attr.ncomp);
+            mesh_sec.push(if attr.normalized { ATTR_NORMALIZED } else { 0 });
+            mesh_sec.push(attr_codec);
+            write_u32_le(
+                &mut mesh_sec,
+                u32::try_from(attr_payload.len()).map_err(|_| "attr payload len")?,
+            );
+            mesh_sec.extend_from_slice(&attr_payload);
         }
-        return Ok(Vec::new());
-    }
-    let width = index_comp_width(comp_type)?;
-    let expect = (count as usize)
-        .checked_mul(width)
-        .ok_or("idx overflow")?;
-    if raw.len() != expect {
-        return Err("idx bytes");
     }
 
-    let ids = u32s_from_indices(raw, comp_type)?;
-    let zz = zigzag_delta_u32(&ids);
-    let mut vb = Vec::new();
-    vbyte_encode(&zz, &mut vb);
-    let mut bp = Vec::new();
-    bitpack_encode(&zz, &mut bp);
-
-    let (tag, data): (u8, &[u8]) = if vb.len() <= raw.len() && vb.len() <= bp.len() {
-        (1, &vb)
-    } else if bp.len() < raw.len() {
-        (2, &bp)
+    let mut scene_sec = Vec::new();
+    let flags = if let Some(scene) = &mesh.scene {
+        encode_scene_section(scene, &mesh.prims, &mut scene_sec)?;
+        FLAG_HAS_SCENE
     } else {
-        (0, raw)
+        0
     };
 
-    let mut out = Vec::with_capacity(1 + data.len());
-    out.push(tag);
-    out.extend_from_slice(data);
+    let mut out = Vec::with_capacity(HEADER_LEN + mesh_sec.len() + scene_sec.len());
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.push(flags);
+    write_u16_le(&mut out, 0);
+    write_u32_le(&mut out, nprims);
+    write_u64_le(&mut out, mesh_sec.len() as u64);
+    write_u64_le(&mut out, scene_sec.len() as u64);
+    out.extend_from_slice(&mesh_sec);
+    out.extend_from_slice(&scene_sec);
     Ok(out)
 }
 
+/// Fast engine decode path: decodes ONLY the Mesh Section (`bytes[28 .. 28 + mesh_len]`)
+/// and skips JSON, images, skins, and animations.
 pub fn decode(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
-    if bytes.len() < 10 || &bytes[0..4] != MAGIC {
-        return Err("magic");
-    }
-    if bytes[4] != VERSION {
-        return Err("version");
-    }
-    if bytes[5] != MODE_QUANT16 {
-        return Err("mode");
-    }
-    decode_concat(bytes)
+    let hdr = read_header(bytes)?;
+    let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
+    let prims = decode_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
+    Ok(DecodedMesh { prims, scene: None })
 }
 
-fn concat_blob(bytes: &[u8]) -> Result<&[u8], &'static str> {
-    let mut i = 6usize;
-    let nprims = read_u32_le(bytes, &mut i)? as usize;
-    for _ in 0..nprims {
-        let _ = read_u32_le(bytes, &mut i)?;
-        let _ = read_u32_le(bytes, &mut i)?;
-        let _ = read_u32_le(bytes, &mut i)?;
-        let mode = read_u32_le(bytes, &mut i)?;
-        if mode > 6 {
-            return Err("mode");
-        }
-        if i >= bytes.len() {
-            return Err("nattr");
-        }
-        let nattr = bytes[i] as usize;
-        i += 1;
-        for _ in 0..nattr {
-            if i >= bytes.len() {
-                return Err("namelen");
-            }
-            let nlen = bytes[i] as usize;
-            i += 1;
-            let next = i
-                .checked_add(nlen)
-                .and_then(|v| v.checked_add(1 + 4 + 4))
-                .ok_or("attr hdr")?;
-            if next > bytes.len() {
-                return Err("attr hdr");
-            }
-            i = next;
-        }
-        let next = i.checked_add(4).ok_or("idx len")?;
-        if next > bytes.len() {
-            return Err("idx len");
-        }
-        i = next;
-    }
-    let plen = read_u32_le(bytes, &mut i)? as usize;
-    if i.checked_add(plen) != Some(bytes.len()) {
-        return Err("concat");
-    }
-    Ok(&bytes[i..])
+/// Full decode path: decodes both the Mesh Section and optional Scene Section for `unpack_glb`.
+pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
+    let hdr = read_header(bytes)?;
+    let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
+    let prims = decode_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
+    let scene = if hdr.has_scene() {
+        Some(decode_scene_section(&bytes[mesh_end..], &prims)?)
+    } else {
+        None
+    };
+    Ok(DecodedMesh { prims, scene })
 }
 
-fn decode_concat(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
-    let packed = concat_blob(bytes)?;
-    let cat = lz::decompress(packed)?;
-    let mut i = 6usize;
-    let nprims = read_u32_le(bytes, &mut i)? as usize;
-    let mut cat_i = 0usize;
+fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>, &'static str> {
+    // Each primitive header is at least 17 bytes.
+    if nprims > mesh_bytes.len() / 17 {
+        return Err("nprims");
+    }
+    let mut i = 0usize;
     let mut prims = Vec::with_capacity(nprims);
     for _ in 0..nprims {
-        let vertex_count = read_u32_le(bytes, &mut i)?;
-        let index_count = read_u32_le(bytes, &mut i)?;
-        let index_comp_type = read_u32_le(bytes, &mut i)?;
-        let mode = read_u32_le(bytes, &mut i)?;
+        let vertex_count = read_u32_le(mesh_bytes, &mut i)?;
+        let index_count = read_u32_le(mesh_bytes, &mut i)?;
+        let index_comp_type = read_u16_le(mesh_bytes, &mut i)? as u32;
+        if i + 3 > mesh_bytes.len() {
+            return Err("prim hdr");
+        }
+        let mode = mesh_bytes[i] as u32;
+        i += 1;
         if mode > 6 {
             return Err("mode");
         }
-        if i >= bytes.len() {
-            return Err("nattr");
-        }
-        let nattr = bytes[i] as usize;
+        let nattr = mesh_bytes[i] as usize;
         i += 1;
+        if nattr == 0 {
+            return Err("no attrs");
+        }
+        let idx_codec = mesh_bytes[i];
+        i += 1;
+        let idx_plen = read_u32_le(mesh_bytes, &mut i)? as usize;
+        let idx_end = i.checked_add(idx_plen).ok_or("idx payload")?;
+        if idx_end > mesh_bytes.len() {
+            return Err("idx payload");
+        }
+        let (indices, idx_u32s) =
+            decode_indices(idx_codec, &mesh_bytes[i..idx_end], index_comp_type, index_count)?;
+        i = idx_end;
+
+        let pred_plan = if mode == 4 && !idx_u32s.is_empty() {
+            build_pred_plan(&idx_u32s, vertex_count)
+        } else {
+            None
+        };
+
         let mut attrs = Vec::with_capacity(nattr);
         for _ in 0..nattr {
-            if i >= bytes.len() {
-                return Err("namelen");
-            }
-            let nlen = bytes[i] as usize;
-            i += 1;
-            let hdr_end = i
-                .checked_add(nlen)
-                .and_then(|v| v.checked_add(1 + 4 + 4))
-                .ok_or("attr hdr")?;
-            if hdr_end > bytes.len() {
+            if i >= mesh_bytes.len() {
                 return Err("attr hdr");
             }
-            let name_end = i + nlen;
-            let name =
-                String::from_utf8(bytes[i..name_end].to_vec()).map_err(|_| "name utf8")?;
-            i = name_end;
-            let ncomp = bytes[i];
+            let nlen = mesh_bytes[i] as usize;
             i += 1;
-            if ncomp == 0 || ncomp > 4 {
-                return Err("ncomp");
+            if nlen == 0 {
+                return Err("name");
             }
-            let count = read_u32_le(bytes, &mut i)?;
-            let plen = read_u32_le(bytes, &mut i)? as usize;
-            let cat_end = cat_i.checked_add(plen).ok_or("attr cat")?;
-            if cat_end > cat.len() {
-                return Err("attr cat");
+            let name_end = i.checked_add(nlen).ok_or("attr hdr")?;
+            if name_end > mesh_bytes.len() {
+                return Err("attr hdr");
             }
-            let payload = &cat[cat_i..cat_end];
-            cat_i = cat_end;
-            let raw = decode_attr_payload(payload, ncomp, count)?;
+            let name = String::from_utf8(mesh_bytes[i..name_end].to_vec()).map_err(|_| "name utf8")?;
+            i = name_end;
+            let comp_type = read_u16_le(mesh_bytes, &mut i)? as u32;
+            if i + 3 > mesh_bytes.len() {
+                return Err("attr hdr");
+            }
+            let ncomp = mesh_bytes[i];
+            i += 1;
+            let attr_flags = mesh_bytes[i];
+            i += 1;
+            if (attr_flags & !ATTR_NORMALIZED) != 0 {
+                return Err("attr flags");
+            }
+            let normalized = (attr_flags & ATTR_NORMALIZED) != 0;
+            let attr_codec = mesh_bytes[i];
+            i += 1;
+            let attr_plen = read_u32_le(mesh_bytes, &mut i)? as usize;
+            let attr_end = i.checked_add(attr_plen).ok_or("attr payload")?;
+            if attr_end > mesh_bytes.len() {
+                return Err("attr payload");
+            }
+            let raw = decode_attr(
+                attr_codec,
+                &mesh_bytes[i..attr_end],
+                comp_type,
+                ncomp,
+                vertex_count,
+                pred_plan.as_ref(),
+            )?;
+            i = attr_end;
             attrs.push(AttrStream {
                 name,
+                comp_type,
                 ncomp,
-                count,
+                normalized,
+                count: vertex_count,
                 bytes: raw,
             });
         }
-        let plen = read_u32_le(bytes, &mut i)? as usize;
-        let cat_end = cat_i.checked_add(plen).ok_or("idx cat")?;
-        if cat_end > cat.len() {
-            return Err("idx cat");
-        }
-        let payload = &cat[cat_i..cat_end];
-        cat_i = cat_end;
-        let indices = decode_index_payload(payload, index_comp_type, index_count)?;
+
         prims.push(PrimMesh {
             vertex_count,
             index_count,
@@ -341,79 +321,153 @@ fn decode_concat(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
             indices,
         });
     }
-    if cat_i != cat.len() {
-        return Err("cat trailing");
+    if i != mesh_bytes.len() {
+        return Err("mesh trailing");
     }
-    Ok(DecodedMesh { prims })
+    Ok(prims)
 }
 
-fn decode_attr_payload(payload: &[u8], ncomp: u8, count: u32) -> Result<Vec<u8>, &'static str> {
-    if ncomp == 0 || ncomp > 4 {
-        return Err("ncomp");
-    }
-    let ncomp_u = ncomp as usize;
-    let hdr_len = ncomp_u
-        .checked_mul(8)
-        .and_then(|v| v.checked_add(1))
-        .ok_or("attr payload")?;
-    if payload.len() < hdr_len {
-        return Err("attr payload");
-    }
-    let mut mins = [0.0f32; 4];
-    let mut maxs = [0.0f32; 4];
-    let mut i = 0usize;
-    for c in 0..ncomp_u {
-        let mn = f32::from_le_bytes(payload[i..i + 4].try_into().unwrap());
-        i += 4;
-        let mx = f32::from_le_bytes(payload[i..i + 4].try_into().unwrap());
-        i += 4;
-        if !mn.is_finite() || !mx.is_finite() {
-            return Err("non-finite bounds");
+fn compress_optional_rans4(raw: &[u8]) -> (u8, Vec<u8>) {
+    if raw.len() >= 64 {
+        let comp = encode_rans4(raw);
+        if comp.len() < raw.len() {
+            return (1, comp);
         }
-        mins[c] = mn;
-        maxs[c] = mx;
     }
-    let tag = payload[i];
-    i += 1;
-    reconstruct_quant_attr(
-        &payload[i..],
-        &mins[..ncomp_u],
-        &maxs[..ncomp_u],
-        ncomp_u,
-        count as usize,
-        tag,
-    )
+    (0, raw.to_vec())
 }
 
-fn decode_index_payload(
-    payload: &[u8],
-    comp_type: u32,
-    count: u32,
+fn decompress_optional_rans4(
+    codec: u8,
+    comp: &[u8],
+    raw_len: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    if count == 0 {
-        if comp_type != 0 && !matches!(comp_type, 5121 | 5123 | 5125) {
-            return Err("ict");
+    if raw_len > MAX_SCENE_BYTES {
+        return Err("scene overflow");
+    }
+    match codec {
+        0 => {
+            if comp.len() != raw_len {
+                return Err("scene raw len");
+            }
+            Ok(comp.to_vec())
         }
-        if !payload.is_empty() {
-            return Err("idx payload");
+        1 => decode_rans4(comp, raw_len),
+        _ => Err("scene codec"),
+    }
+}
+
+fn encode_scene_section(
+    scene: &SceneSkeleton,
+    prims: &[PrimMesh],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    if scene.bindings.len() != prims.len() {
+        return Err("scene bindings");
+    }
+    let json_raw_len = u32::try_from(scene.template_json.len()).map_err(|_| "scene json len")?;
+    let (json_codec, json_comp) = compress_optional_rans4(&scene.template_json);
+    write_u32_le(out, json_raw_len);
+    out.push(json_codec);
+    write_u32_le(
+        out,
+        u32::try_from(json_comp.len()).map_err(|_| "scene json len")?,
+    );
+    out.extend_from_slice(&json_comp);
+
+    for (prim, bind) in prims.iter().zip(scene.bindings.iter()) {
+        if bind.attr_accs.len() != prim.attrs.len() {
+            return Err("scene bindings");
         }
-        return Ok(Vec::new());
+        write_u32_le(out, bind.idx_acc);
+        for &acc in &bind.attr_accs {
+            write_u32_le(out, acc);
+        }
     }
-    if payload.is_empty() {
-        return Err("idx payload");
+
+    let other_raw_len = u32::try_from(scene.other_bin.len()).map_err(|_| "other bin len")?;
+    let (other_codec, other_comp) = compress_optional_rans4(&scene.other_bin);
+    out.push(other_codec);
+    write_u32_le(out, other_raw_len);
+    write_u32_le(
+        out,
+        u32::try_from(other_comp.len()).map_err(|_| "other bin len")?,
+    );
+    out.extend_from_slice(&other_comp);
+
+    write_u32_le(
+        out,
+        u32::try_from(scene.image_bin.len()).map_err(|_| "image bin len")?,
+    );
+    out.extend_from_slice(&scene.image_bin);
+    Ok(())
+}
+
+fn decode_scene_section(
+    scene_bytes: &[u8],
+    prims: &[PrimMesh],
+) -> Result<SceneSkeleton, &'static str> {
+    let mut i = 0usize;
+    let json_raw_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    if i >= scene_bytes.len() {
+        return Err("scene hdr");
     }
-    let tag = payload[0];
-    let data = &payload[1..];
-    if tag == 0 {
-        return restore_indices(data, comp_type, count);
+    let json_codec = scene_bytes[i];
+    i += 1;
+    let json_comp_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    let json_end = i.checked_add(json_comp_len).ok_or("scene json")?;
+    if json_end > scene_bytes.len() {
+        return Err("scene json");
     }
-    reconstruct_indices(data, tag, comp_type, count as usize)
+    let template_json =
+        decompress_optional_rans4(json_codec, &scene_bytes[i..json_end], json_raw_len)?;
+    i = json_end;
+
+    let mut bindings = Vec::with_capacity(prims.len());
+    for prim in prims {
+        let idx_acc = read_u32_le(scene_bytes, &mut i)?;
+        let mut attr_accs = Vec::with_capacity(prim.attrs.len());
+        for _ in 0..prim.attrs.len() {
+            attr_accs.push(read_u32_le(scene_bytes, &mut i)?);
+        }
+        bindings.push(PrimBinding { idx_acc, attr_accs });
+    }
+
+    if i >= scene_bytes.len() {
+        return Err("scene other");
+    }
+    let other_codec = scene_bytes[i];
+    i += 1;
+    let other_raw_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    let other_comp_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    let other_end = i.checked_add(other_comp_len).ok_or("scene other")?;
+    if other_end > scene_bytes.len() {
+        return Err("scene other");
+    }
+    let other_bin =
+        decompress_optional_rans4(other_codec, &scene_bytes[i..other_end], other_raw_len)?;
+    i = other_end;
+
+    let image_len = read_u32_le(scene_bytes, &mut i)? as usize;
+    let image_end = i.checked_add(image_len).ok_or("scene image")?;
+    if image_end != scene_bytes.len() {
+        return Err("scene trailing");
+    }
+    let image_bin = scene_bytes[i..image_end].to_vec();
+
+    Ok(SceneSkeleton {
+        template_json,
+        bindings,
+        other_bin,
+        image_bin,
+    })
 }
 
 pub fn compare_quant(orig: &GlbMesh, decoded: &DecodedMesh) -> Result<QuantError, &'static str> {
     let mut err = QuantError {
         counts_ok: true,
         indices_ok: true,
+        int_attrs_ok: true,
         ..QuantError::default()
     };
     if orig.prims.len() != decoded.prims.len() {
@@ -423,6 +477,8 @@ pub fn compare_quant(orig: &GlbMesh, decoded: &DecodedMesh) -> Result<QuantError
     for (a, b) in orig.prims.iter().zip(decoded.prims.iter()) {
         if a.vertex_count != b.vertex_count
             || a.index_count != b.index_count
+            || a.index_comp_type != b.index_comp_type
+            || a.mode != b.mode
             || a.attrs.len() != b.attrs.len()
         {
             err.counts_ok = false;
@@ -431,8 +487,19 @@ pub fn compare_quant(orig: &GlbMesh, decoded: &DecodedMesh) -> Result<QuantError
             err.indices_ok = false;
         }
         for (x, y) in a.attrs.iter().zip(b.attrs.iter()) {
-            if x.name != y.name || x.ncomp != y.ncomp || x.count != y.count {
+            if x.name != y.name
+                || x.comp_type != y.comp_type
+                || x.ncomp != y.ncomp
+                || x.normalized != y.normalized
+                || x.count != y.count
+            {
                 err.counts_ok = false;
+                continue;
+            }
+            if x.comp_type != 5126 {
+                if x.bytes != y.bytes {
+                    err.int_attrs_ok = false;
+                }
                 continue;
             }
             let fa = f32s(&x.bytes)?;
@@ -453,6 +520,18 @@ pub fn compare_quant(orig: &GlbMesh, decoded: &DecodedMesh) -> Result<QuantError
                     }
                 }
             }
+            if x.name == "NORMAL" && x.ncomp == 3 {
+                let n = x.count as usize;
+                for i in 0..n {
+                    let deg = normal_angle_deg(
+                        [fa[i * 3], fa[i * 3 + 1], fa[i * 3 + 2]],
+                        [fb[i * 3], fb[i * 3 + 1], fb[i * 3 + 2]],
+                    );
+                    if deg > err.max_normal_deg {
+                        err.max_normal_deg = deg;
+                    }
+                }
+            }
             for i in 0..fa.len() {
                 let d = (fa[i] - fb[i]).abs();
                 if d > err.max_attr_abs {
@@ -464,325 +543,33 @@ pub fn compare_quant(orig: &GlbMesh, decoded: &DecodedMesh) -> Result<QuantError
     Ok(err)
 }
 
-pub(crate) fn libm_sqrt(x: f32) -> f32 {
-    if x.is_nan() {
-        return f32::NAN;
+fn asin_unit_f32(u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    if u <= 0.5 {
+        let u2 = u * u;
+        u * (1.0
+            + u2 * (1.0 / 6.0
+                + u2 * (3.0 / 40.0 + u2 * (5.0 / 112.0 + u2 * (35.0 / 1152.0)))))
+    } else {
+        let v = libm_sqrt(0.5 * (1.0 - u));
+        let v2 = v * v;
+        let av = v
+            * (1.0
+                + v2 * (1.0 / 6.0
+                    + v2 * (3.0 / 40.0 + v2 * (5.0 / 112.0 + v2 * (35.0 / 1152.0)))));
+        core::f32::consts::FRAC_PI_2 - 2.0 * av
     }
-    if x <= 0.0 {
+}
+
+fn normal_angle_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let la = libm_sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    let lb = libm_sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+    if la <= 0.0 || lb <= 0.0 {
         return 0.0;
     }
-    if x.is_infinite() {
-        return f32::INFINITY;
-    }
-    let (scaled, post) = if x < f32::MIN_POSITIVE {
-        (x * 16_777_216.0, 1.0 / 4096.0)
-    } else {
-        (x, 1.0)
-    };
-    let mut g = f32::from_bits((scaled.to_bits() >> 1) + 0x1fc0_0000);
-    for _ in 0..6 {
-        g = 0.5 * (g + scaled / g);
-    }
-    g * post
-}
-
-fn bitpack_expected_len(total_elems: usize, bits: u8) -> Result<usize, &'static str> {
-    let total_bits = (total_elems as u64)
-        .checked_mul(bits as u64)
-        .ok_or("bitpack overflow")?;
-    let payload_bytes = usize::try_from(total_bits.div_ceil(8)).map_err(|_| "bitpack overflow")?;
-    1usize.checked_add(payload_bytes).ok_or("bitpack overflow")
-}
-
-fn reconstruct_quant_attr(
-    data: &[u8],
-    mins: &[f32],
-    maxs: &[f32],
-    ncomp: usize,
-    count: usize,
-    tag: u8,
-) -> Result<Vec<u8>, &'static str> {
-    let total_elems = count.checked_mul(ncomp).ok_or("attr overflow")?;
-    let nbytes = total_elems.checked_mul(4).ok_or("attr overflow")?;
-    match tag {
-        0 => {
-            let expect = total_elems.checked_mul(2).ok_or("q16 len")?;
-            if data.len() != expect {
-                return Err("q16 len");
-            }
-            let mut out = Vec::with_capacity(nbytes);
-            let mut j = 0usize;
-            for _ in 0..count {
-                for c in 0..ncomp {
-                    let q = read_u16_le(data, &mut j)?;
-                    out.extend_from_slice(&dequantize(q, mins[c], maxs[c]).to_le_bytes());
-                }
-            }
-            Ok(out)
-        }
-        1 => {
-            // Every vbyte element consumes at least 1 byte.
-            if total_elems > data.len() {
-                return Err("vbyte eof");
-            }
-            let mut out = Vec::with_capacity(nbytes);
-            let mut i = 0usize;
-            if ncomp == 3 {
-                let mut px = 0u16;
-                let mut py = 0u16;
-                let mut pz = 0u16;
-                for _ in 0..count {
-                    let zx = read_vbyte_fast(data, &mut i)?;
-                    let zy = read_vbyte_fast(data, &mut i)?;
-                    let zz = read_vbyte_fast(data, &mut i)?;
-                    px = (px as i32).wrapping_add(unzigzag_u32(zx)) as u16;
-                    py = (py as i32).wrapping_add(unzigzag_u32(zy)) as u16;
-                    pz = (pz as i32).wrapping_add(unzigzag_u32(zz)) as u16;
-                    out.extend_from_slice(&dequantize(px, mins[0], maxs[0]).to_le_bytes());
-                    out.extend_from_slice(&dequantize(py, mins[1], maxs[1]).to_le_bytes());
-                    out.extend_from_slice(&dequantize(pz, mins[2], maxs[2]).to_le_bytes());
-                }
-            } else {
-                let mut prev = [0u16; 4];
-                for _ in 0..count {
-                    for c in 0..ncomp {
-                        let z = read_vbyte_fast(data, &mut i)?;
-                        let q = (prev[c] as i32).wrapping_add(unzigzag_u32(z)) as u16;
-                        prev[c] = q;
-                        out.extend_from_slice(&dequantize(q, mins[c], maxs[c]).to_le_bytes());
-                    }
-                }
-            }
-            if i != data.len() {
-                return Err("vbyte trailing");
-            }
-            Ok(out)
-        }
-        2 => {
-            if data.is_empty() {
-                return Err("bitpack empty");
-            }
-            let bits = data[0];
-            if bits == 0 || bits > 32 {
-                return Err("bitpack bits");
-            }
-            let expect_len = bitpack_expected_len(total_elems, bits)?;
-            if data.len() != expect_len {
-                return Err("bitpack len");
-            }
-            let mask = if bits == 32 {
-                u32::MAX
-            } else {
-                (1u32 << bits) - 1
-            };
-            let mut out = Vec::with_capacity(nbytes);
-            let mut acc = 0u64;
-            let mut nb = 0u8;
-            let mut i = 1usize;
-            let mut prev = [0u16; 4];
-            for _ in 0..count {
-                for c in 0..ncomp {
-                    while nb < bits {
-                        if i >= data.len() {
-                            return Err("bitpack eof");
-                        }
-                        acc |= (data[i] as u64) << nb;
-                        i += 1;
-                        nb += 8;
-                    }
-                    let z = (acc as u32) & mask;
-                    acc >>= bits;
-                    nb -= bits;
-                    let q = (prev[c] as i32).wrapping_add(unzigzag_u32(z)) as u16;
-                    prev[c] = q;
-                    out.extend_from_slice(&dequantize(q, mins[c], maxs[c]).to_le_bytes());
-                }
-            }
-            if i != data.len() {
-                return Err("bitpack trailing");
-            }
-            Ok(out)
-        }
-        _ => Err("quant tag"),
-    }
-}
-
-fn read_vbyte_fast(bytes: &[u8], i: &mut usize) -> Result<u32, &'static str> {
-    if *i >= bytes.len() {
-        return Err("vbyte eof");
-    }
-    let b0 = bytes[*i];
-    *i += 1;
-    if b0 < 128 {
-        return Ok(b0 as u32);
-    }
-    let mut v = (b0 & 0x7f) as u32;
-    let mut shift = 7u32;
-    loop {
-        if *i >= bytes.len() {
-            return Err("vbyte eof");
-        }
-        let b = bytes[*i];
-        *i += 1;
-        if shift == 28 && b >= 16 {
-            return Err("vbyte overflow");
-        }
-        v |= ((b & 0x7f) as u32) << shift;
-        if b < 128 {
-            return Ok(v);
-        }
-        shift += 7;
-        if shift > 28 {
-            return Err("vbyte overflow");
-        }
-    }
-}
-
-fn index_comp_width(comp_type: u32) -> Result<usize, &'static str> {
-    match comp_type {
-        5121 => Ok(1),
-        5123 => Ok(2),
-        5125 => Ok(4),
-        _ => Err("ict"),
-    }
-}
-
-fn reconstruct_indices(
-    data: &[u8],
-    tag: u8,
-    comp_type: u32,
-    count: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let width = index_comp_width(comp_type)?;
-    let nbytes = count.checked_mul(width).ok_or("idx overflow")?;
-    let mut prev = 0i32;
-    match tag {
-        1 => {
-            if count > data.len() {
-                return Err("vbyte eof");
-            }
-            let mut out = Vec::with_capacity(nbytes);
-            let mut i = 0usize;
-            for _ in 0..count {
-                let z = read_vbyte_fast(data, &mut i)?;
-                let v = prev.wrapping_add(unzigzag_u32(z)) as u32;
-                prev = v as i32;
-                push_index(&mut out, v, comp_type)?;
-            }
-            if i != data.len() {
-                return Err("vbyte trailing");
-            }
-            Ok(out)
-        }
-        2 => {
-            if data.is_empty() {
-                return Err("bitpack empty");
-            }
-            let bits = data[0];
-            if bits == 0 || bits > 32 {
-                return Err("bitpack bits");
-            }
-            let expect_len = bitpack_expected_len(count, bits)?;
-            if data.len() != expect_len {
-                return Err("bitpack len");
-            }
-            let mask = if bits == 32 {
-                u32::MAX
-            } else {
-                (1u32 << bits) - 1
-            };
-            let mut out = Vec::with_capacity(nbytes);
-            let mut acc = 0u64;
-            let mut nb = 0u8;
-            let mut i = 1usize;
-            for _ in 0..count {
-                while nb < bits {
-                    if i >= data.len() {
-                        return Err("bitpack eof");
-                    }
-                    acc |= (data[i] as u64) << nb;
-                    i += 1;
-                    nb += 8;
-                }
-                let z = (acc as u32) & mask;
-                acc >>= bits;
-                nb -= bits;
-                let v = prev.wrapping_add(unzigzag_u32(z)) as u32;
-                prev = v as i32;
-                push_index(&mut out, v, comp_type)?;
-            }
-            if i != data.len() {
-                return Err("bitpack trailing");
-            }
-            Ok(out)
-        }
-        _ => Err("idx tag"),
-    }
-}
-
-fn push_index(out: &mut Vec<u8>, v: u32, comp_type: u32) -> Result<(), &'static str> {
-    match comp_type {
-        5121 => {
-            let b = u8::try_from(v).map_err(|_| "u8 idx overflow")?;
-            out.push(b);
-            Ok(())
-        }
-        5123 => {
-            let s = u16::try_from(v).map_err(|_| "u16 idx overflow")?;
-            out.extend_from_slice(&s.to_le_bytes());
-            Ok(())
-        }
-        5125 => {
-            out.extend_from_slice(&v.to_le_bytes());
-            Ok(())
-        }
-        _ => Err("ict"),
-    }
-}
-
-fn zigzag_delta_u32(ids: &[u32]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(ids.len());
-    let mut prev = 0i32;
-    for &v in ids {
-        let d = (v as i32).wrapping_sub(prev);
-        out.push(zigzag_i32(d));
-        prev = v as i32;
-    }
-    out
-}
-
-fn restore_indices(data: &[u8], comp_type: u32, count: u32) -> Result<Vec<u8>, &'static str> {
-    let width = index_comp_width(comp_type)?;
-    let expect = (count as usize)
-        .checked_mul(width)
-        .ok_or("idx overflow")?;
-    if data.len() != expect {
-        return Err("idx raw len");
-    }
-    Ok(data.to_vec())
-}
-
-fn quantize(v: f32, mn: f32, mx: f32) -> u16 {
-    let span = (mx as f64) - (mn as f64);
-    if span <= 0.0 || !span.is_finite() {
-        return 0;
-    }
-    let t = (((v as f64) - (mn as f64)) / span) * 65535.0;
-    let r = (t + 0.5) as i64;
-    if r <= 0 {
-        0
-    } else if r >= 65535 {
-        65535
-    } else {
-        r as u16
-    }
-}
-
-fn dequantize(q: u16, mn: f32, mx: f32) -> f32 {
-    let span = (mx as f64) - (mn as f64);
-    if span <= 0.0 || !span.is_finite() {
-        mn
-    } else {
-        ((mn as f64) + (q as f64) * span / 65535.0) as f32
-    }
+    let dx = a[0] / la - b[0] / lb;
+    let dy = a[1] / la - b[1] / lb;
+    let dz = a[2] / la - b[2] / lb;
+    let d = libm_sqrt(dx * dx + dy * dy + dz * dz);
+    2.0 * asin_unit_f32(0.5 * d) * (180.0 / core::f32::consts::PI)
 }
