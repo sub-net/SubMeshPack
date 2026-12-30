@@ -21,6 +21,8 @@ pub mod index_codec;
 pub mod int_codec;
 pub mod json;
 pub mod rans;
+#[cfg(feature = "simd")]
+pub mod simd;
 
 pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
 pub use codec::{

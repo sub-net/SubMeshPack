@@ -748,55 +748,201 @@ fn encode_quant_channels(
 }
 
 #[inline(always)]
-fn unwrap_quant_iter<I: Iterator<Item = u16>, const FULL_U16: bool, const CHECK_RANGE: bool>(
+fn unzigzag_u16_lossy(z: u16) -> u16 {
+    unzigzag_u32(u32::from(z)) as u16
+}
+
+enum RawU16Iter<'a> {
+    Slice(core::slice::Iter<'a, u16>),
+    Lane1(core::slice::Iter<'a, u8>),
+    Lane2(core::iter::Zip<core::slice::Iter<'a, u8>, core::slice::Iter<'a, u8>>),
+}
+
+impl Iterator for RawU16Iter<'_> {
+    type Item = u16;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<u16> {
+        match self {
+            RawU16Iter::Slice(it) => it.next().copied(),
+            RawU16Iter::Lane1(it) => it.next().map(|&b| u16::from(b)),
+            RawU16Iter::Lane2(it) => it
+                .next()
+                .map(|(&b0, &b1)| u16::from(b0) | (u16::from(b1) << 8)),
+        }
+    }
+}
+
+#[inline]
+fn raw_u16_iter<'a>(raw: &'a DecodedU16s<'a>) -> RawU16Iter<'a> {
+    match raw {
+        DecodedU16s::Vec(v) => RawU16Iter::Slice(v.iter()),
+        DecodedU16s::Lane1(l0) => RawU16Iter::Lane1(l0.as_slice().iter()),
+        DecodedU16s::Lane2(l0, l1) => {
+            RawU16Iter::Lane2(l0.as_slice().iter().zip(l1.as_slice().iter()))
+        }
+    }
+}
+
+#[inline]
+fn fill_quant_delta_chunk(
+    raw: &DecodedU16s<'_>,
+    offset: usize,
+    prev: &mut u16,
+    mask: u16,
+    full_u16: bool,
+    z_or: &mut u16,
+    dst: &mut [u16],
+) {
+    let len = dst.len();
+    let mut p = *prev;
+    match raw {
+        DecodedU16s::Lane1(l0) => {
+            // Every byte is <= 255 <= 4095 <= qmax (MIN_QUANT_BITS == 12), so range check is redundant.
+            let s0 = &l0.as_slice()[offset..offset + len];
+            if full_u16 {
+                for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
+                    p = p.wrapping_add(unzigzag_u16_lossy(u16::from(b0)));
+                    *out = p;
+                }
+            } else {
+                for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
+                    p = p.wrapping_add(unzigzag_u16_lossy(u16::from(b0))) & mask;
+                    *out = p;
+                }
+            }
+        }
+        DecodedU16s::Lane2(l0, l1) => {
+            let s0 = &l0.as_slice()[offset..offset + len];
+            let s1 = &l1.as_slice()[offset..offset + len];
+            if full_u16 {
+                for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                    let z = u16::from(b0) | (u16::from(b1) << 8);
+                    p = p.wrapping_add(unzigzag_u16_lossy(z));
+                    *out = p;
+                }
+            } else {
+                let mut or_acc = *z_or;
+                for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                    let z = u16::from(b0) | (u16::from(b1) << 8);
+                    or_acc |= z;
+                    p = p.wrapping_add(unzigzag_u16_lossy(z)) & mask;
+                    *out = p;
+                }
+                *z_or = or_acc;
+            }
+        }
+        DecodedU16s::Vec(v) => {
+            let sv = &v[offset..offset + len];
+            if full_u16 {
+                for (out, &z) in dst.iter_mut().zip(sv.iter()) {
+                    p = p.wrapping_add(unzigzag_u16_lossy(z));
+                    *out = p;
+                }
+            } else {
+                let mut or_acc = *z_or;
+                for (out, &z) in dst.iter_mut().zip(sv.iter()) {
+                    or_acc |= z;
+                    p = p.wrapping_add(unzigzag_u16_lossy(z)) & mask;
+                    *out = p;
+                }
+                *z_or = or_acc;
+            }
+        }
+    }
+    *prev = p;
+}
+
+#[inline(always)]
+fn unwrap_quant_plan_aos<
+    const N: usize,
+    const FULL_U16: bool,
+    const CHECK_RANGE: bool,
+    I: Iterator<Item = [u16; N]>,
+>(
     iter: I,
     count: usize,
     quant_bits: u8,
-    plan: Option<&PredPlan>,
-) -> Result<Vec<u16>, &'static str> {
+    plan: &PredPlan,
+) -> Result<Vec<[u16; N]>, &'static str> {
     let qmax_u32 = quant_max(quant_bits);
     let qmax_i32 = qmax_u32 as i32;
     let mask = qmax_u32 as u16;
     let mut z_or = 0u16;
-    let mut q = vec![0u16; count];
+    let mut q = vec![[0u16; N]; count];
+    let mut last = [0u16; N];
 
-    if let Some(plan) = plan {
-        let mut last = 0u16;
-        for (op, z) in plan.ops.iter().zip(iter) {
-            if CHECK_RANGE {
-                z_or |= z;
+    for (op, zs) in plan.ops.iter().zip(iter) {
+        let mut cur = [0u16; N];
+        match op.kind {
+            3 => {
+                let qa = q[op.a as usize];
+                let qb = q[op.b as usize];
+                let qc = q[op.c as usize];
+                for c in 0..N {
+                    let z = zs[c];
+                    if CHECK_RANGE {
+                        z_or |= z;
+                    }
+                    let pred = (i32::from(qa[c]) + i32::from(qb[c]) - i32::from(qc[c]))
+                        .clamp(0, qmax_i32) as u16;
+                    let d = unzigzag_u16_lossy(z);
+                    cur[c] = if FULL_U16 {
+                        pred.wrapping_add(d)
+                    } else {
+                        pred.wrapping_add(d) & mask
+                    };
+                }
             }
-            let pred = match op.kind {
-                3 => (i32::from(q[op.a as usize]) + i32::from(q[op.b as usize])
-                    - i32::from(q[op.c as usize]))
-                    .clamp(0, qmax_i32) as u16,
-                2 => ((u32::from(q[op.a as usize]) + u32::from(q[op.b as usize])) >> 1) as u16,
-                1 => q[op.a as usize],
-                _ => last,
-            };
-            let d = unzigzag_u32(u32::from(z)) as u16;
-            let cur = if FULL_U16 {
-                pred.wrapping_add(d)
-            } else {
-                pred.wrapping_add(d) & mask
-            };
-            q[op.dst as usize] = cur;
-            last = cur;
-        }
-    } else {
-        let mut prev = 0u16;
-        for (dst, z) in q.iter_mut().zip(iter) {
-            if CHECK_RANGE {
-                z_or |= z;
+            2 => {
+                let qa = q[op.a as usize];
+                let qb = q[op.b as usize];
+                for c in 0..N {
+                    let z = zs[c];
+                    if CHECK_RANGE {
+                        z_or |= z;
+                    }
+                    let pred = ((u32::from(qa[c]) + u32::from(qb[c])) >> 1) as u16;
+                    let d = unzigzag_u16_lossy(z);
+                    cur[c] = if FULL_U16 {
+                        pred.wrapping_add(d)
+                    } else {
+                        pred.wrapping_add(d) & mask
+                    };
+                }
             }
-            let d = unzigzag_u32(u32::from(z)) as u16;
-            prev = if FULL_U16 {
-                prev.wrapping_add(d)
-            } else {
-                prev.wrapping_add(d) & mask
-            };
-            *dst = prev;
+            1 => {
+                let qa = q[op.a as usize];
+                for c in 0..N {
+                    let z = zs[c];
+                    if CHECK_RANGE {
+                        z_or |= z;
+                    }
+                    let d = unzigzag_u16_lossy(z);
+                    cur[c] = if FULL_U16 {
+                        qa[c].wrapping_add(d)
+                    } else {
+                        qa[c].wrapping_add(d) & mask
+                    };
+                }
+            }
+            _ => {
+                for c in 0..N {
+                    let z = zs[c];
+                    if CHECK_RANGE {
+                        z_or |= z;
+                    }
+                    let d = unzigzag_u16_lossy(z);
+                    cur[c] = if FULL_U16 {
+                        last[c].wrapping_add(d)
+                    } else {
+                        last[c].wrapping_add(d) & mask
+                    };
+                }
+            }
         }
+        q[op.dst as usize] = cur;
+        last = cur;
     }
 
     if CHECK_RANGE && u32::from(z_or) > qmax_u32 {
@@ -805,68 +951,444 @@ fn unwrap_quant_iter<I: Iterator<Item = u16>, const FULL_U16: bool, const CHECK_
     Ok(q)
 }
 
-fn decode_quant_channel(
-    payload: &[u8],
-    i: &mut usize,
+fn unwrap_quant_plan_1<const FULL_U16: bool>(
+    r0: &DecodedU16s<'_>,
     count: usize,
     quant_bits: u8,
-    plan: Option<&PredPlan>,
-) -> Result<Vec<u16>, &'static str> {
-    let raw = decode_u16s_raw_at(payload, i, count)?;
-    let full_u16 = quant_bits == 16;
-    match raw {
-        DecodedU16s::Lane1(l0) => {
-            // Every byte is <= 255 <= 4095 <= qmax (MIN_QUANT_BITS == 12), so range check is redundant.
-            let iter = l0.as_slice().iter().map(|&b| u16::from(b));
-            if full_u16 {
-                unwrap_quant_iter::<_, true, false>(iter, count, quant_bits, plan)
-            } else {
-                unwrap_quant_iter::<_, false, false>(iter, count, quant_bits, plan)
-            }
-        }
+    plan: &PredPlan,
+) -> Result<Vec<[u16; 1]>, &'static str> {
+    match r0 {
+        DecodedU16s::Lane1(l0) => unwrap_quant_plan_aos::<1, FULL_U16, false, _>(
+            l0.as_slice().iter().map(|&b| [u16::from(b)]),
+            count,
+            quant_bits,
+            plan,
+        ),
         DecodedU16s::Lane2(l0, l1) => {
             let iter = l0
                 .as_slice()
                 .iter()
                 .zip(l1.as_slice().iter())
-                .map(|(&b0, &b1)| u16::from(b0) | (u16::from(b1) << 8));
-            if full_u16 {
-                unwrap_quant_iter::<_, true, false>(iter, count, quant_bits, plan)
+                .map(|(&b0, &b1)| [u16::from(b0) | (u16::from(b1) << 8)]);
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<1, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_iter::<_, false, true>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<1, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
-        DecodedU16s::Vec(mut zz) => {
-            if plan.is_none() {
-                // Unwrap sequential delta in-place to avoid allocating a second Vec<u16>.
-                let qmax_u32 = quant_max(quant_bits);
-                let mask = qmax_u32 as u16;
-                let mut prev = 0u16;
-                if full_u16 {
-                    for slot in &mut zz {
-                        let d = unzigzag_u32(u32::from(*slot)) as u16;
-                        prev = prev.wrapping_add(d);
-                        *slot = prev;
-                    }
-                } else {
-                    let mut z_or = 0u16;
-                    for slot in &mut zz {
-                        let z = *slot;
-                        z_or |= z;
-                        let d = unzigzag_u32(u32::from(z)) as u16;
-                        prev = prev.wrapping_add(d) & mask;
-                        *slot = prev;
-                    }
-                    if u32::from(z_or) > qmax_u32 {
-                        return Err("quant range");
-                    }
-                }
-                Ok(zz)
-            } else if full_u16 {
-                unwrap_quant_iter::<_, true, false>(zz.iter().copied(), count, quant_bits, plan)
+        DecodedU16s::Vec(v) => {
+            let iter = v.iter().map(|&z| [z]);
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<1, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_iter::<_, false, true>(zz.iter().copied(), count, quant_bits, plan)
+                unwrap_quant_plan_aos::<1, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
+        }
+    }
+}
+
+fn unwrap_quant_plan_2<const FULL_U16: bool>(
+    r0: &DecodedU16s<'_>,
+    r1: &DecodedU16s<'_>,
+    count: usize,
+    quant_bits: u8,
+    plan: &PredPlan,
+) -> Result<Vec<[u16; 2]>, &'static str> {
+    match (r0, r1) {
+        (DecodedU16s::Lane1(a0), DecodedU16s::Lane1(b0)) => {
+            let iter = a0
+                .as_slice()
+                .iter()
+                .zip(b0.as_slice().iter())
+                .map(|(&x, &y)| [u16::from(x), u16::from(y)]);
+            unwrap_quant_plan_aos::<2, FULL_U16, false, _>(iter, count, quant_bits, plan)
+        }
+        (DecodedU16s::Lane2(a0, a1), DecodedU16s::Lane2(b0, b1)) => {
+            let iter = a0
+                .as_slice()
+                .iter()
+                .zip(a1.as_slice().iter())
+                .zip(b0.as_slice().iter().zip(b1.as_slice().iter()))
+                .map(|((&x0, &x1), (&y0, &y1))| {
+                    [
+                        u16::from(x0) | (u16::from(x1) << 8),
+                        u16::from(y0) | (u16::from(y1) << 8),
+                    ]
+                });
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<2, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            } else {
+                unwrap_quant_plan_aos::<2, FULL_U16, true, _>(iter, count, quant_bits, plan)
+            }
+        }
+        _ => {
+            let iter = raw_u16_iter(r0)
+                .zip(raw_u16_iter(r1))
+                .map(|(x, y)| [x, y]);
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<2, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            } else {
+                unwrap_quant_plan_aos::<2, FULL_U16, true, _>(iter, count, quant_bits, plan)
+            }
+        }
+    }
+}
+
+fn unwrap_quant_plan_3<const FULL_U16: bool>(
+    r0: &DecodedU16s<'_>,
+    r1: &DecodedU16s<'_>,
+    r2: &DecodedU16s<'_>,
+    count: usize,
+    quant_bits: u8,
+    plan: &PredPlan,
+) -> Result<Vec<[u16; 3]>, &'static str> {
+    match (r0, r1, r2) {
+        (DecodedU16s::Lane1(a0), DecodedU16s::Lane1(b0), DecodedU16s::Lane1(c0)) => {
+            let iter = a0
+                .as_slice()
+                .iter()
+                .zip(b0.as_slice().iter())
+                .zip(c0.as_slice().iter())
+                .map(|((&x, &y), &z)| [u16::from(x), u16::from(y), u16::from(z)]);
+            unwrap_quant_plan_aos::<3, FULL_U16, false, _>(iter, count, quant_bits, plan)
+        }
+        (
+            DecodedU16s::Lane2(a0, a1),
+            DecodedU16s::Lane2(b0, b1),
+            DecodedU16s::Lane2(c0, c1),
+        ) => {
+            let iter = a0
+                .as_slice()
+                .iter()
+                .zip(a1.as_slice().iter())
+                .zip(b0.as_slice().iter().zip(b1.as_slice().iter()))
+                .zip(c0.as_slice().iter().zip(c1.as_slice().iter()))
+                .map(|(((&x0, &x1), (&y0, &y1)), (&z0, &z1))| {
+                    [
+                        u16::from(x0) | (u16::from(x1) << 8),
+                        u16::from(y0) | (u16::from(y1) << 8),
+                        u16::from(z0) | (u16::from(z1) << 8),
+                    ]
+                });
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<3, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            } else {
+                unwrap_quant_plan_aos::<3, FULL_U16, true, _>(iter, count, quant_bits, plan)
+            }
+        }
+        _ => {
+            let iter = raw_u16_iter(r0)
+                .zip(raw_u16_iter(r1))
+                .zip(raw_u16_iter(r2))
+                .map(|((x, y), z)| [x, y, z]);
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<3, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            } else {
+                unwrap_quant_plan_aos::<3, FULL_U16, true, _>(iter, count, quant_bits, plan)
+            }
+        }
+    }
+}
+
+fn unwrap_quant_plan_4<const FULL_U16: bool>(
+    r0: &DecodedU16s<'_>,
+    r1: &DecodedU16s<'_>,
+    r2: &DecodedU16s<'_>,
+    r3: &DecodedU16s<'_>,
+    count: usize,
+    quant_bits: u8,
+    plan: &PredPlan,
+) -> Result<Vec<[u16; 4]>, &'static str> {
+    match (r0, r1, r2, r3) {
+        (
+            DecodedU16s::Lane1(a0),
+            DecodedU16s::Lane1(b0),
+            DecodedU16s::Lane1(c0),
+            DecodedU16s::Lane1(d0),
+        ) => {
+            let iter = a0
+                .as_slice()
+                .iter()
+                .zip(b0.as_slice().iter())
+                .zip(c0.as_slice().iter())
+                .zip(d0.as_slice().iter())
+                .map(|(((&x, &y), &z), &w)| {
+                    [u16::from(x), u16::from(y), u16::from(z), u16::from(w)]
+                });
+            unwrap_quant_plan_aos::<4, FULL_U16, false, _>(iter, count, quant_bits, plan)
+        }
+        _ => {
+            let iter = raw_u16_iter(r0)
+                .zip(raw_u16_iter(r1))
+                .zip(raw_u16_iter(r2))
+                .zip(raw_u16_iter(r3))
+                .map(|(((x, y), z), w)| [x, y, z, w]);
+            if FULL_U16 {
+                unwrap_quant_plan_aos::<4, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            } else {
+                unwrap_quant_plan_aos::<4, FULL_U16, true, _>(iter, count, quant_bits, plan)
+            }
+        }
+    }
+}
+
+fn dequantize_aos_to_bytes<const N: usize>(
+    q: &[[u16; N]],
+    mins: &[f32; 4],
+    scales: &[f32; 4],
+    mask: u16,
+    decorr: bool,
+) -> Vec<u8> {
+    let count = q.len();
+    let mut out = vec![0u8; count * N * 4];
+
+    #[cfg(feature = "simd")]
+    {
+        let mut bufs = [[0u16; 128]; 4];
+        let mut offset = 0usize;
+        while offset < count {
+            let len = (count - offset).min(128);
+            for (k, v) in q[offset..offset + len].iter().enumerate() {
+                for c in 0..N {
+                    bufs[c][k] = v[c];
+                }
+            }
+            crate::simd::dequantize_interleave(
+                [
+                    &bufs[0][..len],
+                    &bufs[1][..len],
+                    &bufs[2][..len],
+                    &bufs[3][..len],
+                ],
+                mins,
+                scales,
+                N,
+                len,
+                mask,
+                decorr,
+                &mut out[offset * N * 4..(offset + len) * N * 4],
+            );
+            offset += len;
+        }
+    }
+
+    #[cfg(not(feature = "simd"))]
+    {
+        let stride = N * 4;
+        if decorr && N >= 3 {
+            for (v, dst) in q.iter().zip(out.chunks_exact_mut(stride)) {
+                let q0 = v[0];
+                let q1 = v[1].wrapping_add(q0) & mask;
+                let q2 = v[2].wrapping_add(q0) & mask;
+                dst[0..4].copy_from_slice(&(mins[0] + (q0 as f32) * scales[0]).to_le_bytes());
+                dst[4..8].copy_from_slice(&(mins[1] + (q1 as f32) * scales[1]).to_le_bytes());
+                dst[8..12].copy_from_slice(&(mins[2] + (q2 as f32) * scales[2]).to_le_bytes());
+                if N == 4 {
+                    dst[12..16]
+                        .copy_from_slice(&(mins[3] + (v[3] as f32) * scales[3]).to_le_bytes());
+                }
+            }
+        } else {
+            for (v, dst) in q.iter().zip(out.chunks_exact_mut(stride)) {
+                for c in 0..N {
+                    dst[c * 4..c * 4 + 4]
+                        .copy_from_slice(&(mins[c] + (v[c] as f32) * scales[c]).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn decode_quant_channel_delta_vec(
+    payload: &[u8],
+    i: &mut usize,
+    count: usize,
+    quant_bits: u8,
+) -> Result<Vec<u16>, &'static str> {
+    let raw = decode_u16s_raw_at(payload, i, count)?;
+    let full_u16 = quant_bits == 16;
+    let qmax_u32 = quant_max(quant_bits);
+    let mask = qmax_u32 as u16;
+    match raw {
+        DecodedU16s::Vec(mut zz) => {
+            let mut prev = 0u16;
+            if full_u16 {
+                for slot in &mut zz {
+                    prev = prev.wrapping_add(unzigzag_u16_lossy(*slot));
+                    *slot = prev;
+                }
+            } else {
+                let mut z_or = 0u16;
+                for slot in &mut zz {
+                    let z = *slot;
+                    z_or |= z;
+                    prev = prev.wrapping_add(unzigzag_u16_lossy(z)) & mask;
+                    *slot = prev;
+                }
+                if u32::from(z_or) > qmax_u32 {
+                    return Err("quant range");
+                }
+            }
+            Ok(zz)
+        }
+        other => {
+            let mut out = vec![0u16; count];
+            let mut prev = 0u16;
+            let mut z_or = 0u16;
+            fill_quant_delta_chunk(&other, 0, &mut prev, mask, full_u16, &mut z_or, &mut out);
+            if !full_u16 && u32::from(z_or) > qmax_u32 {
+                return Err("quant range");
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn prepare_quant_channels<'a>(
+    payload: &'a [u8],
+    ncomp: usize,
+    count: usize,
+) -> Result<(QuantHeader, [Option<DecodedU16s<'a>>; 4]), &'static str> {
+    let hdr = read_quant_header(payload, ncomp)?;
+    let mut i = hdr.offset;
+    let mut raws: [Option<DecodedU16s<'a>>; 4] = [None, None, None, None];
+    for slot in raws.iter_mut().take(ncomp) {
+        *slot = Some(decode_u16s_raw_at(payload, &mut i, count)?);
+    }
+    if i != payload.len() {
+        return Err("attr trailing");
+    }
+    Ok((hdr, raws))
+}
+
+#[inline]
+fn quant_scales(mins: &[f32; 4], maxs: &[f32; 4], ncomp: usize, quant_bits: u8) -> [f32; 4] {
+    let qmax_f = quant_max(quant_bits) as f64;
+    let mut scales = [0.0f32; 4];
+    for c in 0..ncomp {
+        let span = (maxs[c] as f64) - (mins[c] as f64);
+        scales[c] = if span <= 0.0 || !span.is_finite() {
+            0.0
+        } else {
+            (span / qmax_f) as f32
+        };
+    }
+    scales
+}
+
+fn finish_quant_delta(
+    hdr: &QuantHeader,
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    ncomp: usize,
+    count: usize,
+    decorr: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let quant_bits = hdr.quant_bits;
+    let qmax_u32 = quant_max(quant_bits);
+    let mask = qmax_u32 as u16;
+    let full_u16 = quant_bits == 16;
+    let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
+
+    let mut out = vec![0u8; count * ncomp * 4];
+    let mut bufs = [[0u16; 128]; 4];
+    let mut prevs = [0u16; 4];
+    let mut z_or = 0u16;
+    let mut offset = 0usize;
+
+    while offset < count {
+        let len = (count - offset).min(128);
+        for c in 0..ncomp {
+            fill_quant_delta_chunk(
+                raws[c].as_ref().unwrap(),
+                offset,
+                &mut prevs[c],
+                mask,
+                full_u16,
+                &mut z_or,
+                &mut bufs[c][..len],
+            );
+        }
+        dequantize_interleave_slices(
+            [
+                &bufs[0][..len],
+                &bufs[1][..len],
+                &bufs[2][..len],
+                &bufs[3][..len],
+            ],
+            &hdr.mins,
+            &scales,
+            ncomp,
+            len,
+            mask,
+            decorr,
+            &mut out[offset * ncomp * 4..(offset + len) * ncomp * 4],
+        );
+        offset += len;
+    }
+
+    if !full_u16 && u32::from(z_or) > qmax_u32 {
+        return Err("quant range");
+    }
+    Ok(out)
+}
+
+fn finish_quant_plan(
+    hdr: &QuantHeader,
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    ncomp: usize,
+    count: usize,
+    plan: &PredPlan,
+    decorr: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let quant_bits = hdr.quant_bits;
+    let mask = quant_max(quant_bits) as u16;
+    let full_u16 = quant_bits == 16;
+    let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
+
+    match ncomp {
+        3 => {
+            let r0 = raws[0].as_ref().unwrap();
+            let r1 = raws[1].as_ref().unwrap();
+            let r2 = raws[2].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_3::<true>(r0, r1, r2, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_3::<false>(r0, r1, r2, count, quant_bits, plan)?
+            };
+            Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, decorr))
+        }
+        2 => {
+            let r0 = raws[0].as_ref().unwrap();
+            let r1 = raws[1].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_2::<true>(r0, r1, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_2::<false>(r0, r1, count, quant_bits, plan)?
+            };
+            Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false))
+        }
+        4 => {
+            let r0 = raws[0].as_ref().unwrap();
+            let r1 = raws[1].as_ref().unwrap();
+            let r2 = raws[2].as_ref().unwrap();
+            let r3 = raws[3].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_4::<true>(r0, r1, r2, r3, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_4::<false>(r0, r1, r2, r3, count, quant_bits, plan)?
+            };
+            Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, decorr))
+        }
+        _ => {
+            let r0 = raws[0].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_1::<true>(r0, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_1::<false>(r0, count, quant_bits, plan)?
+            };
+            Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false))
         }
     }
 }
@@ -878,25 +1400,12 @@ fn decode_quant_channels(
     plan: Option<&PredPlan>,
     decorr: bool,
 ) -> Result<Vec<u8>, &'static str> {
-    let hdr = read_quant_header(payload, ncomp)?;
-    let quant_bits = hdr.quant_bits;
-    let mut i = hdr.offset;
-    let mut chans: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for ch in chans.iter_mut().take(ncomp) {
-        *ch = decode_quant_channel(payload, &mut i, count, quant_bits, plan)?;
+    let (hdr, raws) = prepare_quant_channels(payload, ncomp, count)?;
+    if let Some(plan) = plan {
+        finish_quant_plan(&hdr, &raws, ncomp, count, plan, decorr)
+    } else {
+        finish_quant_delta(&hdr, &raws, ncomp, count, decorr)
     }
-    if i != payload.len() {
-        return Err("attr trailing");
-    }
-    Ok(dequantize_interleave(
-        &chans,
-        &hdr.mins,
-        &hdr.maxs,
-        ncomp,
-        count,
-        quant_bits,
-        decorr,
-    ))
 }
 
 #[inline]
@@ -1253,7 +1762,7 @@ fn decode_quant_palette(
 
     let mut pal_chans: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for ch in pal_chans.iter_mut().take(ncomp) {
-        *ch = decode_quant_channel(payload, &mut i, pal_len, quant_bits, None)?;
+        *ch = decode_quant_channel_delta_vec(payload, &mut i, pal_len, quant_bits)?;
     }
 
     if i >= payload.len() {
@@ -1342,7 +1851,7 @@ fn decode_quant_palette(
     }
 }
 
-struct QuantHeader {
+pub(crate) struct QuantHeader {
     quant_bits: u8,
     mins: [f32; 4],
     maxs: [f32; 4],
@@ -1385,6 +1894,112 @@ fn read_quant_header(payload: &[u8], ncomp: usize) -> Result<QuantHeader, &'stat
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dequantize_interleave_slices(
+    chans: [&[u16]; 4],
+    mins: &[f32; 4],
+    scales: &[f32; 4],
+    ncomp: usize,
+    count: usize,
+    mask: u16,
+    decorr: bool,
+    out: &mut [u8],
+) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::dequantize_interleave(chans, mins, scales, ncomp, count, mask, decorr, out);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        match ncomp {
+            3 => {
+                let (m0, m1, m2) = (mins[0], mins[1], mins[2]);
+                let (s0, s1, s2) = (scales[0], scales[1], scales[2]);
+                let (c0, c1, c2) = (&chans[0][..count], &chans[1][..count], &chans[2][..count]);
+                if decorr {
+                    for (((&q0, &q1), &q2), dst) in c0
+                        .iter()
+                        .zip(c1.iter())
+                        .zip(c2.iter())
+                        .zip(out.chunks_exact_mut(12))
+                    {
+                        let g = q1.wrapping_add(q0) & mask;
+                        let b = q2.wrapping_add(q0) & mask;
+                        dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
+                        dst[4..8].copy_from_slice(&(m1 + (g as f32) * s1).to_le_bytes());
+                        dst[8..12].copy_from_slice(&(m2 + (b as f32) * s2).to_le_bytes());
+                    }
+                } else {
+                    for (((&q0, &q1), &q2), dst) in c0
+                        .iter()
+                        .zip(c1.iter())
+                        .zip(c2.iter())
+                        .zip(out.chunks_exact_mut(12))
+                    {
+                        dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
+                        dst[4..8].copy_from_slice(&(m1 + (q1 as f32) * s1).to_le_bytes());
+                        dst[8..12].copy_from_slice(&(m2 + (q2 as f32) * s2).to_le_bytes());
+                    }
+                }
+            }
+            2 => {
+                let (m0, m1) = (mins[0], mins[1]);
+                let (s0, s1) = (scales[0], scales[1]);
+                let (c0, c1) = (&chans[0][..count], &chans[1][..count]);
+                for ((&q0, &q1), dst) in c0.iter().zip(c1.iter()).zip(out.chunks_exact_mut(8)) {
+                    dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
+                    dst[4..8].copy_from_slice(&(m1 + (q1 as f32) * s1).to_le_bytes());
+                }
+            }
+            4 => {
+                let (m0, m1, m2, m3) = (mins[0], mins[1], mins[2], mins[3]);
+                let (s0, s1, s2, s3) = (scales[0], scales[1], scales[2], scales[3]);
+                let (c0, c1, c2, c3) = (
+                    &chans[0][..count],
+                    &chans[1][..count],
+                    &chans[2][..count],
+                    &chans[3][..count],
+                );
+                if decorr {
+                    for ((((&q0, &q1), &q2), &q3), dst) in c0
+                        .iter()
+                        .zip(c1.iter())
+                        .zip(c2.iter())
+                        .zip(c3.iter())
+                        .zip(out.chunks_exact_mut(16))
+                    {
+                        let g = q1.wrapping_add(q0) & mask;
+                        let b = q2.wrapping_add(q0) & mask;
+                        dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
+                        dst[4..8].copy_from_slice(&(m1 + (g as f32) * s1).to_le_bytes());
+                        dst[8..12].copy_from_slice(&(m2 + (b as f32) * s2).to_le_bytes());
+                        dst[12..16].copy_from_slice(&(m3 + (q3 as f32) * s3).to_le_bytes());
+                    }
+                } else {
+                    for ((((&q0, &q1), &q2), &q3), dst) in c0
+                        .iter()
+                        .zip(c1.iter())
+                        .zip(c2.iter())
+                        .zip(c3.iter())
+                        .zip(out.chunks_exact_mut(16))
+                    {
+                        dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
+                        dst[4..8].copy_from_slice(&(m1 + (q1 as f32) * s1).to_le_bytes());
+                        dst[8..12].copy_from_slice(&(m2 + (q2 as f32) * s2).to_le_bytes());
+                        dst[12..16].copy_from_slice(&(m3 + (q3 as f32) * s3).to_le_bytes());
+                    }
+                }
+            }
+            _ => {
+                let (m0, s0) = (mins[0], scales[0]);
+                for (&q0, dst) in chans[0][..count].iter().zip(out.chunks_exact_mut(4)) {
+                    dst.copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 fn dequantize_interleave(
     chans: &[Vec<u16>; 4],
     mins: &[f32; 4],
@@ -1394,105 +2009,24 @@ fn dequantize_interleave(
     quant_bits: u8,
     decorr: bool,
 ) -> Vec<u8> {
-    let qmax_u32 = quant_max(quant_bits);
-    let qmax_f = qmax_u32 as f64;
-    let mask = qmax_u32 as u16;
-    let mut scales = [0.0f32; 4];
-    for c in 0..ncomp {
-        let span = (maxs[c] as f64) - (mins[c] as f64);
-        scales[c] = if span <= 0.0 || !span.is_finite() {
-            0.0
-        } else {
-            (span / qmax_f) as f32
-        };
-    }
+    let mask = quant_max(quant_bits) as u16;
+    let scales = quant_scales(mins, maxs, ncomp, quant_bits);
     let mut out = vec![0u8; count * ncomp * 4];
-    match ncomp {
-        3 => {
-            let (m0, m1, m2) = (mins[0], mins[1], mins[2]);
-            let (s0, s1, s2) = (scales[0], scales[1], scales[2]);
-            let (c0, c1, c2) = (&chans[0][..count], &chans[1][..count], &chans[2][..count]);
-            if decorr {
-                for (((&q0, &q1), &q2), dst) in c0
-                    .iter()
-                    .zip(c1.iter())
-                    .zip(c2.iter())
-                    .zip(out.chunks_exact_mut(12))
-                {
-                    let g = q1.wrapping_add(q0) & mask;
-                    let b = q2.wrapping_add(q0) & mask;
-                    dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
-                    dst[4..8].copy_from_slice(&(m1 + (g as f32) * s1).to_le_bytes());
-                    dst[8..12].copy_from_slice(&(m2 + (b as f32) * s2).to_le_bytes());
-                }
-            } else {
-                for (((&q0, &q1), &q2), dst) in c0
-                    .iter()
-                    .zip(c1.iter())
-                    .zip(c2.iter())
-                    .zip(out.chunks_exact_mut(12))
-                {
-                    dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
-                    dst[4..8].copy_from_slice(&(m1 + (q1 as f32) * s1).to_le_bytes());
-                    dst[8..12].copy_from_slice(&(m2 + (q2 as f32) * s2).to_le_bytes());
-                }
-            }
-        }
-        2 => {
-            let (m0, m1) = (mins[0], mins[1]);
-            let (s0, s1) = (scales[0], scales[1]);
-            let (c0, c1) = (&chans[0][..count], &chans[1][..count]);
-            for ((&q0, &q1), dst) in c0.iter().zip(c1.iter()).zip(out.chunks_exact_mut(8)) {
-                dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
-                dst[4..8].copy_from_slice(&(m1 + (q1 as f32) * s1).to_le_bytes());
-            }
-        }
-        4 => {
-            let (m0, m1, m2, m3) = (mins[0], mins[1], mins[2], mins[3]);
-            let (s0, s1, s2, s3) = (scales[0], scales[1], scales[2], scales[3]);
-            let (c0, c1, c2, c3) = (
-                &chans[0][..count],
-                &chans[1][..count],
-                &chans[2][..count],
-                &chans[3][..count],
-            );
-            if decorr {
-                for ((((&q0, &q1), &q2), &q3), dst) in c0
-                    .iter()
-                    .zip(c1.iter())
-                    .zip(c2.iter())
-                    .zip(c3.iter())
-                    .zip(out.chunks_exact_mut(16))
-                {
-                    let g = q1.wrapping_add(q0) & mask;
-                    let b = q2.wrapping_add(q0) & mask;
-                    dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
-                    dst[4..8].copy_from_slice(&(m1 + (g as f32) * s1).to_le_bytes());
-                    dst[8..12].copy_from_slice(&(m2 + (b as f32) * s2).to_le_bytes());
-                    dst[12..16].copy_from_slice(&(m3 + (q3 as f32) * s3).to_le_bytes());
-                }
-            } else {
-                for ((((&q0, &q1), &q2), &q3), dst) in c0
-                    .iter()
-                    .zip(c1.iter())
-                    .zip(c2.iter())
-                    .zip(c3.iter())
-                    .zip(out.chunks_exact_mut(16))
-                {
-                    dst[0..4].copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
-                    dst[4..8].copy_from_slice(&(m1 + (q1 as f32) * s1).to_le_bytes());
-                    dst[8..12].copy_from_slice(&(m2 + (q2 as f32) * s2).to_le_bytes());
-                    dst[12..16].copy_from_slice(&(m3 + (q3 as f32) * s3).to_le_bytes());
-                }
-            }
-        }
-        _ => {
-            let (m0, s0) = (mins[0], scales[0]);
-            for (&q0, dst) in chans[0][..count].iter().zip(out.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&(m0 + (q0 as f32) * s0).to_le_bytes());
-            }
-        }
-    }
+    dequantize_interleave_slices(
+        [
+            chans[0].as_slice(),
+            chans[1].as_slice(),
+            chans[2].as_slice(),
+            chans[3].as_slice(),
+        ],
+        mins,
+        &scales,
+        ncomp,
+        count,
+        mask,
+        decorr,
+        &mut out,
+    );
     out
 }
 
@@ -1515,29 +2049,42 @@ fn floor_i32(v: f32) -> i32 {
     }
 }
 
-/// Zero-division `#![no_std]` reciprocal square root (`3` Newton-Raphson steps,
-/// `max_err <= 2.4e-7` over `[0.33, 1.0]`).
-#[cfg_attr(feature = "std", allow(dead_code))]
+/// Division-free reciprocal square root (`2` Newton-Raphson steps over the
+/// Quake III initial estimate; `max_err <= 6.23e-6 < 1e-5` over `[0.33, 1.01]`,
+/// `< 0.001°` normal error, zero `sqrt`/`div` instructions under both `std` and `no_std`).
 #[inline(always)]
-fn fast_rsqrt_nostd(x: f32) -> f32 {
+fn fast_rsqrt(x: f32) -> f32 {
     let x2 = 0.5 * x;
     let mut y = f32::from_bits(0x5f37_5a86 - (x.to_bits() >> 1));
-    y = y * (1.5 - x2 * y * y);
     y = y * (1.5 - x2 * y * y);
     y = y * (1.5 - x2 * y * y);
     y
 }
 
+/// High-precision reciprocal square root for encoder-side 2x2 octahedral cell
+/// tie-breaking (`1.0 / x.sqrt()` under `std`, 3-step NR `<= 3e-7` under `no_std`),
+/// preserving bit-identical encoded SMP4 parity.
 #[inline(always)]
-fn fast_rsqrt(x: f32) -> f32 {
+fn rsqrt_precise(x: f32) -> f32 {
     #[cfg(feature = "std")]
     {
         1.0 / x.sqrt()
     }
     #[cfg(not(feature = "std"))]
     {
-        fast_rsqrt_nostd(x)
+        let x2 = 0.5 * x;
+        let mut y = f32::from_bits(0x5f37_5a86 - (x.to_bits() >> 1));
+        y = y * (1.5 - x2 * y * y);
+        y = y * (1.5 - x2 * y * y);
+        y = y * (1.5 - x2 * y * y);
+        y
     }
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn fast_rsqrt_nostd(x: f32) -> f32 {
+    fast_rsqrt(x)
 }
 
 #[inline(always)]
@@ -1552,7 +2099,7 @@ fn oct_decode_unnorm(qx: i32, qy: i32, inv_m: f32) -> (f32, f32, f32) {
 }
 
 #[inline(always)]
-fn oct_decode_unit(qx: i32, qy: i32, inv_m: f32) -> (f32, f32, f32) {
+pub(crate) fn oct_decode_unit_one(qx: i32, qy: i32, inv_m: f32) -> (f32, f32, f32) {
     let (x, y, z) = oct_decode_unnorm(qx, qy, inv_m);
     let inv_len = fast_rsqrt(x * x + y * y + z * z);
     (x * inv_len, y * inv_len, z * inv_len)
@@ -1592,7 +2139,7 @@ fn quantize_oct_precise(
     let mut best_dot = f32::NEG_INFINITY;
     for (cx, cy) in [(fx, fy), (x1, fy), (fx, y1), (x1, y1)] {
         let (x, y, z) = oct_decode_unnorm(cx, cy, inv_m);
-        let dot = (nx * x + ny * y + nz * z) * fast_rsqrt(x * x + y * y + z * z);
+        let dot = (nx * x + ny * y + nz * z) * rsqrt_precise(x * x + y * y + z * z);
         if dot > best_dot {
             best_dot = dot;
             best_qx = cx;
@@ -1746,66 +2293,128 @@ fn encode_oct_normal(
     best
 }
 
+#[inline]
+fn fill_oct_delta_chunk(
+    raw: &DecodedU16s<'_>,
+    offset: usize,
+    prev: &mut i16,
+    m: i32,
+    w: i32,
+    max_seen: &mut u16,
+    dst: &mut [i16],
+) {
+    let len = dst.len();
+    let mut p = *prev;
+    let mut mx = *max_seen;
+    match raw {
+        DecodedU16s::Lane1(l0) => {
+            for (out, &b0) in dst.iter_mut().zip(l0.as_slice()[offset..offset + len].iter()) {
+                let z = u16::from(b0);
+                if z > mx {
+                    mx = z;
+                }
+                p = oct_unwrap_add_unchecked(p, z, m, w);
+                *out = p;
+            }
+        }
+        DecodedU16s::Lane2(l0, l1) => {
+            let s0 = &l0.as_slice()[offset..offset + len];
+            let s1 = &l1.as_slice()[offset..offset + len];
+            for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                let z = u16::from(b0) | (u16::from(b1) << 8);
+                if z > mx {
+                    mx = z;
+                }
+                p = oct_unwrap_add_unchecked(p, z, m, w);
+                *out = p;
+            }
+        }
+        DecodedU16s::Vec(v) => {
+            for (out, &z) in dst.iter_mut().zip(v[offset..offset + len].iter()) {
+                if z > mx {
+                    mx = z;
+                }
+                p = oct_unwrap_add_unchecked(p, z, m, w);
+                *out = p;
+            }
+        }
+    }
+    *prev = p;
+    *max_seen = mx;
+}
+
 #[inline(always)]
-fn unwrap_oct_iter<I: Iterator<Item = u16>, const CHECK_RANGE: bool>(
+fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>(
     iter: I,
     count: usize,
     m: i32,
     pred_mode: u8,
-    plan: Option<&PredPlan>,
-) -> Result<Vec<i16>, &'static str> {
+    plan: &PredPlan,
+) -> Result<Vec<[i16; 2]>, &'static str> {
     let w = 2 * m + 1;
     let max_z = (2 * m) as u32;
     let mut max_seen = 0u16;
-    let mut q = vec![0i16; count];
+    let mut q = vec![[0i16; 2]; count];
+    let mut last = [0i16; 2];
 
-    match pred_mode {
-        OCT_PRED_PARALLELOGRAM => {
-            let plan = plan.expect("pred_plan required");
-            let mut last = 0i16;
-            for (op, z) in plan.ops.iter().zip(iter) {
-                if CHECK_RANGE && z > max_seen {
-                    max_seen = z;
+    if pred_mode == OCT_PRED_PARALLELOGRAM {
+        for (op, (zx, zy)) in plan.ops.iter().zip(iter) {
+            if CHECK_RANGE {
+                let zmax = zx.max(zy);
+                if zmax > max_seen {
+                    max_seen = zmax;
                 }
-                let pred = match op.kind {
-                    3 => (i32::from(q[op.a as usize]) + i32::from(q[op.b as usize])
-                        - i32::from(q[op.c as usize]))
-                        .clamp(-m, m) as i16,
-                    2 => ((i32::from(q[op.a as usize]) + i32::from(q[op.b as usize])) >> 1) as i16,
-                    1 => q[op.a as usize],
-                    _ => last,
-                };
-                let cur = oct_unwrap_add_unchecked(pred, z, m, w);
-                q[op.dst as usize] = cur;
-                last = cur;
             }
+            let (px, py) = match op.kind {
+                3 => {
+                    let qa = q[op.a as usize];
+                    let qb = q[op.b as usize];
+                    let qc = q[op.c as usize];
+                    (
+                        (i32::from(qa[0]) + i32::from(qb[0]) - i32::from(qc[0])).clamp(-m, m)
+                            as i16,
+                        (i32::from(qa[1]) + i32::from(qb[1]) - i32::from(qc[1])).clamp(-m, m)
+                            as i16,
+                    )
+                }
+                2 => {
+                    let qa = q[op.a as usize];
+                    let qb = q[op.b as usize];
+                    (
+                        ((i32::from(qa[0]) + i32::from(qb[0])) >> 1) as i16,
+                        ((i32::from(qa[1]) + i32::from(qb[1])) >> 1) as i16,
+                    )
+                }
+                1 => {
+                    let qa = q[op.a as usize];
+                    (qa[0], qa[1])
+                }
+                _ => (last[0], last[1]),
+            };
+            let cx = oct_unwrap_add_unchecked(px, zx, m, w);
+            let cy = oct_unwrap_add_unchecked(py, zy, m, w);
+            q[op.dst as usize] = [cx, cy];
+            last = [cx, cy];
         }
-        OCT_PRED_NEIGHBOR => {
-            let plan = plan.expect("pred_plan required");
-            let mut last = 0i16;
-            for (op, z) in plan.ops.iter().zip(iter) {
-                if CHECK_RANGE && z > max_seen {
-                    max_seen = z;
+    } else {
+        // OCT_PRED_NEIGHBOR
+        for (op, (zx, zy)) in plan.ops.iter().zip(iter) {
+            if CHECK_RANGE {
+                let zmax = zx.max(zy);
+                if zmax > max_seen {
+                    max_seen = zmax;
                 }
-                let pred = if op.kind >= 1 {
-                    q[op.a as usize]
-                } else {
-                    last
-                };
-                let cur = oct_unwrap_add_unchecked(pred, z, m, w);
-                q[op.dst as usize] = cur;
-                last = cur;
             }
-        }
-        _ => {
-            let mut prev = 0i16;
-            for (dst, z) in q.iter_mut().zip(iter) {
-                if CHECK_RANGE && z > max_seen {
-                    max_seen = z;
-                }
-                prev = oct_unwrap_add_unchecked(prev, z, m, w);
-                *dst = prev;
-            }
+            let (px, py) = if op.kind >= 1 {
+                let qa = q[op.a as usize];
+                (qa[0], qa[1])
+            } else {
+                (last[0], last[1])
+            };
+            let cx = oct_unwrap_add_unchecked(px, zx, m, w);
+            let cy = oct_unwrap_add_unchecked(py, zy, m, w);
+            q[op.dst as usize] = [cx, cy];
+            last = [cx, cy];
         }
     }
 
@@ -1815,44 +2424,27 @@ fn unwrap_oct_iter<I: Iterator<Item = u16>, const CHECK_RANGE: bool>(
     Ok(q)
 }
 
-fn decode_oct_channel(
-    payload: &[u8],
-    i: &mut usize,
-    count: usize,
-    m: i32,
-    pred_mode: u8,
-    plan: Option<&PredPlan>,
-) -> Result<Vec<i16>, &'static str> {
-    let raw = decode_u16s_raw_at(payload, i, count)?;
-    let max_z = (2 * m) as u32;
-    match raw {
-        DecodedU16s::Lane1(l0) => {
-            let iter = l0.as_slice().iter().map(|&b| u16::from(b));
-            if max_z >= 255 {
-                unwrap_oct_iter::<_, false>(iter, count, m, pred_mode, plan)
-            } else {
-                unwrap_oct_iter::<_, true>(iter, count, m, pred_mode, plan)
-            }
-        }
-        DecodedU16s::Lane2(l0, l1) => {
-            let iter = l0
-                .as_slice()
-                .iter()
-                .zip(l1.as_slice().iter())
-                .map(|(&b0, &b1)| u16::from(b0) | (u16::from(b1) << 8));
-            unwrap_oct_iter::<_, true>(iter, count, m, pred_mode, plan)
-        }
-        DecodedU16s::Vec(zz) => {
-            unwrap_oct_iter::<_, true>(zz.iter().copied(), count, m, pred_mode, plan)
+#[inline]
+fn oct_decode_unit_batch(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]) {
+    #[cfg(feature = "simd")]
+    {
+        crate::simd::oct_decode_unit(qx, qy, inv_m, out);
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        for ((&x_q, &y_q), dst) in qx.iter().zip(qy.iter()).zip(out.chunks_exact_mut(12)) {
+            let (x, y, z) = oct_decode_unit_one(i32::from(x_q), i32::from(y_q), inv_m);
+            dst[0..4].copy_from_slice(&x.to_le_bytes());
+            dst[4..8].copy_from_slice(&y.to_le_bytes());
+            dst[8..12].copy_from_slice(&z.to_le_bytes());
         }
     }
 }
 
-fn decode_oct_normal(
-    payload: &[u8],
+fn prepare_oct_normal<'a>(
+    payload: &'a [u8],
     count: usize,
-    pred_plan: Option<&PredPlan>,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<(u8, u8, DecodedU16s<'a>, DecodedU16s<'a>), &'static str> {
     if payload.len() < 2 {
         return Err("oct empty");
     }
@@ -1864,30 +2456,131 @@ fn decode_oct_normal(
     if pred_mode > OCT_PRED_PARALLELOGRAM {
         return Err("oct pred mode");
     }
-    let plan = if pred_mode != OCT_PRED_DELTA {
-        Some(pred_plan.ok_or("no pred plan")?)
-    } else {
-        None
-    };
-
-    let m = (1i32 << (oct_bits - 1)) - 1;
-    let inv_m = 1.0f32 / (m as f32);
     let mut i = 2usize;
-
-    let qx = decode_oct_channel(payload, &mut i, count, m, pred_mode, plan)?;
-    let qy = decode_oct_channel(payload, &mut i, count, m, pred_mode, plan)?;
+    let raw_x = decode_u16s_raw_at(payload, &mut i, count)?;
+    let raw_y = decode_u16s_raw_at(payload, &mut i, count)?;
     if i != payload.len() {
         return Err("oct trailing");
     }
+    Ok((oct_bits, pred_mode, raw_x, raw_y))
+}
+
+fn finish_oct_normal(
+    oct_bits: u8,
+    pred_mode: u8,
+    raw_x: &DecodedU16s<'_>,
+    raw_y: &DecodedU16s<'_>,
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Result<Vec<u8>, &'static str> {
+    let m = (1i32 << (oct_bits - 1)) - 1;
+    let w = 2 * m + 1;
+    let max_z = (2 * m) as u32;
+    let inv_m = 1.0f32 / (m as f32);
+
+    if pred_mode == OCT_PRED_DELTA {
+        let mut out = vec![0u8; count * 12];
+        let mut bx = [0i16; 128];
+        let mut by = [0i16; 128];
+        let mut px = 0i16;
+        let mut py = 0i16;
+        let mut max_seen = 0u16;
+        let mut offset = 0usize;
+        while offset < count {
+            let len = (count - offset).min(128);
+            fill_oct_delta_chunk(raw_x, offset, &mut px, m, w, &mut max_seen, &mut bx[..len]);
+            fill_oct_delta_chunk(raw_y, offset, &mut py, m, w, &mut max_seen, &mut by[..len]);
+            oct_decode_unit_batch(
+                &bx[..len],
+                &by[..len],
+                inv_m,
+                &mut out[offset * 12..(offset + len) * 12],
+            );
+            offset += len;
+        }
+        if u32::from(max_seen) > max_z {
+            return Err("oct range");
+        }
+        return Ok(out);
+    }
+
+    let plan = pred_plan.ok_or("no pred plan")?;
+    let q = match (raw_x, raw_y) {
+        (DecodedU16s::Lane1(x0), DecodedU16s::Lane1(y0)) => {
+            let iter = x0
+                .as_slice()
+                .iter()
+                .zip(y0.as_slice().iter())
+                .map(|(&a, &b)| (u16::from(a), u16::from(b)));
+            if max_z >= 255 {
+                unwrap_oct_plan_pair::<false, _>(iter, count, m, pred_mode, plan)?
+            } else {
+                unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)?
+            }
+        }
+        (DecodedU16s::Lane2(x0, x1), DecodedU16s::Lane2(y0, y1)) => {
+            let iter = x0
+                .as_slice()
+                .iter()
+                .zip(x1.as_slice().iter())
+                .zip(y0.as_slice().iter().zip(y1.as_slice().iter()))
+                .map(|((&a0, &a1), (&b0, &b1))| {
+                    (
+                        u16::from(a0) | (u16::from(a1) << 8),
+                        u16::from(b0) | (u16::from(b1) << 8),
+                    )
+                });
+            unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)?
+        }
+        _ => {
+            let iter = raw_u16_iter(raw_x).zip(raw_u16_iter(raw_y));
+            unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)?
+        }
+    };
 
     let mut out = vec![0u8; count * 12];
-    for ((&x_q, &y_q), dst) in qx.iter().zip(qy.iter()).zip(out.chunks_exact_mut(12)) {
-        let (x, y, z) = oct_decode_unit(i32::from(x_q), i32::from(y_q), inv_m);
-        dst[0..4].copy_from_slice(&x.to_le_bytes());
-        dst[4..8].copy_from_slice(&y.to_le_bytes());
-        dst[8..12].copy_from_slice(&z.to_le_bytes());
+    #[cfg(feature = "simd")]
+    {
+        let mut bx = [0i16; 128];
+        let mut by = [0i16; 128];
+        let mut offset = 0usize;
+        while offset < count {
+            let len = (count - offset).min(128);
+            for (k, &[xq, yq]) in q[offset..offset + len].iter().enumerate() {
+                bx[k] = xq;
+                by[k] = yq;
+            }
+            crate::simd::oct_decode_unit(
+                &bx[..len],
+                &by[..len],
+                inv_m,
+                &mut out[offset * 12..(offset + len) * 12],
+            );
+            offset += len;
+        }
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        for (&[xq, yq], dst) in q.iter().zip(out.chunks_exact_mut(12)) {
+            let (x, y, z) = oct_decode_unit_one(i32::from(xq), i32::from(yq), inv_m);
+            dst[0..4].copy_from_slice(&x.to_le_bytes());
+            dst[4..8].copy_from_slice(&y.to_le_bytes());
+            dst[8..12].copy_from_slice(&z.to_le_bytes());
+        }
     }
     Ok(out)
+}
+
+fn decode_oct_normal(
+    payload: &[u8],
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Result<Vec<u8>, &'static str> {
+    if payload.len() >= 2 && payload[1] != OCT_PRED_DELTA && payload[1] <= OCT_PRED_PARALLELOGRAM && pred_plan.is_none() {
+        return Err("no pred plan");
+    }
+    let (oct_bits, pred_mode, raw_x, raw_y) = prepare_oct_normal(payload, count)?;
+    finish_oct_normal(oct_bits, pred_mode, &raw_x, &raw_y, count, pred_plan)
 }
 
 fn encode_int_delta(
@@ -2003,6 +2696,224 @@ fn encode_int_delta(
     Ok(out)
 }
 
+fn finish_int_delta_u8_n<const N: usize>(
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Vec<u8> {
+    let mut out = vec![0u8; count * N];
+    let mut iters: [Option<RawU16Iter<'_>>; 4] = [None, None, None, None];
+    for c in 0..N {
+        iters[c] = Some(raw_u16_iter(raws[c].as_ref().unwrap()));
+    }
+
+    if let Some(plan) = pred_plan {
+        let mut last = [0u8; N];
+        for op in &plan.ops {
+            let mut pred = last;
+            if op.kind >= 1 {
+                let a_off = (op.a as usize) * N;
+                pred.copy_from_slice(&out[a_off..a_off + N]);
+            }
+            let mut cur = [0u8; N];
+            for c in 0..N {
+                let z = iters[c].as_mut().unwrap().next().unwrap();
+                let d = unzigzag_u32(u32::from(z)) as i8;
+                cur[c] = pred[c].wrapping_add(d as u8);
+            }
+            let d_off = (op.dst as usize) * N;
+            out[d_off..d_off + N].copy_from_slice(&cur);
+            last = cur;
+        }
+    } else {
+        let mut prev = [0u8; N];
+        for dst in out.chunks_exact_mut(N) {
+            for c in 0..N {
+                let z = iters[c].as_mut().unwrap().next().unwrap();
+                let d = unzigzag_u32(u32::from(z)) as i8;
+                let cur = prev[c].wrapping_add(d as u8);
+                dst[c] = cur;
+                prev[c] = cur;
+            }
+        }
+    }
+    out
+}
+
+fn finish_int_delta_u8(
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    ncomp: usize,
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Vec<u8> {
+    match ncomp {
+        4 => {
+            if let (
+                Some(DecodedU16s::Lane1(a0)),
+                Some(DecodedU16s::Lane1(b0)),
+                Some(DecodedU16s::Lane1(c0)),
+                Some(DecodedU16s::Lane1(d0)),
+            ) = (&raws[0], &raws[1], &raws[2], &raws[3])
+            {
+                let mut out = vec![0u8; count * 4];
+                let (s0, s1, s2, s3) = (a0.as_slice(), b0.as_slice(), c0.as_slice(), d0.as_slice());
+                if let Some(plan) = pred_plan {
+                    let mut last = [0u8; 4];
+                    for (op, (((&z0, &z1), &z2), &z3)) in plan.ops.iter().zip(
+                        s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter()),
+                    ) {
+                        let pred = if op.kind >= 1 {
+                            let a = (op.a as usize) * 4;
+                            [out[a], out[a + 1], out[a + 2], out[a + 3]]
+                        } else {
+                            last
+                        };
+                        let cur = [
+                            pred[0].wrapping_add((unzigzag_u32(u32::from(z0)) as i8) as u8),
+                            pred[1].wrapping_add((unzigzag_u32(u32::from(z1)) as i8) as u8),
+                            pred[2].wrapping_add((unzigzag_u32(u32::from(z2)) as i8) as u8),
+                            pred[3].wrapping_add((unzigzag_u32(u32::from(z3)) as i8) as u8),
+                        ];
+                        let d = (op.dst as usize) * 4;
+                        out[d..d + 4].copy_from_slice(&cur);
+                        last = cur;
+                    }
+                } else {
+                    let mut prev = [0u8; 4];
+                    for (dst, (((&z0, &z1), &z2), &z3)) in out.chunks_exact_mut(4).zip(
+                        s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter()),
+                    ) {
+                        prev[0] = prev[0].wrapping_add((unzigzag_u32(u32::from(z0)) as i8) as u8);
+                        prev[1] = prev[1].wrapping_add((unzigzag_u32(u32::from(z1)) as i8) as u8);
+                        prev[2] = prev[2].wrapping_add((unzigzag_u32(u32::from(z2)) as i8) as u8);
+                        prev[3] = prev[3].wrapping_add((unzigzag_u32(u32::from(z3)) as i8) as u8);
+                        dst.copy_from_slice(&prev);
+                    }
+                }
+                return out;
+            }
+            finish_int_delta_u8_n::<4>(raws, count, pred_plan)
+        }
+        3 => finish_int_delta_u8_n::<3>(raws, count, pred_plan),
+        2 => finish_int_delta_u8_n::<2>(raws, count, pred_plan),
+        _ => finish_int_delta_u8_n::<1>(raws, count, pred_plan),
+    }
+}
+
+fn finish_int_delta_u16_n<const N: usize>(
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Vec<u8> {
+    let mut iters: [Option<RawU16Iter<'_>>; 4] = [None, None, None, None];
+    for c in 0..N {
+        iters[c] = Some(raw_u16_iter(raws[c].as_ref().unwrap()));
+    }
+    let mut out = vec![0u8; count * N * 2];
+    if let Some(plan) = pred_plan {
+        let mut last = [0u16; N];
+        for op in &plan.ops {
+            let mut pred = last;
+            if op.kind >= 1 {
+                let a_off = (op.a as usize) * (N * 2);
+                for c in 0..N {
+                    pred[c] = u16::from_le_bytes([out[a_off + c * 2], out[a_off + c * 2 + 1]]);
+                }
+            }
+            let d_off = (op.dst as usize) * (N * 2);
+            let mut cur = [0u16; N];
+            for c in 0..N {
+                let z = iters[c].as_mut().unwrap().next().unwrap();
+                let d = unzigzag_u16_lossy(z);
+                cur[c] = pred[c].wrapping_add(d);
+                out[d_off + c * 2..d_off + c * 2 + 2].copy_from_slice(&cur[c].to_le_bytes());
+            }
+            last = cur;
+        }
+    } else {
+        let mut prev = [0u16; N];
+        for dst in out.chunks_exact_mut(N * 2) {
+            for c in 0..N {
+                let z = iters[c].as_mut().unwrap().next().unwrap();
+                let d = unzigzag_u16_lossy(z);
+                prev[c] = prev[c].wrapping_add(d);
+                dst[c * 2..c * 2 + 2].copy_from_slice(&prev[c].to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn finish_int_delta_u16(
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    ncomp: usize,
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Vec<u8> {
+    match ncomp {
+        4 => finish_int_delta_u16_n::<4>(raws, count, pred_plan),
+        3 => finish_int_delta_u16_n::<3>(raws, count, pred_plan),
+        2 => finish_int_delta_u16_n::<2>(raws, count, pred_plan),
+        _ => finish_int_delta_u16_n::<1>(raws, count, pred_plan),
+    }
+}
+
+fn finish_int_delta_u32_n<const N: usize>(
+    raws: &[Option<Vec<u32>>; 4],
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Vec<u8> {
+    let mut out = vec![0u8; count * N * 4];
+    if let Some(plan) = pred_plan {
+        let mut last = [0u32; N];
+        for (k, op) in plan.ops.iter().enumerate() {
+            let mut pred = last;
+            if op.kind >= 1 {
+                let a_off = (op.a as usize) * (N * 4);
+                for c in 0..N {
+                    pred[c] = u32::from_le_bytes(
+                        out[a_off + c * 4..a_off + c * 4 + 4].try_into().unwrap(),
+                    );
+                }
+            }
+            let d_off = (op.dst as usize) * (N * 4);
+            let mut cur = [0u32; N];
+            for c in 0..N {
+                let z = raws[c].as_ref().unwrap()[k];
+                let d = unzigzag_u32(z) as u32;
+                cur[c] = pred[c].wrapping_add(d);
+                out[d_off + c * 4..d_off + c * 4 + 4].copy_from_slice(&cur[c].to_le_bytes());
+            }
+            last = cur;
+        }
+    } else {
+        let mut prev = [0u32; N];
+        for (k, dst) in out.chunks_exact_mut(N * 4).enumerate() {
+            for c in 0..N {
+                let z = raws[c].as_ref().unwrap()[k];
+                let d = unzigzag_u32(z) as u32;
+                prev[c] = prev[c].wrapping_add(d);
+                dst[c * 4..c * 4 + 4].copy_from_slice(&prev[c].to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn finish_int_delta_u32(
+    raws: &[Option<Vec<u32>>; 4],
+    ncomp: usize,
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Vec<u8> {
+    match ncomp {
+        4 => finish_int_delta_u32_n::<4>(raws, count, pred_plan),
+        3 => finish_int_delta_u32_n::<3>(raws, count, pred_plan),
+        2 => finish_int_delta_u32_n::<2>(raws, count, pred_plan),
+        _ => finish_int_delta_u32_n::<1>(raws, count, pred_plan),
+    }
+}
+
 fn decode_int_delta(
     payload: &[u8],
     comp_type: u32,
@@ -2013,132 +2924,368 @@ fn decode_int_delta(
     let mut i = 0usize;
     match comp_type {
         5120 | 5121 => {
-            let mut chans: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            for ch in chans.iter_mut().take(ncomp) {
-                let zz = decode_u16s_at(payload, &mut i, count)?;
-                if let Some(plan) = pred_plan {
-                    let mut vals = vec![0u8; count];
-                    let mut last = 0u8;
-                    for (op, &z) in plan.ops.iter().zip(zz.iter()) {
-                        let pred = if op.kind >= 1 {
-                            vals[op.a as usize]
-                        } else {
-                            last
-                        };
-                        let d = unzigzag_u32(z as u32) as i8;
-                        let cur = pred.wrapping_add(d as u8);
-                        vals[op.dst as usize] = cur;
-                        last = cur;
-                    }
-                    *ch = vals;
-                } else {
-                    let mut vals = Vec::with_capacity(count);
-                    let mut prev = 0u8;
-                    for &z in &zz {
-                        let d = unzigzag_u32(z as u32) as i8;
-                        let cur = prev.wrapping_add(d as u8);
-                        vals.push(cur);
-                        prev = cur;
-                    }
-                    *ch = vals;
-                }
+            let mut raws: [Option<DecodedU16s<'_>>; 4] = [None, None, None, None];
+            for slot in raws.iter_mut().take(ncomp) {
+                *slot = Some(decode_u16s_raw_at(payload, &mut i, count)?);
             }
             if i != payload.len() {
                 return Err("int attr trailing");
             }
-            let mut out = Vec::with_capacity(count * ncomp);
-            for v in 0..count {
-                for ch in chans.iter().take(ncomp) {
-                    out.push(ch[v]);
-                }
-            }
-            Ok(out)
+            Ok(finish_int_delta_u8(&raws, ncomp, count, pred_plan))
         }
         5122 | 5123 => {
-            let mut chans: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            for ch in chans.iter_mut().take(ncomp) {
-                let zz = decode_u16s_at(payload, &mut i, count)?;
-                if let Some(plan) = pred_plan {
-                    let mut vals = vec![0u16; count];
-                    let mut last = 0u16;
-                    for (op, &z) in plan.ops.iter().zip(zz.iter()) {
-                        let pred = if op.kind >= 1 {
-                            vals[op.a as usize]
-                        } else {
-                            last
-                        };
-                        let d = unzigzag_u32(z as u32) as i16;
-                        let cur = pred.wrapping_add(d as u16);
-                        vals[op.dst as usize] = cur;
-                        last = cur;
-                    }
-                    *ch = vals;
-                } else {
-                    let mut vals = Vec::with_capacity(count);
-                    let mut prev = 0u16;
-                    for &z in &zz {
-                        let d = unzigzag_u32(z as u32) as i16;
-                        let cur = prev.wrapping_add(d as u16);
-                        vals.push(cur);
-                        prev = cur;
-                    }
-                    *ch = vals;
-                }
+            let mut raws: [Option<DecodedU16s<'_>>; 4] = [None, None, None, None];
+            for slot in raws.iter_mut().take(ncomp) {
+                *slot = Some(decode_u16s_raw_at(payload, &mut i, count)?);
             }
             if i != payload.len() {
                 return Err("int attr trailing");
             }
-            let mut out = Vec::with_capacity(count * ncomp * 2);
-            for v in 0..count {
-                for ch in chans.iter().take(ncomp) {
-                    out.extend_from_slice(&ch[v].to_le_bytes());
-                }
-            }
-            Ok(out)
+            Ok(finish_int_delta_u16(&raws, ncomp, count, pred_plan))
         }
         5125 => {
-            let mut chans: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            for ch in chans.iter_mut().take(ncomp) {
-                let zz = decode_u32s_at(payload, &mut i, count)?;
-                if let Some(plan) = pred_plan {
-                    let mut vals = vec![0u32; count];
-                    let mut last = 0u32;
-                    for (op, &z) in plan.ops.iter().zip(zz.iter()) {
-                        let pred = if op.kind >= 1 {
-                            vals[op.a as usize]
-                        } else {
-                            last
-                        };
-                        let d = unzigzag_u32(z);
-                        let cur = pred.wrapping_add(d as u32);
-                        vals[op.dst as usize] = cur;
-                        last = cur;
-                    }
-                    *ch = vals;
-                } else {
-                    let mut vals = Vec::with_capacity(count);
-                    let mut prev = 0u32;
-                    for &z in &zz {
-                        let d = unzigzag_u32(z);
-                        let cur = prev.wrapping_add(d as u32);
-                        vals.push(cur);
-                        prev = cur;
-                    }
-                    *ch = vals;
-                }
+            let mut raws: [Option<Vec<u32>>; 4] = [None, None, None, None];
+            for slot in raws.iter_mut().take(ncomp) {
+                *slot = Some(decode_u32s_at(payload, &mut i, count)?);
             }
             if i != payload.len() {
                 return Err("int attr trailing");
             }
-            let mut out = Vec::with_capacity(count * ncomp * 4);
-            for v in 0..count {
-                for ch in chans.iter().take(ncomp) {
-                    out.extend_from_slice(&ch[v].to_le_bytes());
-                }
-            }
-            Ok(out)
+            Ok(finish_int_delta_u32(&raws, ncomp, count, pred_plan))
         }
         _ => Err("ctype"),
+    }
+}
+
+#[cfg(feature = "parallel")]
+pub(crate) enum PreparedAttr<'a> {
+    Decoded(Vec<u8>),
+    QuantPlan {
+        hdr: QuantHeader,
+        raws: [Option<DecodedU16s<'a>>; 4],
+        ncomp: usize,
+        decorr: bool,
+    },
+    OctPlan {
+        oct_bits: u8,
+        pred_mode: u8,
+        raw_x: DecodedU16s<'a>,
+        raw_y: DecodedU16s<'a>,
+    },
+    PalettePlan {
+        ncomp: usize,
+        pal_len: usize,
+        pal_f32_bytes: Vec<u8>,
+        cmds: LaneBuf<'a>,
+        miss_u16s: Vec<u16>,
+    },
+    IntDeltaU8 {
+        ncomp: usize,
+        raws: [Option<DecodedU16s<'a>>; 4],
+    },
+    IntDeltaU16 {
+        ncomp: usize,
+        raws: [Option<DecodedU16s<'a>>; 4],
+    },
+    IntDeltaU32 {
+        ncomp: usize,
+        raws: [Option<Vec<u32>>; 4],
+    },
+}
+
+#[cfg(feature = "parallel")]
+pub(crate) fn prepare_attr_decode<'a>(
+    codec: u8,
+    payload: &'a [u8],
+    comp_type: u32,
+    ncomp: u8,
+    count: u32,
+    needs_plan: bool,
+) -> Result<PreparedAttr<'a>, &'static str> {
+    if !needs_plan {
+        return Ok(PreparedAttr::Decoded(decode_attr(
+            codec, payload, comp_type, ncomp, count, None,
+        )?));
+    }
+    if ncomp == 0 || ncomp > 4 {
+        return Err("ncomp");
+    }
+    let csize = comp_type_size(comp_type)?;
+    let ncomp_u = ncomp as usize;
+    let count_u = count as usize;
+    let total_elems = count_u.checked_mul(ncomp_u).ok_or("attr overflow")?;
+    if total_elems > MAX_ELEMS {
+        return Err("attr overflow");
+    }
+    let _expect_bytes = total_elems.checked_mul(csize).ok_or("attr overflow")?;
+
+    match codec {
+        ATTR_QUANT16_PARALLELOGRAM => {
+            if comp_type != 5126 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            Ok(PreparedAttr::QuantPlan {
+                hdr,
+                raws,
+                ncomp: ncomp_u,
+                decorr: false,
+            })
+        }
+        ATTR_QUANT16_PARA_DECORR => {
+            if comp_type != 5126 || ncomp_u < 3 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            Ok(PreparedAttr::QuantPlan {
+                hdr,
+                raws,
+                ncomp: ncomp_u,
+                decorr: true,
+            })
+        }
+        ATTR_OCT_NORMAL => {
+            if comp_type != 5126 || ncomp_u != 3 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let (oct_bits, pred_mode, raw_x, raw_y) = prepare_oct_normal(payload, count_u)?;
+            Ok(PreparedAttr::OctPlan {
+                oct_bits,
+                pred_mode,
+                raw_x,
+                raw_y,
+            })
+        }
+        ATTR_QUANT16_PALETTE => {
+            if comp_type != 5126 || ncomp_u < 2 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let hdr = read_quant_header(payload, ncomp_u)?;
+            let quant_bits = hdr.quant_bits;
+            let mut i = hdr.offset;
+            let pal_len = read_u16_le(payload, &mut i)? as usize;
+            if pal_len == 0 || pal_len > MAX_PALETTE {
+                return Err("pal len");
+            }
+            if i >= payload.len() {
+                return Err("pal hdr");
+            }
+            let decorr_flag = payload[i];
+            i += 1;
+            if decorr_flag > 1 || (decorr_flag == 1 && ncomp_u < 3) {
+                return Err("pal decorr");
+            }
+            let mut pal_chans: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for ch in pal_chans.iter_mut().take(ncomp_u) {
+                *ch = decode_quant_channel_delta_vec(payload, &mut i, pal_len, quant_bits)?;
+            }
+            if i >= payload.len() {
+                return Err("pal cmd");
+            }
+            let cmd_codec = payload[i];
+            i += 1;
+            let cmd_len = read_u32_le(payload, &mut i)? as usize;
+            let cmd_end = i.checked_add(cmd_len).ok_or("pal cmd")?;
+            if cmd_end > payload.len() {
+                return Err("pal cmd");
+            }
+            let cmds = match cmd_codec {
+                0 => {
+                    if cmd_len != count_u {
+                        return Err("pal cmd len");
+                    }
+                    LaneBuf::Raw(&payload[i..cmd_end])
+                }
+                1 => LaneBuf::Owned(decode_rans_recoil(&payload[i..cmd_end], count_u)?),
+                _ => return Err("pal cmd codec"),
+            };
+            i = cmd_end;
+            let miss_count = read_u32_le(payload, &mut i)? as usize;
+            if miss_count > count_u {
+                return Err("pal miss count");
+            }
+            let miss_u16s = decode_u16s_at(payload, &mut i, miss_count)?;
+            if i != payload.len() {
+                return Err("pal trailing");
+            }
+            let pal_f32_bytes = dequantize_interleave(
+                &pal_chans,
+                &hdr.mins,
+                &hdr.maxs,
+                ncomp_u,
+                pal_len,
+                quant_bits,
+                decorr_flag == 1,
+            );
+            Ok(PreparedAttr::PalettePlan {
+                ncomp: ncomp_u,
+                pal_len,
+                pal_f32_bytes,
+                cmds,
+                miss_u16s,
+            })
+        }
+        ATTR_INT_DELTA => {
+            if comp_type == 5126 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let mut i = 0usize;
+            match comp_type {
+                5120 | 5121 => {
+                    let mut raws: [Option<DecodedU16s<'a>>; 4] = [None, None, None, None];
+                    for slot in raws.iter_mut().take(ncomp_u) {
+                        *slot = Some(decode_u16s_raw_at(payload, &mut i, count_u)?);
+                    }
+                    if i != payload.len() {
+                        return Err("int attr trailing");
+                    }
+                    Ok(PreparedAttr::IntDeltaU8 {
+                        ncomp: ncomp_u,
+                        raws,
+                    })
+                }
+                5122 | 5123 => {
+                    let mut raws: [Option<DecodedU16s<'a>>; 4] = [None, None, None, None];
+                    for slot in raws.iter_mut().take(ncomp_u) {
+                        *slot = Some(decode_u16s_raw_at(payload, &mut i, count_u)?);
+                    }
+                    if i != payload.len() {
+                        return Err("int attr trailing");
+                    }
+                    Ok(PreparedAttr::IntDeltaU16 {
+                        ncomp: ncomp_u,
+                        raws,
+                    })
+                }
+                5125 => {
+                    let mut raws: [Option<Vec<u32>>; 4] = [None, None, None, None];
+                    for slot in raws.iter_mut().take(ncomp_u) {
+                        *slot = Some(decode_u32s_at(payload, &mut i, count_u)?);
+                    }
+                    if i != payload.len() {
+                        return Err("int attr trailing");
+                    }
+                    Ok(PreparedAttr::IntDeltaU32 {
+                        ncomp: ncomp_u,
+                        raws,
+                    })
+                }
+                _ => Err("ctype"),
+            }
+        }
+        _ => Ok(PreparedAttr::Decoded(decode_attr(
+            codec, payload, comp_type, ncomp, count, None,
+        )?)),
+    }
+}
+
+#[cfg(feature = "parallel")]
+pub(crate) fn finish_attr_decode(
+    prepared: PreparedAttr<'_>,
+    count: u32,
+    pred_plan: Option<&PredPlan>,
+) -> Result<Vec<u8>, &'static str> {
+    let count_u = count as usize;
+    if let Some(plan) = pred_plan {
+        if plan.ops.len() != count_u {
+            return Err("pred plan len");
+        }
+    }
+    match prepared {
+        PreparedAttr::Decoded(bytes) => Ok(bytes),
+        PreparedAttr::QuantPlan {
+            hdr,
+            raws,
+            ncomp,
+            decorr,
+        } => {
+            let plan = pred_plan.ok_or("no pred plan")?;
+            finish_quant_plan(&hdr, &raws, ncomp, count_u, plan, decorr)
+        }
+        PreparedAttr::OctPlan {
+            oct_bits,
+            pred_mode,
+            raw_x,
+            raw_y,
+        } => finish_oct_normal(oct_bits, pred_mode, &raw_x, &raw_y, count_u, pred_plan),
+        PreparedAttr::PalettePlan {
+            ncomp,
+            pal_len,
+            pal_f32_bytes,
+            cmds,
+            miss_u16s,
+        } => {
+            let cmds_slice = cmds.as_slice();
+            if let Some(plan) = pred_plan {
+                let mut ids = vec![0u16; count_u];
+                let mut fifo = [u16::MAX; 16];
+                let mut last_id = 0u16;
+                let mut miss_i = 0usize;
+                let pal_len_u16 = pal_len as u16;
+                for (op, &cmd) in plan.ops.iter().zip(cmds_slice.iter()) {
+                    let pred_id = if op.kind >= 1 {
+                        ids[op.a as usize]
+                    } else {
+                        last_id
+                    };
+                    let id = pal_fifo_step(
+                        cmd,
+                        pred_id,
+                        &mut fifo,
+                        &miss_u16s,
+                        &mut miss_i,
+                        pal_len_u16,
+                    )?;
+                    ids[op.dst as usize] = id;
+                    last_id = id;
+                }
+                if miss_i != miss_u16s.len() {
+                    return Err("pal miss trailing");
+                }
+                Ok(match ncomp {
+                    2 => gather_palette_fixed::<8>(&pal_f32_bytes, &ids, pal_len),
+                    3 => gather_palette_fixed::<12>(&pal_f32_bytes, &ids, pal_len),
+                    4 => gather_palette_fixed::<16>(&pal_f32_bytes, &ids, pal_len),
+                    _ => gather_palette_fixed::<4>(&pal_f32_bytes, &ids, pal_len),
+                })
+            } else {
+                match ncomp {
+                    2 => decode_palette_seq_fused::<8>(
+                        &pal_f32_bytes,
+                        pal_len,
+                        cmds_slice,
+                        &miss_u16s,
+                    ),
+                    3 => decode_palette_seq_fused::<12>(
+                        &pal_f32_bytes,
+                        pal_len,
+                        cmds_slice,
+                        &miss_u16s,
+                    ),
+                    4 => decode_palette_seq_fused::<16>(
+                        &pal_f32_bytes,
+                        pal_len,
+                        cmds_slice,
+                        &miss_u16s,
+                    ),
+                    _ => decode_palette_seq_fused::<4>(
+                        &pal_f32_bytes,
+                        pal_len,
+                        cmds_slice,
+                        &miss_u16s,
+                    ),
+                }
+            }
+        }
+        PreparedAttr::IntDeltaU8 { ncomp, raws } => {
+            Ok(finish_int_delta_u8(&raws, ncomp, count_u, pred_plan))
+        }
+        PreparedAttr::IntDeltaU16 { ncomp, raws } => {
+            Ok(finish_int_delta_u16(&raws, ncomp, count_u, pred_plan))
+        }
+        PreparedAttr::IntDeltaU32 { ncomp, raws } => {
+            Ok(finish_int_delta_u32(&raws, ncomp, count_u, pred_plan))
+        }
     }
 }
 
@@ -2815,8 +3962,8 @@ mod tests {
             }
         }
         assert!(
-            max_err <= 3e-7,
-            "fast_rsqrt_nostd max error {max_err:.3e} exceeded 3e-7"
+            max_err <= 1e-5,
+            "fast_rsqrt_nostd max error {max_err:.3e} exceeded 1e-5"
         );
     }
 

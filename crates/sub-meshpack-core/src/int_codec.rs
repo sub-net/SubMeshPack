@@ -2,6 +2,7 @@
 //! `#![no_std]` + `alloc`, zero `unsafe`, `wasm32`-safe checked arithmetic.
 
 use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
+use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAX_ELEMS: usize = 64_000_000;
@@ -215,43 +216,189 @@ fn decode_bp128_u16(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u16>
         return Err("bp128 eof");
     }
 
-    let mut out = Vec::with_capacity(count.min(PREALLOC_CAP));
+    let mut out = vec![0u16; count];
     let mut pos = hdr_end;
-    let mut left = count;
-    for &b in widths {
-        let blk_len = left.min(128);
-        left -= blk_len;
+    for (blk_out, &b) in out.chunks_mut(128).zip(widths.iter()) {
+        let blk_len = blk_out.len();
         let blk_bytes = (blk_len * usize::from(b)).div_ceil(8);
         let blk_data = &data[pos..pos + blk_bytes];
         pos += blk_bytes;
 
         match b {
-            0 => {
-                out.resize(out.len() + blk_len, 0);
-            }
+            0 => {}
             8 => {
-                out.extend(blk_data.iter().map(|&x| u16::from(x)));
+                for (dst, &x) in blk_out.iter_mut().zip(blk_data.iter()) {
+                    *dst = u16::from(x);
+                }
             }
             16 => {
-                out.extend(
-                    blk_data
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
-                );
+                for (dst, pair) in blk_out.iter_mut().zip(blk_data.chunks_exact(2)) {
+                    *dst = u16::from_le_bytes([pair[0], pair[1]]);
+                }
+            }
+            1 => {
+                let mut bp = 0usize;
+                let mut done = 0usize;
+                for chunk in blk_out.chunks_exact_mut(8) {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    chunk[0] = u16::from(byte & 1);
+                    chunk[1] = u16::from((byte >> 1) & 1);
+                    chunk[2] = u16::from((byte >> 2) & 1);
+                    chunk[3] = u16::from((byte >> 3) & 1);
+                    chunk[4] = u16::from((byte >> 4) & 1);
+                    chunk[5] = u16::from((byte >> 5) & 1);
+                    chunk[6] = u16::from((byte >> 6) & 1);
+                    chunk[7] = u16::from((byte >> 7) & 1);
+                    done += 8;
+                }
+                if done < blk_len {
+                    let mut byte = blk_data[bp];
+                    bp += 1;
+                    for dst in &mut blk_out[done..] {
+                        *dst = u16::from(byte & 1);
+                        byte >>= 1;
+                    }
+                    if byte != 0 {
+                        return Err("bp128 pad");
+                    }
+                }
+                if bp != blk_bytes {
+                    return Err("bp128 pad");
+                }
+            }
+            2 => {
+                let mut bp = 0usize;
+                let mut done = 0usize;
+                for chunk in blk_out.chunks_exact_mut(4) {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    chunk[0] = u16::from(byte & 3);
+                    chunk[1] = u16::from((byte >> 2) & 3);
+                    chunk[2] = u16::from((byte >> 4) & 3);
+                    chunk[3] = u16::from((byte >> 6) & 3);
+                    done += 4;
+                }
+                if done < blk_len {
+                    let mut byte = blk_data[bp];
+                    bp += 1;
+                    for dst in &mut blk_out[done..] {
+                        *dst = u16::from(byte & 3);
+                        byte >>= 2;
+                    }
+                    if byte != 0 {
+                        return Err("bp128 pad");
+                    }
+                }
+                if bp != blk_bytes {
+                    return Err("bp128 pad");
+                }
+            }
+            4 => {
+                let mut bp = 0usize;
+                let mut done = 0usize;
+                for chunk in blk_out.chunks_exact_mut(2) {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    chunk[0] = u16::from(byte & 0xF);
+                    chunk[1] = u16::from(byte >> 4);
+                    done += 2;
+                }
+                if done < blk_len {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    blk_out[done] = u16::from(byte & 0xF);
+                    if (byte >> 4) != 0 {
+                        return Err("bp128 pad");
+                    }
+                }
+                if bp != blk_bytes {
+                    return Err("bp128 pad");
+                }
             }
             _ => {
                 let bw = u32::from(b);
+                let bw_u = usize::from(b);
                 let mask = (1u64 << bw) - 1;
+                let mut bit_pos = 0usize;
+                let mut done = 0usize;
+
+                if bw <= 7 {
+                    for chunk in blk_out.chunks_exact_mut(8) {
+                        let byte_pos = bit_pos >> 3;
+                        if byte_pos + 8 > blk_bytes {
+                            break;
+                        }
+                        let shift = (bit_pos & 7) as u32;
+                        let w = u64::from_le_bytes(
+                            blk_data[byte_pos..byte_pos + 8].try_into().unwrap(),
+                        ) >> shift;
+                        chunk[0] = (w & mask) as u16;
+                        chunk[1] = ((w >> bw) & mask) as u16;
+                        chunk[2] = ((w >> (bw * 2)) & mask) as u16;
+                        chunk[3] = ((w >> (bw * 3)) & mask) as u16;
+                        chunk[4] = ((w >> (bw * 4)) & mask) as u16;
+                        chunk[5] = ((w >> (bw * 5)) & mask) as u16;
+                        chunk[6] = ((w >> (bw * 6)) & mask) as u16;
+                        chunk[7] = ((w >> (bw * 7)) & mask) as u16;
+                        bit_pos += bw_u * 8;
+                        done += 8;
+                    }
+                } else if bw <= 14 {
+                    for chunk in blk_out.chunks_exact_mut(4) {
+                        let byte_pos = bit_pos >> 3;
+                        if byte_pos + 8 > blk_bytes {
+                            break;
+                        }
+                        let shift = (bit_pos & 7) as u32;
+                        let w = u64::from_le_bytes(
+                            blk_data[byte_pos..byte_pos + 8].try_into().unwrap(),
+                        ) >> shift;
+                        chunk[0] = (w & mask) as u16;
+                        chunk[1] = ((w >> bw) & mask) as u16;
+                        chunk[2] = ((w >> (bw * 2)) & mask) as u16;
+                        chunk[3] = ((w >> (bw * 3)) & mask) as u16;
+                        bit_pos += bw_u * 4;
+                        done += 4;
+                    }
+                } else {
+                    // bw == 15: 2 elements per 64-bit load (7 + 30 = 37 <= 64).
+                    for chunk in blk_out.chunks_exact_mut(4) {
+                        let bp0 = bit_pos >> 3;
+                        let bit1 = bit_pos + bw_u * 2;
+                        let bp1 = bit1 >> 3;
+                        if bp1 + 8 > blk_bytes {
+                            break;
+                        }
+                        let w0 = u64::from_le_bytes(blk_data[bp0..bp0 + 8].try_into().unwrap())
+                            >> ((bit_pos & 7) as u32);
+                        let w1 = u64::from_le_bytes(blk_data[bp1..bp1 + 8].try_into().unwrap())
+                            >> ((bit1 & 7) as u32);
+                        chunk[0] = (w0 & mask) as u16;
+                        chunk[1] = ((w0 >> bw) & mask) as u16;
+                        chunk[2] = (w1 & mask) as u16;
+                        chunk[3] = ((w1 >> bw) & mask) as u16;
+                        bit_pos += bw_u * 4;
+                        done += 4;
+                    }
+                }
+
+                let mut bp = bit_pos >> 3;
                 let mut acc = 0u64;
                 let mut bits = 0u32;
-                let mut bp = 0usize;
-                for _ in 0..blk_len {
+                let rem_shift = (bit_pos & 7) as u32;
+                if rem_shift != 0 {
+                    acc = u64::from(blk_data[bp]) >> rem_shift;
+                    bp += 1;
+                    bits = 8 - rem_shift;
+                }
+                for dst in &mut blk_out[done..] {
                     while bits < bw {
                         acc |= u64::from(blk_data[bp]) << bits;
                         bp += 1;
                         bits += 8;
                     }
-                    out.push((acc & mask) as u16);
+                    *dst = (acc & mask) as u16;
                     acc >>= bw;
                     bits -= bw;
                 }
@@ -349,46 +496,222 @@ fn decode_bp128_u32(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u32>
         return Err("bp128 eof");
     }
 
-    let mut out = Vec::with_capacity(count.min(PREALLOC_CAP));
+    let mut out = vec![0u32; count];
     let mut pos = hdr_end;
-    let mut left = count;
-    for &b in widths {
-        let blk_len = left.min(128);
-        left -= blk_len;
+    for (blk_out, &b) in out.chunks_mut(128).zip(widths.iter()) {
+        let blk_len = blk_out.len();
         let blk_bytes = (blk_len * usize::from(b)).div_ceil(8);
         let blk_data = &data[pos..pos + blk_bytes];
         pos += blk_bytes;
 
         match b {
-            0 => {
-                out.resize(out.len() + blk_len, 0);
-            }
+            0 => {}
             8 => {
-                out.extend(blk_data.iter().map(|&x| u32::from(x)));
+                for (dst, &x) in blk_out.iter_mut().zip(blk_data.iter()) {
+                    *dst = u32::from(x);
+                }
             }
             16 => {
-                for pair in blk_data.chunks_exact(2) {
-                    out.push(u32::from(u16::from_le_bytes([pair[0], pair[1]])));
+                for (dst, pair) in blk_out.iter_mut().zip(blk_data.chunks_exact(2)) {
+                    *dst = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
                 }
             }
             32 => {
-                for quad in blk_data.chunks_exact(4) {
-                    out.push(u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]));
+                for (dst, quad) in blk_out.iter_mut().zip(blk_data.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                }
+            }
+            1 => {
+                let mut bp = 0usize;
+                let mut done = 0usize;
+                for chunk in blk_out.chunks_exact_mut(8) {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    chunk[0] = u32::from(byte & 1);
+                    chunk[1] = u32::from((byte >> 1) & 1);
+                    chunk[2] = u32::from((byte >> 2) & 1);
+                    chunk[3] = u32::from((byte >> 3) & 1);
+                    chunk[4] = u32::from((byte >> 4) & 1);
+                    chunk[5] = u32::from((byte >> 5) & 1);
+                    chunk[6] = u32::from((byte >> 6) & 1);
+                    chunk[7] = u32::from((byte >> 7) & 1);
+                    done += 8;
+                }
+                if done < blk_len {
+                    let mut byte = blk_data[bp];
+                    bp += 1;
+                    for dst in &mut blk_out[done..] {
+                        *dst = u32::from(byte & 1);
+                        byte >>= 1;
+                    }
+                    if byte != 0 {
+                        return Err("bp128 pad");
+                    }
+                }
+                if bp != blk_bytes {
+                    return Err("bp128 pad");
+                }
+            }
+            2 => {
+                let mut bp = 0usize;
+                let mut done = 0usize;
+                for chunk in blk_out.chunks_exact_mut(4) {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    chunk[0] = u32::from(byte & 3);
+                    chunk[1] = u32::from((byte >> 2) & 3);
+                    chunk[2] = u32::from((byte >> 4) & 3);
+                    chunk[3] = u32::from((byte >> 6) & 3);
+                    done += 4;
+                }
+                if done < blk_len {
+                    let mut byte = blk_data[bp];
+                    bp += 1;
+                    for dst in &mut blk_out[done..] {
+                        *dst = u32::from(byte & 3);
+                        byte >>= 2;
+                    }
+                    if byte != 0 {
+                        return Err("bp128 pad");
+                    }
+                }
+                if bp != blk_bytes {
+                    return Err("bp128 pad");
+                }
+            }
+            4 => {
+                let mut bp = 0usize;
+                let mut done = 0usize;
+                for chunk in blk_out.chunks_exact_mut(2) {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    chunk[0] = u32::from(byte & 0xF);
+                    chunk[1] = u32::from(byte >> 4);
+                    done += 2;
+                }
+                if done < blk_len {
+                    let byte = blk_data[bp];
+                    bp += 1;
+                    blk_out[done] = u32::from(byte & 0xF);
+                    if (byte >> 4) != 0 {
+                        return Err("bp128 pad");
+                    }
+                }
+                if bp != blk_bytes {
+                    return Err("bp128 pad");
                 }
             }
             _ => {
                 let bw = u32::from(b);
+                let bw_u = usize::from(b);
                 let mask = (1u64 << bw) - 1;
+                let mut bit_pos = 0usize;
+                let mut done = 0usize;
+
+                if bw <= 7 {
+                    for chunk in blk_out.chunks_exact_mut(8) {
+                        let byte_pos = bit_pos >> 3;
+                        if byte_pos + 8 > blk_bytes {
+                            break;
+                        }
+                        let shift = (bit_pos & 7) as u32;
+                        let w = u64::from_le_bytes(
+                            blk_data[byte_pos..byte_pos + 8].try_into().unwrap(),
+                        ) >> shift;
+                        chunk[0] = (w & mask) as u32;
+                        chunk[1] = ((w >> bw) & mask) as u32;
+                        chunk[2] = ((w >> (bw * 2)) & mask) as u32;
+                        chunk[3] = ((w >> (bw * 3)) & mask) as u32;
+                        chunk[4] = ((w >> (bw * 4)) & mask) as u32;
+                        chunk[5] = ((w >> (bw * 5)) & mask) as u32;
+                        chunk[6] = ((w >> (bw * 6)) & mask) as u32;
+                        chunk[7] = ((w >> (bw * 7)) & mask) as u32;
+                        bit_pos += bw_u * 8;
+                        done += 8;
+                    }
+                } else if bw <= 14 {
+                    for chunk in blk_out.chunks_exact_mut(4) {
+                        let byte_pos = bit_pos >> 3;
+                        if byte_pos + 8 > blk_bytes {
+                            break;
+                        }
+                        let shift = (bit_pos & 7) as u32;
+                        let w = u64::from_le_bytes(
+                            blk_data[byte_pos..byte_pos + 8].try_into().unwrap(),
+                        ) >> shift;
+                        chunk[0] = (w & mask) as u32;
+                        chunk[1] = ((w >> bw) & mask) as u32;
+                        chunk[2] = ((w >> (bw * 2)) & mask) as u32;
+                        chunk[3] = ((w >> (bw * 3)) & mask) as u32;
+                        bit_pos += bw_u * 4;
+                        done += 4;
+                    }
+                } else if bw <= 28 {
+                    for chunk in blk_out.chunks_exact_mut(4) {
+                        let bp0 = bit_pos >> 3;
+                        let bit1 = bit_pos + bw_u * 2;
+                        let bp1 = bit1 >> 3;
+                        if bp1 + 8 > blk_bytes {
+                            break;
+                        }
+                        let w0 = u64::from_le_bytes(blk_data[bp0..bp0 + 8].try_into().unwrap())
+                            >> ((bit_pos & 7) as u32);
+                        let w1 = u64::from_le_bytes(blk_data[bp1..bp1 + 8].try_into().unwrap())
+                            >> ((bit1 & 7) as u32);
+                        chunk[0] = (w0 & mask) as u32;
+                        chunk[1] = ((w0 >> bw) & mask) as u32;
+                        chunk[2] = (w1 & mask) as u32;
+                        chunk[3] = ((w1 >> bw) & mask) as u32;
+                        bit_pos += bw_u * 4;
+                        done += 4;
+                    }
+                } else {
+                    // 29 <= bw <= 31: 1 element per 64-bit load, unrolled 4x.
+                    for chunk in blk_out.chunks_exact_mut(4) {
+                        let b0 = bit_pos;
+                        let b1 = b0 + bw_u;
+                        let b2 = b1 + bw_u;
+                        let b3 = b2 + bw_u;
+                        let bp3 = b3 >> 3;
+                        if bp3 + 8 > blk_bytes {
+                            break;
+                        }
+                        let bp0 = b0 >> 3;
+                        let bp1 = b1 >> 3;
+                        let bp2 = b2 >> 3;
+                        let w0 = u64::from_le_bytes(blk_data[bp0..bp0 + 8].try_into().unwrap())
+                            >> ((b0 & 7) as u32);
+                        let w1 = u64::from_le_bytes(blk_data[bp1..bp1 + 8].try_into().unwrap())
+                            >> ((b1 & 7) as u32);
+                        let w2 = u64::from_le_bytes(blk_data[bp2..bp2 + 8].try_into().unwrap())
+                            >> ((b2 & 7) as u32);
+                        let w3 = u64::from_le_bytes(blk_data[bp3..bp3 + 8].try_into().unwrap())
+                            >> ((b3 & 7) as u32);
+                        chunk[0] = (w0 & mask) as u32;
+                        chunk[1] = (w1 & mask) as u32;
+                        chunk[2] = (w2 & mask) as u32;
+                        chunk[3] = (w3 & mask) as u32;
+                        bit_pos = b3 + bw_u;
+                        done += 4;
+                    }
+                }
+
+                let mut bp = bit_pos >> 3;
                 let mut acc = 0u64;
                 let mut bits = 0u32;
-                let mut bp = 0usize;
-                for _ in 0..blk_len {
+                let rem_shift = (bit_pos & 7) as u32;
+                if rem_shift != 0 {
+                    acc = u64::from(blk_data[bp]) >> rem_shift;
+                    bp += 1;
+                    bits = 8 - rem_shift;
+                }
+                for dst in &mut blk_out[done..] {
                     while bits < bw {
                         acc |= u64::from(blk_data[bp]) << bits;
                         bp += 1;
                         bits += 8;
                     }
-                    out.push((acc & mask) as u32);
+                    *dst = (acc & mask) as u32;
                     acc >>= bw;
                     bits -= bw;
                 }
@@ -595,38 +918,53 @@ fn decode_svb_u32(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u32>, 
         return Err("svb eof");
     }
 
-    let mut out = Vec::with_capacity(count.min(PREALLOC_CAP));
+    let mut out = vec![0u32; count];
     let mut pos = ctrl_end;
 
-    for &c in &ctrl[..full_groups] {
+    #[cfg(feature = "simd")]
+    let start_group = if full_groups > 0 {
+        let (done_groups, consumed) = crate::simd::stream_vbyte_decode_u32(
+            &ctrl[..full_groups],
+            &data[ctrl_end..data_end],
+            &mut out[..full_groups * 4],
+        );
+        pos += consumed;
+        done_groups
+    } else {
+        0usize
+    };
+    #[cfg(not(feature = "simd"))]
+    let start_group = 0usize;
+
+    for (g, &c) in ctrl[start_group..full_groups].iter().enumerate() {
+        let dst = &mut out[(start_group + g) * 4..(start_group + g + 1) * 4];
         let k0 = usize::from(c & 3);
         let k1 = usize::from((c >> 2) & 3);
         let k2 = usize::from((c >> 4) & 3);
         let k3 = usize::from((c >> 6) & 3);
         if pos + 19 <= data_end {
-            let w0 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k0];
+            dst[0] = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k0];
             pos += k0 + 1;
-            let w1 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k1];
+            dst[1] = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k1];
             pos += k1 + 1;
-            let w2 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k2];
+            dst[2] = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k2];
             pos += k2 + 1;
-            let w3 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k3];
+            dst[3] = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) & U32_MASKS[k3];
             pos += k3 + 1;
-            out.extend_from_slice(&[w0, w1, w2, w3]);
         } else {
-            let w0 = read_svb_u32_scalar(data, &mut pos, k0);
-            let w1 = read_svb_u32_scalar(data, &mut pos, k1);
-            let w2 = read_svb_u32_scalar(data, &mut pos, k2);
-            let w3 = read_svb_u32_scalar(data, &mut pos, k3);
-            out.extend_from_slice(&[w0, w1, w2, w3]);
+            dst[0] = read_svb_u32_scalar(data, &mut pos, k0);
+            dst[1] = read_svb_u32_scalar(data, &mut pos, k1);
+            dst[2] = read_svb_u32_scalar(data, &mut pos, k2);
+            dst[3] = read_svb_u32_scalar(data, &mut pos, k3);
         }
     }
 
     if rem != 0 {
         let c = ctrl[full_groups];
+        let base = full_groups * 4;
         for s in 0..rem {
             let k = usize::from((c >> (s * 2)) & 3);
-            out.push(read_svb_u32_scalar(data, &mut pos, k));
+            out[base + s] = read_svb_u32_scalar(data, &mut pos, k);
         }
     }
 
