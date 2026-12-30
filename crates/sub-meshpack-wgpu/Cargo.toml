@@ -1,0 +1,21 @@
+[package]
+name = "sub-meshpack-wgpu"
+description = "Portable wgpu WGSL GPU compute vertex unpacker for SubMeshPack (SMP4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mesh", "glb", "codec", "wgpu", "wgsl"]
+categories = ["compression", "graphics", "rendering"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-meshpack-core = { path = "../sub-meshpack-core" }
+wgpu = "24"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+pollster = "0.4"

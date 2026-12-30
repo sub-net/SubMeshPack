@@ -5,6 +5,7 @@ members = [
     "crates/sub-meshpack-cli",
     "crates/sub-meshpack-ffi",
     "crates/sub-meshpack-wasm",
+    "crates/sub-meshpack-wgpu",
 ]
 
 [workspace.package]

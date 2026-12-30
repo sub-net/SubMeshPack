@@ -34,6 +34,30 @@ const OCT_PRED_DELTA: u8 = 0;
 const OCT_PRED_NEIGHBOR: u8 = 1;
 const OCT_PRED_PARALLELOGRAM: u8 = 2;
 
+/// Decoded quantized attribute payload returned by [`crate::decode_quantized`],
+/// stopping right after entropy decode and `PredPlan`/delta unwrap so a GPU
+/// compute shader can run dequantization, octahedral decode, and palette gather.
+#[derive(Clone, Debug)]
+pub enum QuantizedAttrData {
+    Quant16Soa {
+        channels: Vec<Vec<u16>>, // len == ncomp, each len == count
+        mins: [f32; 4],
+        scales: [f32; 4],
+        qmask: u16,
+        decorr: bool,
+    },
+    OctNormal {
+        qx: Vec<i16>, // len == count
+        qy: Vec<i16>, // len == count
+        inv_m: f32,
+    },
+    PaletteF32 {
+        ids: Vec<u16>,     // len == count
+        palette: Vec<f32>, // len == pal_len * ncomp
+    },
+    RawBytes(Vec<u8>),
+}
+
 /// Octahedral normal quantization precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NormalPrecision {
@@ -1393,6 +1417,126 @@ fn finish_quant_plan(
     }
 }
 
+fn aos_to_soa<const N: usize>(q: &[[u16; N]]) -> Vec<Vec<u16>> {
+    let count = q.len();
+    let mut chans: [Vec<u16>; N] = core::array::from_fn(|_| Vec::with_capacity(count));
+    for v in q {
+        for c in 0..N {
+            chans[c].push(v[c]);
+        }
+    }
+    chans.into_iter().collect()
+}
+
+fn finish_quant_delta_quantized(
+    hdr: &QuantHeader,
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    ncomp: usize,
+    count: usize,
+    decorr: bool,
+) -> Result<QuantizedAttrData, &'static str> {
+    let quant_bits = hdr.quant_bits;
+    let qmax_u32 = quant_max(quant_bits);
+    let mask = qmax_u32 as u16;
+    let full_u16 = quant_bits == 16;
+    let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
+
+    let mut channels = Vec::with_capacity(ncomp);
+    let mut z_or = 0u16;
+    for raw in raws.iter().take(ncomp) {
+        let mut ch = vec![0u16; count];
+        let mut prev = 0u16;
+        fill_quant_delta_chunk(
+            raw.as_ref().unwrap(),
+            0,
+            &mut prev,
+            mask,
+            full_u16,
+            &mut z_or,
+            &mut ch,
+        );
+        channels.push(ch);
+    }
+
+    if !full_u16 && u32::from(z_or) > qmax_u32 {
+        return Err("quant range");
+    }
+    Ok(QuantizedAttrData::Quant16Soa {
+        channels,
+        mins: hdr.mins,
+        scales,
+        qmask: mask,
+        decorr,
+    })
+}
+
+fn finish_quant_plan_quantized(
+    hdr: &QuantHeader,
+    raws: &[Option<DecodedU16s<'_>>; 4],
+    ncomp: usize,
+    count: usize,
+    plan: &PredPlan,
+    decorr: bool,
+) -> Result<QuantizedAttrData, &'static str> {
+    let quant_bits = hdr.quant_bits;
+    let mask = quant_max(quant_bits) as u16;
+    let full_u16 = quant_bits == 16;
+    let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
+
+    let channels = match ncomp {
+        3 => {
+            let r0 = raws[0].as_ref().unwrap();
+            let r1 = raws[1].as_ref().unwrap();
+            let r2 = raws[2].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_3::<true>(r0, r1, r2, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_3::<false>(r0, r1, r2, count, quant_bits, plan)?
+            };
+            aos_to_soa(&q)
+        }
+        2 => {
+            let r0 = raws[0].as_ref().unwrap();
+            let r1 = raws[1].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_2::<true>(r0, r1, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_2::<false>(r0, r1, count, quant_bits, plan)?
+            };
+            aos_to_soa(&q)
+        }
+        4 => {
+            let r0 = raws[0].as_ref().unwrap();
+            let r1 = raws[1].as_ref().unwrap();
+            let r2 = raws[2].as_ref().unwrap();
+            let r3 = raws[3].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_4::<true>(r0, r1, r2, r3, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_4::<false>(r0, r1, r2, r3, count, quant_bits, plan)?
+            };
+            aos_to_soa(&q)
+        }
+        _ => {
+            let r0 = raws[0].as_ref().unwrap();
+            let q = if full_u16 {
+                unwrap_quant_plan_1::<true>(r0, count, quant_bits, plan)?
+            } else {
+                unwrap_quant_plan_1::<false>(r0, count, quant_bits, plan)?
+            };
+            aos_to_soa(&q)
+        }
+    };
+
+    Ok(QuantizedAttrData::Quant16Soa {
+        channels,
+        mins: hdr.mins,
+        scales,
+        qmask: mask,
+        decorr,
+    })
+}
+
 fn decode_quant_channels(
     payload: &[u8],
     ncomp: usize,
@@ -2465,6 +2609,49 @@ fn prepare_oct_normal<'a>(
     Ok((oct_bits, pred_mode, raw_x, raw_y))
 }
 
+fn unwrap_oct_plan_to_pairs(
+    raw_x: &DecodedU16s<'_>,
+    raw_y: &DecodedU16s<'_>,
+    count: usize,
+    m: i32,
+    max_z: u32,
+    pred_mode: u8,
+    plan: &PredPlan,
+) -> Result<Vec<[i16; 2]>, &'static str> {
+    match (raw_x, raw_y) {
+        (DecodedU16s::Lane1(x0), DecodedU16s::Lane1(y0)) => {
+            let iter = x0
+                .as_slice()
+                .iter()
+                .zip(y0.as_slice().iter())
+                .map(|(&a, &b)| (u16::from(a), u16::from(b)));
+            if max_z >= 255 {
+                unwrap_oct_plan_pair::<false, _>(iter, count, m, pred_mode, plan)
+            } else {
+                unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)
+            }
+        }
+        (DecodedU16s::Lane2(x0, x1), DecodedU16s::Lane2(y0, y1)) => {
+            let iter = x0
+                .as_slice()
+                .iter()
+                .zip(x1.as_slice().iter())
+                .zip(y0.as_slice().iter().zip(y1.as_slice().iter()))
+                .map(|((&a0, &a1), (&b0, &b1))| {
+                    (
+                        u16::from(a0) | (u16::from(a1) << 8),
+                        u16::from(b0) | (u16::from(b1) << 8),
+                    )
+                });
+            unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)
+        }
+        _ => {
+            let iter = raw_u16_iter(raw_x).zip(raw_u16_iter(raw_y));
+            unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)
+        }
+    }
+}
+
 fn finish_oct_normal(
     oct_bits: u8,
     pred_mode: u8,
@@ -2505,38 +2692,7 @@ fn finish_oct_normal(
     }
 
     let plan = pred_plan.ok_or("no pred plan")?;
-    let q = match (raw_x, raw_y) {
-        (DecodedU16s::Lane1(x0), DecodedU16s::Lane1(y0)) => {
-            let iter = x0
-                .as_slice()
-                .iter()
-                .zip(y0.as_slice().iter())
-                .map(|(&a, &b)| (u16::from(a), u16::from(b)));
-            if max_z >= 255 {
-                unwrap_oct_plan_pair::<false, _>(iter, count, m, pred_mode, plan)?
-            } else {
-                unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)?
-            }
-        }
-        (DecodedU16s::Lane2(x0, x1), DecodedU16s::Lane2(y0, y1)) => {
-            let iter = x0
-                .as_slice()
-                .iter()
-                .zip(x1.as_slice().iter())
-                .zip(y0.as_slice().iter().zip(y1.as_slice().iter()))
-                .map(|((&a0, &a1), (&b0, &b1))| {
-                    (
-                        u16::from(a0) | (u16::from(a1) << 8),
-                        u16::from(b0) | (u16::from(b1) << 8),
-                    )
-                });
-            unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)?
-        }
-        _ => {
-            let iter = raw_u16_iter(raw_x).zip(raw_u16_iter(raw_y));
-            unwrap_oct_plan_pair::<true, _>(iter, count, m, pred_mode, plan)?
-        }
-    };
+    let q = unwrap_oct_plan_to_pairs(raw_x, raw_y, count, m, max_z, pred_mode, plan)?;
 
     let mut out = vec![0u8; count * 12];
     #[cfg(feature = "simd")]
@@ -2569,6 +2725,44 @@ fn finish_oct_normal(
         }
     }
     Ok(out)
+}
+
+fn finish_oct_normal_quantized(
+    oct_bits: u8,
+    pred_mode: u8,
+    raw_x: &DecodedU16s<'_>,
+    raw_y: &DecodedU16s<'_>,
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+) -> Result<QuantizedAttrData, &'static str> {
+    let m = (1i32 << (oct_bits - 1)) - 1;
+    let w = 2 * m + 1;
+    let max_z = (2 * m) as u32;
+    let inv_m = 1.0f32 / (m as f32);
+
+    if pred_mode == OCT_PRED_DELTA {
+        let mut qx = vec![0i16; count];
+        let mut qy = vec![0i16; count];
+        let mut px = 0i16;
+        let mut py = 0i16;
+        let mut max_seen = 0u16;
+        fill_oct_delta_chunk(raw_x, 0, &mut px, m, w, &mut max_seen, &mut qx);
+        fill_oct_delta_chunk(raw_y, 0, &mut py, m, w, &mut max_seen, &mut qy);
+        if u32::from(max_seen) > max_z {
+            return Err("oct range");
+        }
+        return Ok(QuantizedAttrData::OctNormal { qx, qy, inv_m });
+    }
+
+    let plan = pred_plan.ok_or("no pred plan")?;
+    let q = unwrap_oct_plan_to_pairs(raw_x, raw_y, count, m, max_z, pred_mode, plan)?;
+    let mut qx = Vec::with_capacity(count);
+    let mut qy = Vec::with_capacity(count);
+    for [x, y] in q {
+        qx.push(x);
+        qy.push(y);
+    }
+    Ok(QuantizedAttrData::OctNormal { qx, qy, inv_m })
 }
 
 fn decode_oct_normal(
@@ -2957,22 +3151,23 @@ fn decode_int_delta(
     }
 }
 
-#[cfg(feature = "parallel")]
 pub(crate) enum PreparedAttr<'a> {
-    Decoded(Vec<u8>),
-    QuantPlan {
+    Empty,
+    Quant {
         hdr: QuantHeader,
         raws: [Option<DecodedU16s<'a>>; 4],
         ncomp: usize,
         decorr: bool,
+        uses_plan: bool,
     },
-    OctPlan {
+    Oct {
         oct_bits: u8,
         pred_mode: u8,
         raw_x: DecodedU16s<'a>,
         raw_y: DecodedU16s<'a>,
     },
-    PalettePlan {
+    Palette {
+        #[cfg(feature = "parallel")]
         ncomp: usize,
         pal_len: usize,
         pal_f32_bytes: Vec<u8>,
@@ -2991,22 +3186,19 @@ pub(crate) enum PreparedAttr<'a> {
         ncomp: usize,
         raws: [Option<Vec<u32>>; 4],
     },
+    IntRaw(Vec<u8>),
 }
 
-#[cfg(feature = "parallel")]
+/// Phase-1 attribute decode: validates headers and runs entropy decode only
+/// (deferring all prediction unwrap, dequantization, octahedral decode, and
+/// palette gather to Phase 2).
 pub(crate) fn prepare_attr_decode<'a>(
     codec: u8,
     payload: &'a [u8],
     comp_type: u32,
     ncomp: u8,
     count: u32,
-    needs_plan: bool,
 ) -> Result<PreparedAttr<'a>, &'static str> {
-    if !needs_plan {
-        return Ok(PreparedAttr::Decoded(decode_attr(
-            codec, payload, comp_type, ncomp, count, None,
-        )?));
-    }
     if ncomp == 0 || ncomp > 4 {
         return Err("ncomp");
     }
@@ -3017,19 +3209,39 @@ pub(crate) fn prepare_attr_decode<'a>(
     if total_elems > MAX_ELEMS {
         return Err("attr overflow");
     }
-    let _expect_bytes = total_elems.checked_mul(csize).ok_or("attr overflow")?;
+    let expect_bytes = total_elems.checked_mul(csize).ok_or("attr overflow")?;
 
     match codec {
+        ATTR_EMPTY => {
+            if count_u != 0 || !payload.is_empty() {
+                return Err("attr empty");
+            }
+            Ok(PreparedAttr::Empty)
+        }
         ATTR_QUANT16_PARALLELOGRAM => {
             if comp_type != 5126 || count_u == 0 {
                 return Err("attr codec");
             }
             let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
-            Ok(PreparedAttr::QuantPlan {
+            Ok(PreparedAttr::Quant {
                 hdr,
                 raws,
                 ncomp: ncomp_u,
                 decorr: false,
+                uses_plan: true,
+            })
+        }
+        ATTR_QUANT16_DELTA => {
+            if comp_type != 5126 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            Ok(PreparedAttr::Quant {
+                hdr,
+                raws,
+                ncomp: ncomp_u,
+                decorr: false,
+                uses_plan: false,
             })
         }
         ATTR_QUANT16_PARA_DECORR => {
@@ -3037,11 +3249,25 @@ pub(crate) fn prepare_attr_decode<'a>(
                 return Err("attr codec");
             }
             let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
-            Ok(PreparedAttr::QuantPlan {
+            Ok(PreparedAttr::Quant {
                 hdr,
                 raws,
                 ncomp: ncomp_u,
                 decorr: true,
+                uses_plan: true,
+            })
+        }
+        ATTR_QUANT16_DELTA_DECORR => {
+            if comp_type != 5126 || ncomp_u < 3 || count_u == 0 {
+                return Err("attr codec");
+            }
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            Ok(PreparedAttr::Quant {
+                hdr,
+                raws,
+                ncomp: ncomp_u,
+                decorr: true,
+                uses_plan: false,
             })
         }
         ATTR_OCT_NORMAL => {
@@ -3049,7 +3275,7 @@ pub(crate) fn prepare_attr_decode<'a>(
                 return Err("attr codec");
             }
             let (oct_bits, pred_mode, raw_x, raw_y) = prepare_oct_normal(payload, count_u)?;
-            Ok(PreparedAttr::OctPlan {
+            Ok(PreparedAttr::Oct {
                 oct_bits,
                 pred_mode,
                 raw_x,
@@ -3117,7 +3343,8 @@ pub(crate) fn prepare_attr_decode<'a>(
                 quant_bits,
                 decorr_flag == 1,
             );
-            Ok(PreparedAttr::PalettePlan {
+            Ok(PreparedAttr::Palette {
+                #[cfg(feature = "parallel")]
                 ncomp: ncomp_u,
                 pal_len,
                 pal_f32_bytes,
@@ -3173,9 +3400,13 @@ pub(crate) fn prepare_attr_decode<'a>(
                 _ => Err("ctype"),
             }
         }
-        _ => Ok(PreparedAttr::Decoded(decode_attr(
-            codec, payload, comp_type, ncomp, count, None,
-        )?)),
+        ATTR_INT_RAW => {
+            if comp_type == 5126 || count_u == 0 {
+                return Err("attr codec");
+            }
+            Ok(PreparedAttr::IntRaw(decode_int_raw(payload, expect_bytes)?))
+        }
+        _ => Err("attr codec"),
     }
 }
 
@@ -3192,23 +3423,28 @@ pub(crate) fn finish_attr_decode(
         }
     }
     match prepared {
-        PreparedAttr::Decoded(bytes) => Ok(bytes),
-        PreparedAttr::QuantPlan {
+        PreparedAttr::Empty => Ok(Vec::new()),
+        PreparedAttr::Quant {
             hdr,
             raws,
             ncomp,
             decorr,
+            uses_plan,
         } => {
-            let plan = pred_plan.ok_or("no pred plan")?;
-            finish_quant_plan(&hdr, &raws, ncomp, count_u, plan, decorr)
+            if uses_plan {
+                let plan = pred_plan.ok_or("no pred plan")?;
+                finish_quant_plan(&hdr, &raws, ncomp, count_u, plan, decorr)
+            } else {
+                finish_quant_delta(&hdr, &raws, ncomp, count_u, decorr)
+            }
         }
-        PreparedAttr::OctPlan {
+        PreparedAttr::Oct {
             oct_bits,
             pred_mode,
             raw_x,
             raw_y,
         } => finish_oct_normal(oct_bits, pred_mode, &raw_x, &raw_y, count_u, pred_plan),
-        PreparedAttr::PalettePlan {
+        PreparedAttr::Palette {
             ncomp,
             pal_len,
             pal_f32_bytes,
@@ -3286,7 +3522,126 @@ pub(crate) fn finish_attr_decode(
         PreparedAttr::IntDeltaU32 { ncomp, raws } => {
             Ok(finish_int_delta_u32(&raws, ncomp, count_u, pred_plan))
         }
+        PreparedAttr::IntRaw(bytes) => Ok(bytes),
     }
+}
+
+pub(crate) fn finish_attr_decode_quantized(
+    prepared: PreparedAttr<'_>,
+    count: u32,
+    pred_plan: Option<&PredPlan>,
+) -> Result<QuantizedAttrData, &'static str> {
+    let count_u = count as usize;
+    if let Some(plan) = pred_plan {
+        if plan.ops.len() != count_u {
+            return Err("pred plan len");
+        }
+    }
+    match prepared {
+        PreparedAttr::Empty => Ok(QuantizedAttrData::RawBytes(Vec::new())),
+        PreparedAttr::Quant {
+            hdr,
+            raws,
+            ncomp,
+            decorr,
+            uses_plan,
+        } => {
+            if uses_plan {
+                let plan = pred_plan.ok_or("no pred plan")?;
+                finish_quant_plan_quantized(&hdr, &raws, ncomp, count_u, plan, decorr)
+            } else {
+                finish_quant_delta_quantized(&hdr, &raws, ncomp, count_u, decorr)
+            }
+        }
+        PreparedAttr::Oct {
+            oct_bits,
+            pred_mode,
+            raw_x,
+            raw_y,
+        } => finish_oct_normal_quantized(oct_bits, pred_mode, &raw_x, &raw_y, count_u, pred_plan),
+        PreparedAttr::Palette {
+            #[cfg(feature = "parallel")]
+            ncomp: _,
+            pal_len,
+            pal_f32_bytes,
+            cmds,
+            miss_u16s,
+        } => {
+            let cmds_slice = cmds.as_slice();
+            let mut ids = vec![0u16; count_u];
+            let mut fifo = [u16::MAX; 16];
+            let mut last_id = 0u16;
+            let mut miss_i = 0usize;
+            let pal_len_u16 = pal_len as u16;
+            if let Some(plan) = pred_plan {
+                for (op, &cmd) in plan.ops.iter().zip(cmds_slice.iter()) {
+                    let pred_id = if op.kind >= 1 {
+                        ids[op.a as usize]
+                    } else {
+                        last_id
+                    };
+                    let id = pal_fifo_step(
+                        cmd,
+                        pred_id,
+                        &mut fifo,
+                        &miss_u16s,
+                        &mut miss_i,
+                        pal_len_u16,
+                    )?;
+                    ids[op.dst as usize] = id;
+                    last_id = id;
+                }
+            } else {
+                for (dst, &cmd) in ids.iter_mut().zip(cmds_slice.iter()) {
+                    let id = pal_fifo_step(
+                        cmd,
+                        last_id,
+                        &mut fifo,
+                        &miss_u16s,
+                        &mut miss_i,
+                        pal_len_u16,
+                    )?;
+                    *dst = id;
+                    last_id = id;
+                }
+            }
+            if miss_i != miss_u16s.len() {
+                return Err("pal miss trailing");
+            }
+            let palette = f32s(&pal_f32_bytes)?;
+            Ok(QuantizedAttrData::PaletteF32 { ids, palette })
+        }
+        PreparedAttr::IntDeltaU8 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
+            finish_int_delta_u8(&raws, ncomp, count_u, pred_plan),
+        )),
+        PreparedAttr::IntDeltaU16 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
+            finish_int_delta_u16(&raws, ncomp, count_u, pred_plan),
+        )),
+        PreparedAttr::IntDeltaU32 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
+            finish_int_delta_u32(&raws, ncomp, count_u, pred_plan),
+        )),
+        PreparedAttr::IntRaw(bytes) => Ok(QuantizedAttrData::RawBytes(bytes)),
+    }
+}
+
+pub(crate) fn decode_attr_quantized(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    ncomp: u8,
+    count: u32,
+    pred_plan: Option<&PredPlan>,
+) -> Result<QuantizedAttrData, &'static str> {
+    if codec == ATTR_OCT_NORMAL
+        && payload.len() >= 2
+        && payload[1] != OCT_PRED_DELTA
+        && payload[1] <= OCT_PRED_PARALLELOGRAM
+        && pred_plan.is_none()
+    {
+        return Err("no pred plan");
+    }
+    let prep = prepare_attr_decode(codec, payload, comp_type, ncomp, count)?;
+    finish_attr_decode_quantized(prep, count, pred_plan)
 }
 
 fn encode_int_raw(bytes: &[u8], recoil: RecoilConfig) -> Vec<u8> {

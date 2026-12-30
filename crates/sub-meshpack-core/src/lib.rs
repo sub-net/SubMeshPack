@@ -26,11 +26,12 @@ pub mod simd;
 
 pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
 pub use codec::{
-    compare_quant, crc32c, decode, decode_smp_header, decode_smp_prim_buffers,
+    compare_quant, crc32c, decode, decode_quantized, decode_smp_header, decode_smp_prim_buffers,
     decode_smp_prim_buffers_at, decode_with_scene, encode, encode_with_options,
     index_prim_offsets, read_header, DecodedMesh, DecodedPrimBuffers, EncodeOptions, HeaderInfo,
-    QuantError, SmpHeader, FLAG_GLOBAL_GRID, FLAG_HAS_SCENE, FLAG_RECOIL_SPLITS,
-    FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN, MAGIC, VERSION,
+    QuantError, QuantizedAttr, QuantizedAttrData, QuantizedMesh, QuantizedPrim, SmpHeader,
+    FLAG_GLOBAL_GRID, FLAG_HAS_SCENE, FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN,
+    MAGIC, VERSION,
 };
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;

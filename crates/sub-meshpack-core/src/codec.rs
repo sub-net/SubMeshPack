@@ -2,12 +2,15 @@
 //! per-primitive mesh section, and optional Recoil-compressed scene/GLB-skeleton section.
 
 #[cfg(feature = "parallel")]
-use crate::attr_codec::{finish_attr_decode, prepare_attr_decode};
 use crate::attr_codec::{
-    decode_attr, encode_attr_with_options, libm_sqrt, AttrEncodeOptions, GlobalGridAabb,
-    NormalPrecision, ATTR_INT_DELTA, ATTR_OCT_NORMAL, ATTR_QUANT16_PALETTE,
+    finish_attr_decode, finish_attr_decode_quantized, prepare_attr_decode, PreparedAttr,
+};
+use crate::attr_codec::{
+    decode_attr, decode_attr_quantized, encode_attr_with_options, libm_sqrt, AttrEncodeOptions,
+    GlobalGridAabb, NormalPrecision, ATTR_INT_DELTA, ATTR_OCT_NORMAL, ATTR_QUANT16_PALETTE,
     ATTR_QUANT16_PARALLELOGRAM, ATTR_QUANT16_PARA_DECORR,
 };
+pub use crate::attr_codec::QuantizedAttrData;
 use crate::glb::{
     comp_type_size, f32s, u32s_from_indices, AttrStream, GlbMesh, PrimBinding, PrimMesh,
     SceneSkeleton,
@@ -140,6 +143,34 @@ impl SmpHeader {
 pub struct DecodedMesh {
     pub prims: Vec<PrimMesh>,
     pub scene: Option<SceneSkeleton>,
+}
+
+/// Decoded quantized mesh returned by [`decode_quantized`] for GPU compute unpack.
+#[derive(Clone, Debug)]
+pub struct QuantizedMesh {
+    pub prims: Vec<QuantizedPrim>,
+}
+
+/// Decoded quantized primitive with raw indices and per-attribute quantized planes.
+#[derive(Clone, Debug)]
+pub struct QuantizedPrim {
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub index_comp_type: u32,
+    pub mode: u32,
+    pub indices: Vec<u8>,
+    pub attrs: Vec<QuantizedAttr>,
+}
+
+/// Decoded quantized attribute metadata and compact quantized payload.
+#[derive(Clone, Debug)]
+pub struct QuantizedAttr {
+    pub name: String,
+    pub comp_type: u32,
+    pub ncomp: u8,
+    pub normalized: bool,
+    pub count: u32,
+    pub data: QuantizedAttrData,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -503,6 +534,18 @@ pub fn decode(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
     Ok(DecodedMesh { prims, scene: None })
 }
 
+/// Tier-1 hybrid GPU decode path: decodes ONLY the Mesh Section and stops right
+/// after entropy decode and `PredPlan`/delta unwrap (skipping float
+/// dequantization/interleaving, octahedral unit-normal decode, and palette
+/// vertex gather), returning compact quantized planes ready for GPU compute unpack.
+pub fn decode_quantized(bytes: &[u8]) -> Result<QuantizedMesh, &'static str> {
+    let hdr = read_header(bytes)?;
+    let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
+    let prims =
+        decode_quantized_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
+    Ok(QuantizedMesh { prims })
+}
+
 /// Full decode path: decodes both the Mesh Section and optional Scene Section for `unpack_glb`.
 pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
     let hdr = read_header(bytes)?;
@@ -558,7 +601,7 @@ pub fn decode_smp_prim_buffers_at(
     }
     let slice = &smp[start..end];
     let mut pos = 0usize;
-    let prim = decode_prim(slice, &mut pos)?;
+    let prim = decode_prim(slice, &mut pos, true)?;
     if pos != slice.len() {
         return Err("mesh trailing");
     }
@@ -584,7 +627,7 @@ pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<PrimMesh, 
         if p < target {
             skip_prim(mesh_bytes, &mut i)?;
         } else {
-            return decode_prim(mesh_bytes, &mut i);
+            return decode_prim(mesh_bytes, &mut i, true);
         }
     }
     Err("prim index")
@@ -677,7 +720,35 @@ fn attr_pred_plan_kind(attr_codec: u8, payload: &[u8]) -> PredPlanKind {
     }
 }
 
-fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static str> {
+#[cfg(feature = "parallel")]
+const RECOIL_PARALLEL_VERTS: u32 = 16_384;
+
+struct AttrSlice<'a> {
+    name: String,
+    comp_type: u32,
+    ncomp: u8,
+    normalized: bool,
+    attr_codec: u8,
+    payload: &'a [u8],
+    plan_kind: PredPlanKind,
+}
+
+struct ParsedPrim<'a> {
+    vertex_count: u32,
+    index_count: u32,
+    index_comp_type: u32,
+    mode: u32,
+    idx_codec: u8,
+    idx_payload: &'a [u8],
+    attr_slices: Vec<AttrSlice<'a>>,
+    prim_plan_kind: PredPlanKind,
+    need_u32: bool,
+}
+
+fn parse_prim_slices<'a>(
+    mesh_bytes: &'a [u8],
+    i: &mut usize,
+) -> Result<ParsedPrim<'a>, &'static str> {
     let vertex_count = read_u32_le(mesh_bytes, i)?;
     let index_count = read_u32_le(mesh_bytes, i)?;
     if (vertex_count as usize) > MAX_ELEMS || (index_count as usize) > MAX_ELEMS {
@@ -706,19 +777,6 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
     }
     let idx_payload = &mesh_bytes[*i..idx_end];
     *i = idx_end;
-
-    // Parse attribute headers first so we know the exact `PredPlanKind` needed
-    // before decoding indices (allowing `need_u32 = false` when no plan is needed)
-    // and can decode large single-primitive attributes concurrently under `parallel`.
-    struct AttrSlice<'a> {
-        name: String,
-        comp_type: u32,
-        ncomp: u8,
-        normalized: bool,
-        attr_codec: u8,
-        payload: &'a [u8],
-        plan_kind: PredPlanKind,
-    }
 
     let mut attr_slices = Vec::with_capacity(nattr);
     let mut prim_plan_kind = PredPlanKind::None;
@@ -774,53 +832,125 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
     }
 
     let need_u32 = prim_plan_kind != PredPlanKind::None && mode == 4 && index_count > 0;
+    Ok(ParsedPrim {
+        vertex_count,
+        index_count,
+        index_comp_type,
+        mode,
+        idx_codec,
+        idx_payload,
+        attr_slices,
+        prim_plan_kind,
+        need_u32,
+    })
+}
+
+#[cfg(feature = "parallel")]
+struct PreparedPrim<'a> {
+    indices: Vec<u8>,
+    pred_plan: Option<crate::index_codec::PredPlan>,
+    prepared: Vec<PreparedAttr<'a>>,
+}
+
+#[cfg(feature = "parallel")]
+fn prepare_prim_parallel<'a>(parsed: &ParsedPrim<'a>) -> Result<PreparedPrim<'a>, &'static str> {
+    use rayon::prelude::*;
+    // Step 1: Decode indices first so Recoil can use the full Rayon pool with
+    // zero nested contention and `build_pred_plan` can start immediately.
+    let (indices, idx_u32s) = decode_indices_bounded(
+        parsed.idx_codec,
+        parsed.idx_payload,
+        parsed.index_comp_type,
+        parsed.index_count,
+        parsed.vertex_count,
+        parsed.need_u32,
+    )?;
+
+    let prepare_all = || -> Result<Vec<PreparedAttr<'a>>, &'static str> {
+        // When vertex_count >= 16_384, each Recoil byte lane is >= 16 KiB and
+        // already fans out across Rayon threads internally. Running attribute
+        // entropy decode sequentially avoids nested par_iter oversubscription
+        // and keeps one 16 KiB rANS LUT hot in L1d.
+        if parsed.vertex_count >= RECOIL_PARALLEL_VERTS {
+            parsed
+                .attr_slices
+                .iter()
+                .map(|a| {
+                    prepare_attr_decode(
+                        a.attr_codec,
+                        a.payload,
+                        a.comp_type,
+                        a.ncomp,
+                        parsed.vertex_count,
+                    )
+                })
+                .collect()
+        } else {
+            parsed
+                .attr_slices
+                .par_iter()
+                .map(|a| {
+                    prepare_attr_decode(
+                        a.attr_codec,
+                        a.payload,
+                        a.comp_type,
+                        a.ncomp,
+                        parsed.vertex_count,
+                    )
+                })
+                .collect()
+        }
+    };
+
+    // Step 2: Overlap purely serial `build_pred_plan` on one core with
+    // attribute entropy decode across the remaining cores.
+    let (pred_plan, prepared) = if parsed.need_u32 && !idx_u32s.is_empty() {
+        let (plan, prep_res) = rayon::join(
+            || match parsed.prim_plan_kind {
+                PredPlanKind::None => None,
+                PredPlanKind::NeighborOnly => {
+                    build_pred_plan_neighbor(&idx_u32s, parsed.vertex_count)
+                }
+                PredPlanKind::Full => build_pred_plan(&idx_u32s, parsed.vertex_count),
+            },
+            prepare_all,
+        );
+        (plan, prep_res?)
+    } else {
+        (None, prepare_all()?)
+    };
+
+    Ok(PreparedPrim {
+        indices,
+        pred_plan,
+        prepared,
+    })
+}
+
+fn decode_prim(
+    mesh_bytes: &[u8],
+    i: &mut usize,
+    #[allow(unused_variables)] allow_parallel: bool,
+) -> Result<PrimMesh, &'static str> {
+    let parsed = parse_prim_slices(mesh_bytes, i)?;
+    let vertex_count = parsed.vertex_count;
+    let index_count = parsed.index_count;
+    let index_comp_type = parsed.index_comp_type;
+    let mode = parsed.mode;
 
     #[cfg(feature = "parallel")]
-    if vertex_count >= 4096 {
+    if allow_parallel && vertex_count >= 4096 {
         use rayon::prelude::*;
-        let (idx_res, prep_res) = rayon::join(
-            || {
-                let (indices, idx_u32s) = decode_indices_bounded(
-                    idx_codec,
-                    idx_payload,
-                    index_comp_type,
-                    index_count,
-                    vertex_count,
-                    need_u32,
-                )?;
-                let pred_plan = if need_u32 && !idx_u32s.is_empty() {
-                    match prim_plan_kind {
-                        PredPlanKind::None => None,
-                        PredPlanKind::NeighborOnly => {
-                            build_pred_plan_neighbor(&idx_u32s, vertex_count)
-                        }
-                        PredPlanKind::Full => build_pred_plan(&idx_u32s, vertex_count),
-                    }
-                } else {
-                    None
-                };
-                Ok((indices, pred_plan))
-            },
-            || {
-                attr_slices
-                    .par_iter()
-                    .map(|a| {
-                        prepare_attr_decode(
-                            a.attr_codec,
-                            a.payload,
-                            a.comp_type,
-                            a.ncomp,
-                            vertex_count,
-                            a.plan_kind != PredPlanKind::None,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, &'static str>>()
-            },
-        );
-        let (indices, pred_plan) = idx_res?;
-        let prepared = prep_res?;
+        let PreparedPrim {
+            indices,
+            pred_plan,
+            prepared,
+        } = prepare_prim_parallel(&parsed)?;
         let plan_ref = pred_plan.as_ref();
-        let attrs: Vec<AttrStream> = attr_slices
+        // Step 3: Per-attribute unwrap + dequantize/oct/gather in parallel
+        // (pure single-threaded per attribute, zero nested Rayon).
+        let attrs: Vec<AttrStream> = parsed
+            .attr_slices
             .into_par_iter()
             .zip(prepared.into_par_iter())
             .map(|(a, prep)| {
@@ -852,16 +982,16 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
     }
 
     let (indices, idx_u32s) = decode_indices_bounded(
-        idx_codec,
-        idx_payload,
+        parsed.idx_codec,
+        parsed.idx_payload,
         index_comp_type,
         index_count,
         vertex_count,
-        need_u32,
+        parsed.need_u32,
     )?;
 
-    let pred_plan = if need_u32 && !idx_u32s.is_empty() {
-        match prim_plan_kind {
+    let pred_plan = if parsed.need_u32 && !idx_u32s.is_empty() {
+        match parsed.prim_plan_kind {
             PredPlanKind::None => None,
             PredPlanKind::NeighborOnly => build_pred_plan_neighbor(&idx_u32s, vertex_count),
             PredPlanKind::Full => build_pred_plan(&idx_u32s, vertex_count),
@@ -870,33 +1000,30 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
         None
     };
 
-    let attrs: Vec<AttrStream> = {
-        let mut out = Vec::with_capacity(attr_slices.len());
-        for a in attr_slices {
-            let p = if a.plan_kind != PredPlanKind::None {
-                pred_plan.as_ref()
-            } else {
-                None
-            };
-            let raw = decode_attr(
-                a.attr_codec,
-                a.payload,
-                a.comp_type,
-                a.ncomp,
-                vertex_count,
-                p,
-            )?;
-            out.push(AttrStream {
-                name: a.name,
-                comp_type: a.comp_type,
-                ncomp: a.ncomp,
-                normalized: a.normalized,
-                count: vertex_count,
-                bytes: raw,
-            });
-        }
-        out
-    };
+    let mut attrs = Vec::with_capacity(parsed.attr_slices.len());
+    for a in parsed.attr_slices {
+        let p = if a.plan_kind != PredPlanKind::None {
+            pred_plan.as_ref()
+        } else {
+            None
+        };
+        let raw = decode_attr(
+            a.attr_codec,
+            a.payload,
+            a.comp_type,
+            a.ncomp,
+            vertex_count,
+            p,
+        )?;
+        attrs.push(AttrStream {
+            name: a.name,
+            comp_type: a.comp_type,
+            ncomp: a.ncomp,
+            normalized: a.normalized,
+            count: vertex_count,
+            bytes: raw,
+        });
+    }
 
     Ok(PrimMesh {
         vertex_count,
@@ -905,6 +1032,112 @@ fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static st
         mode,
         attrs,
         indices,
+    })
+}
+
+fn decode_quantized_prim(
+    mesh_bytes: &[u8],
+    i: &mut usize,
+    #[allow(unused_variables)] allow_parallel: bool,
+) -> Result<QuantizedPrim, &'static str> {
+    let parsed = parse_prim_slices(mesh_bytes, i)?;
+    let vertex_count = parsed.vertex_count;
+    let index_count = parsed.index_count;
+    let index_comp_type = parsed.index_comp_type;
+    let mode = parsed.mode;
+
+    #[cfg(feature = "parallel")]
+    if allow_parallel && vertex_count >= 4096 {
+        use rayon::prelude::*;
+        let PreparedPrim {
+            indices,
+            pred_plan,
+            prepared,
+        } = prepare_prim_parallel(&parsed)?;
+        let plan_ref = pred_plan.as_ref();
+        let attrs: Vec<QuantizedAttr> = parsed
+            .attr_slices
+            .into_par_iter()
+            .zip(prepared.into_par_iter())
+            .map(|(a, prep)| {
+                let p = if a.plan_kind != PredPlanKind::None {
+                    plan_ref
+                } else {
+                    None
+                };
+                let data = finish_attr_decode_quantized(prep, vertex_count, p)?;
+                Ok(QuantizedAttr {
+                    name: a.name,
+                    comp_type: a.comp_type,
+                    ncomp: a.ncomp,
+                    normalized: a.normalized,
+                    count: vertex_count,
+                    data,
+                })
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
+
+        return Ok(QuantizedPrim {
+            vertex_count,
+            index_count,
+            index_comp_type,
+            mode,
+            indices,
+            attrs,
+        });
+    }
+
+    let (indices, idx_u32s) = decode_indices_bounded(
+        parsed.idx_codec,
+        parsed.idx_payload,
+        index_comp_type,
+        index_count,
+        vertex_count,
+        parsed.need_u32,
+    )?;
+
+    let pred_plan = if parsed.need_u32 && !idx_u32s.is_empty() {
+        match parsed.prim_plan_kind {
+            PredPlanKind::None => None,
+            PredPlanKind::NeighborOnly => build_pred_plan_neighbor(&idx_u32s, vertex_count),
+            PredPlanKind::Full => build_pred_plan(&idx_u32s, vertex_count),
+        }
+    } else {
+        None
+    };
+
+    let mut attrs = Vec::with_capacity(parsed.attr_slices.len());
+    for a in parsed.attr_slices {
+        let p = if a.plan_kind != PredPlanKind::None {
+            pred_plan.as_ref()
+        } else {
+            None
+        };
+        let data = decode_attr_quantized(
+            a.attr_codec,
+            a.payload,
+            a.comp_type,
+            a.ncomp,
+            vertex_count,
+            p,
+        )?;
+        attrs.push(QuantizedAttr {
+            name: a.name,
+            comp_type: a.comp_type,
+            ncomp: a.ncomp,
+            normalized: a.normalized,
+            count: vertex_count,
+            data,
+        });
+    }
+
+    Ok(QuantizedPrim {
+        vertex_count,
+        index_count,
+        index_comp_type,
+        mode,
+        indices,
+        attrs,
     })
 }
 
@@ -931,7 +1164,7 @@ fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>
             .into_par_iter()
             .map(|(start, end)| {
                 let mut pos = 0usize;
-                let prim = decode_prim(&mesh_bytes[start..end], &mut pos)?;
+                let prim = decode_prim(&mesh_bytes[start..end], &mut pos, false)?;
                 if pos != end - start {
                     return Err("mesh trailing");
                 }
@@ -943,7 +1176,52 @@ fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>
     let mut i = 0usize;
     let mut prims = Vec::with_capacity(nprims);
     for _ in 0..nprims {
-        prims.push(decode_prim(mesh_bytes, &mut i)?);
+        prims.push(decode_prim(mesh_bytes, &mut i, nprims == 1)?);
+    }
+    if i != mesh_bytes.len() {
+        return Err("mesh trailing");
+    }
+    Ok(prims)
+}
+
+fn decode_quantized_mesh_section(
+    mesh_bytes: &[u8],
+    nprims: usize,
+) -> Result<Vec<QuantizedPrim>, &'static str> {
+    if nprims > mesh_bytes.len() / 17 {
+        return Err("nprims");
+    }
+
+    #[cfg(feature = "parallel")]
+    if nprims > 1 {
+        use rayon::prelude::*;
+        let mut i = 0usize;
+        let mut ranges = Vec::with_capacity(nprims);
+        for _ in 0..nprims {
+            let start = i;
+            skip_prim(mesh_bytes, &mut i)?;
+            ranges.push((start, i));
+        }
+        if i != mesh_bytes.len() {
+            return Err("mesh trailing");
+        }
+        return ranges
+            .into_par_iter()
+            .map(|(start, end)| {
+                let mut pos = 0usize;
+                let prim = decode_quantized_prim(&mesh_bytes[start..end], &mut pos, false)?;
+                if pos != end - start {
+                    return Err("mesh trailing");
+                }
+                Ok(prim)
+            })
+            .collect();
+    }
+
+    let mut i = 0usize;
+    let mut prims = Vec::with_capacity(nprims);
+    for _ in 0..nprims {
+        prims.push(decode_quantized_prim(mesh_bytes, &mut i, nprims == 1)?);
     }
     if i != mesh_bytes.len() {
         return Err("mesh trailing");
@@ -1848,5 +2126,377 @@ mod tests {
         assert!(err.counts_ok && err.indices_ok && err.int_attrs_ok);
         assert!(err.max_pos_m < 2e-4, "max_pos_m={}", err.max_pos_m);
         assert!(err.max_normal_deg < 0.25, "max_normal_deg={}", err.max_normal_deg);
+    }
+
+    fn reference_unpack_quantized_attr(attr: &QuantizedAttr) -> Vec<u8> {
+        let count = attr.count as usize;
+        let ncomp = attr.ncomp as usize;
+        match &attr.data {
+            QuantizedAttrData::Quant16Soa {
+                channels,
+                mins,
+                scales,
+                qmask,
+                decorr,
+            } => {
+                assert_eq!(channels.len(), ncomp);
+                for ch in channels {
+                    assert_eq!(ch.len(), count);
+                }
+                let mut out = Vec::with_capacity(count * ncomp * 4);
+                for v in 0..count {
+                    let q0 = channels[0][v];
+                    for c in 0..ncomp {
+                        let q = if *decorr && (c == 1 || c == 2) {
+                            channels[c][v].wrapping_add(q0) & *qmask
+                        } else {
+                            channels[c][v]
+                        };
+                        let val = mins[c] + (q as f32) * scales[c];
+                        out.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                out
+            }
+            QuantizedAttrData::OctNormal { qx, qy, inv_m } => {
+                assert_eq!(qx.len(), count);
+                assert_eq!(qy.len(), count);
+                let mut out = Vec::with_capacity(count * 12);
+                for (&xq, &yq) in qx.iter().zip(qy.iter()) {
+                    let (x, y, z) =
+                        crate::attr_codec::oct_decode_unit_one(i32::from(xq), i32::from(yq), *inv_m);
+                    out.extend_from_slice(&x.to_le_bytes());
+                    out.extend_from_slice(&y.to_le_bytes());
+                    out.extend_from_slice(&z.to_le_bytes());
+                }
+                out
+            }
+            QuantizedAttrData::PaletteF32 { ids, palette } => {
+                assert_eq!(ids.len(), count);
+                assert_eq!(palette.len() % ncomp, 0);
+                let mut out = Vec::with_capacity(count * ncomp * 4);
+                for &id in ids {
+                    let base = usize::from(id) * ncomp;
+                    for c in 0..ncomp {
+                        out.extend_from_slice(&palette[base + c].to_le_bytes());
+                    }
+                }
+                out
+            }
+            QuantizedAttrData::RawBytes(bytes) => bytes.clone(),
+        }
+    }
+
+    #[test]
+    fn decode_quantized_matches_decode_across_all_attr_variants() {
+        // Build a 2-primitive mesh exercising every QuantizedAttrData variant:
+        // - Prim 0 (indexed, 512 verts):
+        //   - POSITION (Quant16Soa, decorr=false, pos_bits=14)
+        //   - NORMAL (OctNormal, oct8)
+        //   - TEXCOORD_0 (Quant16Soa, decorr=false, 2-comp)
+        //   - COLOR_0 (PaletteF32, discrete 8-color palette)
+        //   - COLOR_1 (Quant16Soa, decorr=true, correlated grayscale RGB+A)
+        //   - JOINTS_0 (RawBytes, u8x4)
+        //   - WEIGHTS_0 (RawBytes, u16x4 normalized)
+        // - Prim 1 (unindexed, 512 verts): delta-only paths for Quant16Soa (with/without decorr),
+        //   OctNormal (OCT_PRED_DELTA), PaletteF32 (sequential FIFO), and RawBytes.
+        let side_x = 32usize;
+        let side_y = 16usize;
+        let vcount = (side_x * side_y) as u32;
+        let pal_colors: [[f32; 4]; 8] = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [0.8, 0.4, 0.2, 1.0],
+            [0.2, 0.6, 0.9, 1.0],
+        ];
+        let mut pos = Vec::with_capacity(vcount as usize * 12);
+        let mut norm = Vec::with_capacity(vcount as usize * 12);
+        let mut uv = Vec::with_capacity(vcount as usize * 8);
+        let mut col_pal = Vec::with_capacity(vcount as usize * 16);
+        let mut col_decorr = Vec::with_capacity(vcount as usize * 16);
+        let mut joints = Vec::with_capacity(vcount as usize * 4);
+        let mut weights = Vec::with_capacity(vcount as usize * 8);
+        for r in 0..side_y {
+            let y = r as f32 / (side_y - 1) as f32;
+            for c in 0..side_x {
+                let x = c as f32 / (side_x - 1) as f32;
+                let z = (x * 5.0).sin() * (y * 5.0).cos() * 0.4;
+                for v in [x * 4.0 - 2.0, y * 3.0 - 1.5, z] {
+                    pos.extend_from_slice(&v.to_le_bytes());
+                }
+                let nx = -(x * 5.0).cos() * 0.3;
+                let ny = (y * 5.0).sin() * 0.3;
+                let nz = 1.0f32;
+                let inv = 1.0 / libm_sqrt(nx * nx + ny * ny + nz * nz);
+                for v in [nx * inv, ny * inv, nz * inv] {
+                    norm.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in [x, y] {
+                    uv.extend_from_slice(&v.to_le_bytes());
+                }
+                let pc = pal_colors[((r / 2) * 3 + (c / 4)) & 7];
+                for v in pc {
+                    col_pal.extend_from_slice(&v.to_le_bytes());
+                }
+                // Strongly correlated grayscale ramp so RGB channel decorrelation wins.
+                let idx = r * side_x + c;
+                let g = (idx as f32) / ((vcount - 1) as f32);
+                for v in [g, g, g, 1.0] {
+                    col_decorr.extend_from_slice(&v.to_le_bytes());
+                }
+                joints.extend_from_slice(&[
+                    (r & 7) as u8,
+                    (c & 7) as u8,
+                    ((r + c) & 7) as u8,
+                    0u8,
+                ]);
+                for w in [32768u16, 16384, 16383, 0] {
+                    weights.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        let mut indices = Vec::new();
+        for r in 0..(side_y - 1) {
+            for c in 0..(side_x - 1) {
+                let a = (r * side_x + c) as u16;
+                let b = a + 1;
+                let d = a + side_x as u16;
+                let e = d + 1;
+                for idx in [a, b, d, b, e, d] {
+                    indices.extend_from_slice(&idx.to_le_bytes());
+                }
+            }
+        }
+
+        let make_attrs = || {
+            alloc::vec![
+                AttrStream {
+                    name: String::from("POSITION"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: vcount,
+                    bytes: pos.clone(),
+                },
+                AttrStream {
+                    name: String::from("NORMAL"),
+                    comp_type: 5126,
+                    ncomp: 3,
+                    normalized: false,
+                    count: vcount,
+                    bytes: norm.clone(),
+                },
+                AttrStream {
+                    name: String::from("TEXCOORD_0"),
+                    comp_type: 5126,
+                    ncomp: 2,
+                    normalized: false,
+                    count: vcount,
+                    bytes: uv.clone(),
+                },
+                AttrStream {
+                    name: String::from("COLOR_0"),
+                    comp_type: 5126,
+                    ncomp: 4,
+                    normalized: false,
+                    count: vcount,
+                    bytes: col_pal.clone(),
+                },
+                AttrStream {
+                    name: String::from("COLOR_1"),
+                    comp_type: 5126,
+                    ncomp: 4,
+                    normalized: false,
+                    count: vcount,
+                    bytes: col_decorr.clone(),
+                },
+                AttrStream {
+                    name: String::from("JOINTS_0"),
+                    comp_type: 5121,
+                    ncomp: 4,
+                    normalized: false,
+                    count: vcount,
+                    bytes: joints.clone(),
+                },
+                AttrStream {
+                    name: String::from("WEIGHTS_0"),
+                    comp_type: 5123,
+                    ncomp: 4,
+                    normalized: true,
+                    count: vcount,
+                    bytes: weights.clone(),
+                },
+            ]
+        };
+
+        let mesh = GlbMesh {
+            file_bytes: 0,
+            json_bytes: 0,
+            bin_bytes: 0,
+            image_bytes: 0,
+            mesh_bytes: 0,
+            other_view_bytes: 0,
+            scene_stats: Default::default(),
+            prims: alloc::vec![
+                PrimMesh {
+                    vertex_count: vcount,
+                    index_count: (indices.len() / 2) as u32,
+                    index_comp_type: 5123,
+                    mode: 4,
+                    attrs: make_attrs(),
+                    indices,
+                },
+                PrimMesh {
+                    vertex_count: vcount,
+                    index_count: 0,
+                    index_comp_type: 0,
+                    mode: 4,
+                    attrs: make_attrs(),
+                    indices: Vec::new(),
+                },
+            ],
+            scene: None,
+        };
+
+        let opts = EncodeOptions {
+            pos_bits: 14,
+            normal_precision: NormalPrecision::Bits8,
+            ..EncodeOptions::default()
+        };
+        let smp = encode_with_options(&mesh, &opts).expect("encode");
+        let dec = decode(&smp).expect("decode");
+        let qmesh = decode_quantized(&smp).expect("decode_quantized");
+
+        assert_eq!(qmesh.prims.len(), dec.prims.len());
+        let mut saw_quant_plain = false;
+        let mut saw_quant_decorr = false;
+        let mut saw_oct = false;
+        let mut saw_palette = false;
+        let mut saw_raw = false;
+
+        for (qp, dp) in qmesh.prims.iter().zip(dec.prims.iter()) {
+            assert_eq!(qp.vertex_count, dp.vertex_count);
+            assert_eq!(qp.index_count, dp.index_count);
+            assert_eq!(qp.index_comp_type, dp.index_comp_type);
+            assert_eq!(qp.mode, dp.mode);
+            assert_eq!(qp.indices, dp.indices);
+            assert_eq!(qp.attrs.len(), dp.attrs.len());
+
+            for (qa, da) in qp.attrs.iter().zip(dp.attrs.iter()) {
+                assert_eq!(qa.name, da.name);
+                assert_eq!(qa.comp_type, da.comp_type);
+                assert_eq!(qa.ncomp, da.ncomp);
+                assert_eq!(qa.normalized, da.normalized);
+                assert_eq!(qa.count, da.count);
+
+                match &qa.data {
+                    QuantizedAttrData::Quant16Soa { decorr, .. } => {
+                        if *decorr {
+                            saw_quant_decorr = true;
+                        } else {
+                            saw_quant_plain = true;
+                        }
+                    }
+                    QuantizedAttrData::OctNormal { .. } => saw_oct = true,
+                    QuantizedAttrData::PaletteF32 { .. } => saw_palette = true,
+                    QuantizedAttrData::RawBytes(_) => saw_raw = true,
+                }
+
+                let unpacked = reference_unpack_quantized_attr(qa);
+                match &qa.data {
+                    QuantizedAttrData::OctNormal { .. } => {
+                        let fa = f32s(&unpacked).unwrap();
+                        let fb = f32s(&da.bytes).unwrap();
+                        assert_eq!(fa.len(), fb.len());
+                        for (k, (&a, &b)) in fa.iter().zip(fb.iter()).enumerate() {
+                            assert!(
+                                (a - b).abs() <= 1e-5,
+                                "attr {} elem {k}: quantized unpack {a} vs decode {b}",
+                                qa.name
+                            );
+                        }
+                    }
+                    _ => {
+                        assert_eq!(unpacked, da.bytes, "attr {} bit-exact mismatch", qa.name);
+                    }
+                }
+            }
+        }
+
+        assert!(saw_quant_plain, "expected Quant16Soa (decorr=false)");
+        assert!(saw_quant_decorr, "expected Quant16Soa (decorr=true)");
+        assert!(saw_oct, "expected OctNormal");
+        assert!(saw_palette, "expected PaletteF32");
+        assert!(saw_raw, "expected RawBytes (JOINTS_0/WEIGHTS_0)");
+
+        // Also exercise the single-prim parallel decode_quantized path (>= 4096 vertices).
+        let big_n = 4224u32;
+        let mut big_pos = Vec::with_capacity(big_n as usize * 12);
+        let mut big_norm = Vec::with_capacity(big_n as usize * 12);
+        for k in 0..big_n {
+            let t = k as f32 * 0.01;
+            for v in [t, t.sin(), t.cos()] {
+                big_pos.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [0.0f32, 0.0, 1.0] {
+                big_norm.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let big_mesh = GlbMesh {
+            file_bytes: 0,
+            json_bytes: 0,
+            bin_bytes: 0,
+            image_bytes: 0,
+            mesh_bytes: 0,
+            other_view_bytes: 0,
+            scene_stats: Default::default(),
+            prims: alloc::vec![PrimMesh {
+                vertex_count: big_n,
+                index_count: 0,
+                index_comp_type: 0,
+                mode: 4,
+                attrs: alloc::vec![
+                    AttrStream {
+                        name: String::from("POSITION"),
+                        comp_type: 5126,
+                        ncomp: 3,
+                        normalized: false,
+                        count: big_n,
+                        bytes: big_pos,
+                    },
+                    AttrStream {
+                        name: String::from("NORMAL"),
+                        comp_type: 5126,
+                        ncomp: 3,
+                        normalized: false,
+                        count: big_n,
+                        bytes: big_norm,
+                    },
+                ],
+                indices: Vec::new(),
+            }],
+            scene: None,
+        };
+        let big_smp = encode(&big_mesh).expect("encode big");
+        let big_dec = decode(&big_smp).expect("decode big");
+        let big_q = decode_quantized(&big_smp).expect("decode_quantized big");
+        assert_eq!(big_q.prims.len(), 1);
+        for (qa, da) in big_q.prims[0].attrs.iter().zip(big_dec.prims[0].attrs.iter()) {
+            let unpacked = reference_unpack_quantized_attr(qa);
+            match &qa.data {
+                QuantizedAttrData::OctNormal { .. } => {
+                    let fa = f32s(&unpacked).unwrap();
+                    let fb = f32s(&da.bytes).unwrap();
+                    for (&a, &b) in fa.iter().zip(fb.iter()) {
+                        assert!((a - b).abs() <= 1e-5);
+                    }
+                }
+                _ => assert_eq!(unpacked, da.bytes),
+            }
+        }
     }
 }

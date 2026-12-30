@@ -360,14 +360,16 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
         }
     }
 
-    let decode_mesh_ms = median_ms(|| {
-        let d = decode(&packed).expect("decode");
-        black_box(d.prims.len());
-    });
-    let unpack_glb_ms = median_ms(|| {
-        let g = unpack_glb(&packed).expect("unpack");
-        black_box(g.len());
-    });
+    let (decode_mesh_ms, unpack_glb_ms) = median_pair_ms(
+        || {
+            let d = decode(&packed).expect("decode");
+            black_box(d.prims.len());
+        },
+        || {
+            let g = unpack_glb(&packed).expect("unpack");
+            black_box(g.len());
+        },
+    );
     let raw_read_ms = median_ms(|| {
         let b = fs::read(path).expect("read");
         black_box(b.len());
@@ -503,7 +505,9 @@ fn zstd_baseline_bytes(data: &[u8], tag: &str) -> Option<ZstdResult> {
     let zstd = which_zstd()?;
     let tmp = TempFileGuard(unique_temp_path(tag, "zst"));
     let mut child = Command::new(&zstd)
-        .args(["-19", "-q", "-f", "-o"])
+        .args(["-19", "-q", "-f"])
+        .arg(format!("--stream-size={}", data.len()))
+        .arg("-o")
         .arg(&tmp.0)
         .arg("-")
         .stdin(Stdio::piped())
@@ -520,7 +524,7 @@ fn zstd_baseline_bytes(data: &[u8], tag: &str) -> Option<ZstdResult> {
         return None;
     }
     let zbytes = fs::metadata(&tmp.0).ok()?.len() as usize;
-    let (decode_median_ms, timer) = match time_zstd_python(&tmp.0) {
+    let (decode_median_ms, timer) = match time_zstd_python(&tmp.0, data.len()) {
         Some(ms) => (ms, "python3-zstandard-in-memory"),
         None => (
             time_zstd_cli(&zstd, &tmp.0)?,
@@ -534,21 +538,43 @@ fn zstd_baseline_bytes(data: &[u8], tag: &str) -> Option<ZstdResult> {
     })
 }
 
-fn time_zstd_python(zst_path: &Path) -> Option<f64> {
+fn time_zstd_python(zst_path: &Path, raw_len: usize) -> Option<f64> {
     let script = format!(
-        "import sys, time, zstandard\n\
-         comp = open(sys.argv[1], 'rb').read()\n\
-         d = zstandard.ZstdDecompressor()\n\
-         for _ in range({WARMUP}): d.decompress(comp)\n\
-         ts = []\n\
-         for _ in range({ROUNDS}):\n\
-             t = time.perf_counter(); d.decompress(comp); ts.append((time.perf_counter() - t) * 1000.0)\n\
-         ts.sort(); print(ts[len(ts) // 2])\n"
+        concat!(
+            "import sys, time, zstandard\n",
+            "comp = open(sys.argv[1], 'rb').read()\n",
+            "raw_len = int(sys.argv[2])\n",
+            "d = zstandard.ZstdDecompressor()\n",
+            "try:\n",
+            "    d.decompress(comp)\n",
+            "    fn = lambda: d.decompress(comp)\n",
+            "except zstandard.ZstdError:\n",
+            "    if raw_len > 0:\n",
+            "        try:\n",
+            "            d.decompress(comp, max_output_size=raw_len)\n",
+            "            fn = lambda: d.decompress(comp, max_output_size=raw_len)\n",
+            "        except zstandard.ZstdError:\n",
+            "            fn = lambda: d.decompressobj().decompress(comp)\n",
+            "    else:\n",
+            "        fn = lambda: d.decompressobj().decompress(comp)\n",
+            "for _ in range({WARMUP}):\n",
+            "    fn()\n",
+            "ts = []\n",
+            "for _ in range({ROUNDS}):\n",
+            "    t = time.perf_counter()\n",
+            "    fn()\n",
+            "    ts.append((time.perf_counter() - t) * 1000.0)\n",
+            "ts.sort()\n",
+            "print(ts[len(ts) // 2])\n",
+        ),
+        WARMUP = WARMUP,
+        ROUNDS = ROUNDS,
     );
     let out = Command::new("python3")
         .arg("-c")
         .arg(&script)
         .arg(zst_path)
+        .arg(raw_len.to_string())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -613,6 +639,38 @@ fn median_ms(mut f: impl FnMut()) -> f64 {
     }
     ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ts[ROUNDS / 2]
+}
+
+/// Symmetrically warm up two related closures (e.g. `decode` and `unpack_glb`)
+/// so Rayon worker pools, CPU P-states, and allocator arenas are settled before
+/// timing, then measure them in alternating-order interleaved rounds.
+fn median_pair_ms(mut f_a: impl FnMut(), mut f_b: impl FnMut()) -> (f64, f64) {
+    for _ in 0..WARMUP {
+        f_a();
+        f_b();
+    }
+    let mut ts_a = Vec::with_capacity(ROUNDS);
+    let mut ts_b = Vec::with_capacity(ROUNDS);
+    for round in 0..ROUNDS {
+        if round % 2 == 0 {
+            let t0 = Instant::now();
+            f_a();
+            ts_a.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            f_b();
+            ts_b.push(t1.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            let t1 = Instant::now();
+            f_b();
+            ts_b.push(t1.elapsed().as_secs_f64() * 1000.0);
+            let t0 = Instant::now();
+            f_a();
+            ts_a.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    ts_a.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    ts_b.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (ts_a[ROUNDS / 2], ts_b[ROUNDS / 2])
 }
 
 #[cfg(test)]
@@ -799,6 +857,33 @@ mod tests {
             let res = zstd_baseline_bytes(&extracted, "test").unwrap();
             assert!(res.bytes > 0);
             assert!(res.decode_median_ms >= 0.0);
+
+            let has_py_zstd = Command::new("python3")
+                .args(["-c", "import zstandard"])
+                .status()
+                .ok()
+                .filter(|s| s.success())
+                .is_some();
+            if has_py_zstd {
+                assert_eq!(res.timer, "python3-zstandard-in-memory");
+
+                // Also verify fallback when a .zst frame omits content_size.
+                let no_size = TempFileGuard(unique_temp_path("nosize", "zst"));
+                let mut child = Command::new("zstd")
+                    .args(["-19", "-q", "-f", "-o"])
+                    .arg(&no_size.0)
+                    .arg("-")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(&extracted).unwrap();
+                assert!(child.wait().unwrap().success());
+                let fallback_ms = time_zstd_python(&no_size.0, extracted.len())
+                    .expect("python3-zstandard fallback without content_size");
+                assert!(fallback_ms >= 0.0);
+            }
         }
     }
 }
