@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/sub-meshpack-core",
     "crates/sub-meshpack-cli",
+    "crates/sub-meshpack-ffi",
+    "crates/sub-meshpack-wasm",
 ]
 
 [workspace.package]

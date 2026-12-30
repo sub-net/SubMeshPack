@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: submeshpack-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: linux-amd64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo check --locked
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked -p sub-meshpack-core
+          cargo check --locked -p sub-meshpack-cli
+          cargo check --locked -p sub-meshpack-ffi
+          cargo check --locked -p sub-meshpack-wasm
+          if rustup target list --installed 2>/dev/null | grep -Fx wasm32-unknown-unknown >/dev/null; then
+            cargo check --locked -p sub-meshpack-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-meshpack-wasm --target wasm32-unknown-unknown
+          fi
+      - name: C99 smoke
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo build --locked -p sub-meshpack-cli --bin sub-meshpack
+          cargo build --locked -p sub-meshpack-ffi
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          work="${RUNNER_TEMP:-/tmp}/submeshpack-ci"
+          rm -rf "${work}"
+          mkdir -p "${work}/lib"
+          cp "${target_dir}/debug/libsub_meshpack.so" "${work}/lib/libsub_meshpack.so.0.1.0"
+          ln -s libsub_meshpack.so.0.1.0 "${work}/lib/libsub_meshpack.so.0"
+          ln -s libsub_meshpack.so.0 "${work}/lib/libsub_meshpack.so"
+          python3 - "${work}/tri.glb" <<'PY'
+          import json, struct, sys
+          pos = struct.pack("<9f", 0,0,0, 1,0,0, 0,1,0)
+          idx = struct.pack("<3I", 0,1,2)
+          blob = pos + idx
+          doc = {
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": len(blob)}],
+            "bufferViews": [
+              {"buffer": 0, "byteOffset": 0, "byteLength": len(pos), "target": 34962},
+              {"buffer": 0, "byteOffset": len(pos), "byteLength": len(idx), "target": 34963},
+            ],
+            "accessors": [
+              {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+               "min": [0,0,0], "max": [1,1,0]},
+              {"bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR"},
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+            "nodes": [{"mesh": 0}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0,
+          }
+          js = json.dumps(doc, separators=(",", ":")).encode()
+          js += b" " * ((4 - len(js) % 4) % 4)
+          blob += b"\0" * ((4 - len(blob) % 4) % 4)
+          total = 12 + 8 + len(js) + 8 + len(blob)
+          out = b"glTF" + struct.pack("<II", 2, total)
+          out += struct.pack("<I", len(js)) + b"JSON" + js
+          out += struct.pack("<I", len(blob)) + b"BIN\0" + blob
+          open(sys.argv[1], "wb").write(out)
+          PY
+          "${target_dir}/debug/sub-meshpack" pack "${work}/tri.glb" "${work}/tri.smp"
+          "${target_dir}/debug/sub-meshpack" unpack "${work}/tri.smp" "${work}/tri.out.glb"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-meshpack-ffi/include \
+            -L"${work}/lib" -Wl,-rpath,"${work}/lib" -lsub_meshpack \
+            -o "${work}/smoke_c_ffi"
+          "${work}/smoke_c_ffi" "${work}/tri.glb"
+          rm -rf "${work}"

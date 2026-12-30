@@ -1,0 +1,93 @@
+name: Release Debian Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package (defaults to the workspace version)
+        required: false
+        default: ''
+
+concurrency:
+  group: submeshpack-release-deb
+  cancel-in-progress: false
+
+jobs:
+  release-deb:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            tag="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: invalid tag ${tag}" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git fetch --tags --force origin
+            git checkout --detach "refs/tags/${tag}^{commit}"
+          fi
+          ver="${tag#v}"
+          ws="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          hdr="$(awk -F'"' '/^#define SUB_MESHPACK_VERSION_STRING[[:space:]]+"/ { print $2; exit }' crates/sub-meshpack-ffi/include/sub_meshpack.h)"
+          if [[ "${ver}" != "${ws}" || "${ver}" != "${hdr}" ]]; then
+            echo "error: tag ${ver} does not match workspace ${ws} or header ${hdr}" >&2
+            exit 1
+          fi
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+          echo "arch=$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)" >> "${GITHUB_OUTPUT}"
+          echo "multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)" >> "${GITHUB_OUTPUT}"
+      - name: Build release artifacts
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP}/submeshpack-release-target"
+          mkdir -p "${CARGO_TARGET_DIR}"
+          cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack
+          cargo build --locked --release -p sub-meshpack-ffi
+          echo "RELEASE_BIN_DIR=${CARGO_TARGET_DIR}/release" >> "${GITHUB_ENV}"
+      - name: Build Debian packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+          MULTIARCH: ${{ steps.meta.outputs.multiarch }}
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/submeshpack-dist"
+          rm -rf "${dist}"
+          mkdir -p "${dist}"
+          packaging/build-debs.sh \
+            --out-dir "${dist}" \
+            --bin-dir "${RELEASE_BIN_DIR}" \
+            --version "${VERSION}" \
+            --arch "${ARCH}" \
+            --multiarch "${MULTIARCH}"
+          for f in \
+            "sub-meshpack_${VERSION}-1_${ARCH}.deb" \
+            "libsubmeshpack0_${VERSION}-1_${ARCH}.deb" \
+            "libsubmeshpack-dev_${VERSION}-1_${ARCH}.deb"; do
+            test -f "${dist}/${f}"
+            dpkg-deb -I "${dist}/${f}"
+            dpkg-deb -c "${dist}/${f}"
+          done
+          (cd "${dist}" && sha256sum -c SHA256SUMS)

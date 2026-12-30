@@ -17,6 +17,8 @@ pub struct PrimMesh {
     pub vertex_count: u32,
     pub index_count: u32,
     pub index_comp_type: u32,
+    /// glTF primitive mode. `4` is TRIANGLES.
+    pub mode: u32,
     pub attrs: Vec<AttrStream>,
     pub indices: Vec<u8>,
 }
@@ -142,10 +144,15 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
                 .get("componentType")
                 .and_then(Json::as_u32)
                 .ok_or("ict")?;
+            let mode = prim.get("mode").and_then(Json::as_u32).unwrap_or(4);
+            if mode > 6 {
+                return Err("mode");
+            }
             prims.push(PrimMesh {
                 vertex_count,
                 index_count,
                 index_comp_type,
+                mode,
                 attrs,
                 indices,
             });

@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod bits;
 pub mod codec;
 pub mod glb;
+pub mod glb_out;
 pub mod json;
 pub mod lz;
 pub mod rans;
@@ -20,3 +21,16 @@ pub use codec::{
     compare_quant, decode, encode, DecodedMesh, QuantError, MAGIC, MODE_QUANT16, VERSION,
 };
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimMesh};
+pub use glb_out::write_glb;
+
+/// Pack a GLB into an SMP stream.
+pub fn pack_glb(glb: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let mesh = parse_glb(glb)?;
+    encode(&mesh)
+}
+
+/// Unpack an SMP stream into a glTF 2.0 GLB with reconstructed mesh attributes.
+pub fn unpack_glb(smp: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let decoded = decode(smp)?;
+    write_glb(&decoded)
+}

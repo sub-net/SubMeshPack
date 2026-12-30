@@ -1,0 +1,19 @@
+[package]
+name = "sub-meshpack-ffi"
+description = "C99 FFI (cdylib + staticlib + rlib) for SubMeshPack GLB mesh-attribute packing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mesh", "glb", "codec", "ffi", "c99"]
+categories = ["multimedia", "compression", "api-bindings"]
+
+[lib]
+name = "sub_meshpack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-meshpack-core = { path = "../sub-meshpack-core" }

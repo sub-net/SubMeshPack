@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 /// Public wire magic. Decoder accepts only this format.
 pub const MAGIC: &[u8; 4] = b"SMP1";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Default codec: 16-bit attribute quantization, concatenated packed streams.
 pub const MODE_QUANT16: u8 = 1;
 
@@ -40,6 +40,7 @@ pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
         write_u32_le(&mut out, prim.vertex_count);
         write_u32_le(&mut out, prim.index_count);
         write_u32_le(&mut out, prim.index_comp_type);
+        write_u32_le(&mut out, prim.mode);
         out.push(prim.attrs.len() as u8);
         for attr in &prim.attrs {
             let name = attr.name.as_bytes();
@@ -125,6 +126,10 @@ fn concat_blob(bytes: &[u8]) -> Result<&[u8], &'static str> {
         let _ = read_u32_le(bytes, &mut i)?;
         let _ = read_u32_le(bytes, &mut i)?;
         let _ = read_u32_le(bytes, &mut i)?;
+        let mode = read_u32_le(bytes, &mut i)?;
+        if mode > 6 {
+            return Err("mode");
+        }
         if i >= bytes.len() {
             return Err("nattr");
         }
@@ -164,6 +169,10 @@ fn decode_concat(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
         let vertex_count = read_u32_le(bytes, &mut i)?;
         let index_count = read_u32_le(bytes, &mut i)?;
         let index_comp_type = read_u32_le(bytes, &mut i)?;
+        let mode = read_u32_le(bytes, &mut i)?;
+        if mode > 6 {
+            return Err("mode");
+        }
         if i >= bytes.len() {
             return Err("nattr");
         }
@@ -209,6 +218,7 @@ fn decode_concat(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
             vertex_count,
             index_count,
             index_comp_type,
+            mode,
             attrs,
             indices,
         });

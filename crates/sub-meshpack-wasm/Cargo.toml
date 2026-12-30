@@ -1,0 +1,19 @@
+[package]
+name = "sub-meshpack-wasm"
+description = "WebAssembly (wasm-bindgen) encoder and decoder for SubMeshPack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["mesh", "glb", "codec", "wasm", "webassembly"]
+categories = ["compression", "wasm", "multimedia"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sub-meshpack-core = { path = "../sub-meshpack-core" }
+wasm-bindgen = "0.2"
