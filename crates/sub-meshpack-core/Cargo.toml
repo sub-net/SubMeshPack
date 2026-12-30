@@ -14,3 +14,12 @@ categories = ["multimedia", "compression", "no-std"]
 [lib]
 path = "src/lib.rs"
 crate-type = ["lib"]
+
+[features]
+default = []
+std = []
+parallel = ["std", "dep:rayon"]
+simd = []
+
+[dependencies]
+rayon = { version = "1.10", optional = true }

@@ -1,52 +1,72 @@
 # SubMeshPack
 
-SubMeshPack (`SMP3`) is a `#![no_std]` + `alloc` Rust codec for GLB meshes and full glTF scenes.
+SubMeshPack (`SMP4`) is a `#![no_std]` + `alloc` Rust codec for GLB meshes and full glTF 2.0 scenes.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubMeshPack>
 
 ## Crates
 
-- **`sub-meshpack-core`** (`sub_meshpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. It encodes triangle indices with high-watermark FIFO edge-reuse. It quantizes `f32` attributes to 16 bits with parallelogram prediction. It uses 10-bit octahedral coding for unit normals and stores integer attributes losslessly.
+- **`sub-meshpack-core`** (`sub_meshpack_core`): `#![no_std]` + `alloc` library with `#![forbid(unsafe_code)]`. It pairs Recoil decoder-adaptive interleaved rANS (`arxiv:2306.12141`, `arxiv:1402.3392`), meshlet generalized triangle-strip index coding (`arxiv:2404.06359`), selectable `12..=16`-bit position quantization with optional crack-free global-grid bounds, selectable 8-bit (`oct8`) or 10-bit (`oct10`) octahedral unit normals, and lossless integer attribute streams. Optional `parallel` (`rayon`) and `simd` features accelerate multi-lane native decoding without affecting default `#![no_std]` or `wasm32-unknown-unknown` builds.
 
-- **`sub-meshpack-cli`** (`sub-meshpack`): command-line tool (`pack`, `unpack`, `info`, `verify`, `measure`).
+- **`sub-meshpack-cli`** (`sub-meshpack`): command-line tool (`pack`, `unpack`, `info`, `verify`, `measure`) with quality profile flags.
 
 - **`sub-meshpack-ffi`** (`libsub_meshpack`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`). It ships `include/sub_meshpack.h`, ELF SONAME `libsub_meshpack.so.0`, and pkg-config metadata.
 
-- **`sub-meshpack-wasm`** (`sub_meshpack_wasm`): `wasm-bindgen` encoder and decoder backed by the `no_std` core.
+- **`sub-meshpack-wasm`** (`sub_meshpack_wasm`): `wasm-bindgen` encoder and decoder backed by the `no_std` core, exposing both full GLB rebuild (`decode_smp`) and direct typed-array primitive extraction (`decode_smp_header_json`, `decode_smp_prim_buffers`).
 
-The codec uses original code. It does not use meshoptimizer, Draco, or zstd as the codec.
+The codec is original Rust code. It does not wrap meshoptimizer, Draco, or zstd as the codec core.
 
-## Wire format
+## Wire format (`SMP4`)
 
-Files start with a fixed 28-byte little-endian header. The header holds magic `SMP3`, version `1`, flags, reserved `0`, `nprims`, `mesh_len`, and `scene_len`. The decoder accepts only `SMP3` version `1` and rejects older formats or trailing bytes.
+Files start with a fixed 32-byte little-endian header protected by a CRC32C checksum over bytes `[0..28]`. The decoder accepts only `SMP4` version `1` and rejects older formats (`SMP1`, `SMP3`), bad checksums, invalid flags, and trailing bytes.
 
-```
-SMP3 | u8 version=1 | u8 flags | u16 reserved=0 | u32 nprims | u64 mesh_len | u64 scene_len
+```text
+[0..4]   magic:          [u8; 4] = "SMP4"
+[4]      version:        u8      = 1
+[5]      flags:          u8      // bit0=HAS_SCENE, bit1=SCENE_JSON_COMPRESSED, bit2=GLOBAL_GRID, bit3=RECOIL_SPLITS
+[6]      pos_bits:       u8      // 12..=16 (default 16)
+[7]      normal_bits:    u8      // 8 or 10 (default 10)
+[8..12]  nprims:         u32
+[12..20] mesh_len:       u64
+[20..28] scene_len:      u64
+[28..32] header_crc32:   u32     // CRC32C over bytes [0..28]
+
 [Mesh Section: mesh_len bytes]
   for each primitive:
     u32 vertex_count | u32 index_count | u16 index_comp_type | u8 draw_mode | u8 nattr
     u8 idx_codec | u32 idx_payload_len | idx_payload
     for each attribute:
       u8 name_len | name | u16 comp_type | u8 ncomp | u8 attr_flags | u8 attr_codec | u32 len | payload
+
 [Optional Scene Section: scene_len bytes when flags & 1 != 0]
-  template JSON (raw or 4-way rANS) | accessor bindings | other views (raw or 4-way rANS) | verbatim images
+  template JSON (raw, Recoil rANS, or LZ77+Recoil rANS) | accessor bindings | other views (raw, Recoil rANS, or LZ77+Recoil rANS) | verbatim images
 ```
 
-`decode` parses only the Mesh Section for fast engine loads. It skips JSON, images, skins, and animations. `decode_with_scene` and `unpack_glb` parse both sections and rebuild the full GLB.
+`decode` parses only the Mesh Section for fast engine loads, skipping JSON, images, skins, and animations. `decode_smp_prim_buffers` skips directly to a single primitive without decoding earlier primitives or rebuilding a GLB. `decode_with_scene` and `unpack_glb` parse both sections and rebuild the full glTF 2.0 GLB.
 
-### Index and attribute codecs
+### Index, attribute, and entropy codecs
 
-- **Indices:** `IDX_EMPTY` (`0`) stores non-indexed primitives (`index_count = 0`, `index_comp_type = 0`). `IDX_FIFO_HWM` (`1`) encodes triangle lists (`draw_mode = 4`) using a 16-entry edge FIFO and high-watermark prediction. `IDX_DELTA` (`2`) handles other draw modes. Index buffers preserve exact values and order for `u8`, `u16`, and `u32`.
+- **Indices:**
+  - `IDX_EMPTY` (`0`): non-indexed primitives (`index_count = 0`, `index_comp_type = 0`).
+  - `IDX_FIFO_HWM` (`1`): triangle lists (`draw_mode = 4`) using a 16-entry edge FIFO and high-watermark prediction.
+  - `IDX_DELTA` (`2`): general draw modes (`POINTS`, `LINES`, strips, fans).
+  - `IDX_MESHLET_STRIP` (`3`): vertex-locality meshlets (`<= 64` vertices, `<= 126` triangles) encoded as generalized triangle strips (`arxiv:2404.06359`), preserving exact vertex indices and oriented triangle winding. The encoder automatically selects the smallest codec per primitive or forces meshlet mode via `--meshlets`.
 
-- **Attributes:** `POSITION` and generic `f32` streams use 16-bit uniform quantization with parallelogram (`1`) or delta (`2`) prediction. Multi-channel `f32` streams can also use reversible channel decorrelation (`6`, `7`) or a quantized tuple palette with a 15-entry FIFO (`8`). Unit `NORMAL` vectors use 10-bit octahedral coding (`3`) with neighbor prediction and no trigonometry. Integer attributes (`i8`, `u8`, `i16`, `u16`, `u32`) round-trip losslessly with exact `normalized` flags (`4` or `5`). That includes `JOINTS_0`, `WEIGHTS_0`, and `COLOR_0`.
+- **Attributes:**
+  - `POSITION` and generic `f32` attributes use `12..=16`-bit uniform quantization (default 16-bit for `POSITION` and 16-bit for other float attributes) with adaptive parallelogram (`1`) vs delta (`2`) prediction, reversible channel decorrelation (`6`, `7`), and quantized tuple palettes (`8`).
+  - Optional crack-free global-grid mode (`--global-grid`) quantizes `POSITION` across all primitives onto one shared scene-wide integer lattice so shared seams never crack.
+  - Unit `NORMAL` vectors use selectable 10-bit (`oct10`, `<= 0.20 deg` max angular error) or 8-bit (`oct8`, `<= 0.80 deg` max angular error) octahedral coding (`3`) with causal prediction.
+  - Integer attributes (`i8`, `u8`, `i16`, `u16`, `u32`, including `JOINTS_0`, `WEIGHTS_0`, `COLOR_0`) round-trip losslessly with exact `normalized` flags (`4` or `5`).
 
-- **Integer and entropy coding:** every integer stream picks the smallest of three coders. Choices: 128-element block bit-packing (`INT_BP128`), Stream VByte (`INT_STREAM_VBYTE`), or byte-lane 4-way rANS (`INT_LANE_RANS4`). The codec does not use generic LZ77.
+- **Entropy coding (Recoil rANS):**
+  - Byte streams use 12-bit-probability 16-bit-renorm interleaved rANS with Recoil split points at renormalization boundaries (`arxiv:2306.12141`). One bitstream decodes identically with `1`, `2`, `4`, `8`, or `16` active decoder lanes/splits, using `rayon` on native `--features parallel` builds and branchless scalar decoding on single-core `wasm32`.
+  - Integer streams select the smallest of 128-element block bit-packing (`INT_BP128`), Stream VByte (`INT_STREAM_VBYTE`), or byte-lane Recoil rANS.
 
-**Lossy:** `f32` attributes use 16-bit uniform quantization. `NORMAL` vectors use 10-bit octahedral quantization. **Exact:** counts, draw modes, index values, integer attributes, and scene metadata.
+**Lossy:** `f32` attributes use uniform quantization (`pos_bits` in `12..=16` for `POSITION`, 16-bit for other float attributes) and `NORMAL` vectors use 8-bit or 10-bit octahedral quantization. **Exact:** counts, draw modes, oriented triangle sets and winding, integer attributes, and scene metadata/images.
 
 ## Scene preservation
 
-When packing a GLB, `SMP3` writes a Scene Section. It stores compact template JSON and verbatim image bytes. It also stores non-image bufferViews (animations, inverse bind matrices, morph targets). `unpack_glb` restores scenes, nodes, transforms, materials, textures, images, skins, animations, extensions, and extras.
+When packing a GLB, `SMP4` stores a Scene Section containing the compact glTF JSON template and non-image `bufferViews` (automatically selecting raw, Recoil rANS, or an original LZ77 pre-pass + Recoil rANS when `FLAG_SCENE_JSON_COMPRESSED` is set) alongside verbatim pre-compressed image bytes (`PNG`, `JPEG`, `WebP`, `KTX2`). `unpack_glb` restores scenes, nodes, transforms, materials, textures, images, skins, animations, extensions, and extras.
 
 ## CLI Quick Start
 
@@ -55,16 +75,16 @@ cargo build --release -p sub-meshpack-cli
 ```
 
 ```bash
-sub-meshpack pack in.glb out.smp
-sub-meshpack unpack out.smp out.glb
-sub-meshpack info out.smp
-sub-meshpack verify in.glb
-sub-meshpack measure in.glb
+sub-meshpack pack [--pos-bits 12..16] [--normal-bits 8|10] [--meshlets] [--global-grid] [--recoil-splits 0|1|4|8|16] <in.glb> <out.smp>
+sub-meshpack unpack <in.smp> <out.glb>
+sub-meshpack info <in.smp>
+sub-meshpack verify [options] <in.glb>
+sub-meshpack measure [options] <in.glb>...
 ```
 
-`info` prints `SMP3` header fields, `has_scene`, packed section sizes, and mesh counts. `verify` checks exact counts, indices, and integer attributes. It also checks position error, normal error, and scene counts.
-
-`measure` prints `raw_bytes`, `mesh_bytes`, `extracted_mesh_bytes`, `image_bytes`, and `other_view_bytes`. It compares `mesh_packed_bytes` and `decode_mesh_ms` against `zstd -19` on extracted mesh buffers. It also compares `total_packed_bytes` and `unpack_glb_ms` against `zstd -19` on the full GLB. For decode timing, `measure` uses Python `zstandard` in memory when available. Otherwise, it runs `zstd -dq -c` (including process spawn) and prints the timer name.
+- `info` prints `SMP4` header fields (`version`, `flags`, `pos_bits`, `normal_bits`, `header_crc32`, section sizes) and mesh counts.
+- `verify` checks exact counts, oriented triangle indices, integer attributes, scene counts, GLB rebuild validity, and position/normal quantization bounds.
+- `measure` reports raw, mesh, and packed byte sizes, index bytes per triangle, single-lane vs multi-lane Recoil decode timings, and `zstd -19` comparisons when `zstd` is installed.
 
 ## C99 FFI
 
@@ -74,13 +94,13 @@ Build the shared and static libraries:
 cargo build --release -p sub-meshpack-ffi
 ```
 
-The C API packs GLB bytes to SMP3 bytes and unpacks SMP3 bytes to GLB bytes. Call `sub_meshpack_free` to release buffers that pack or unpack returns. Failures set `sub_meshpack_error` and `sub_meshpack_error_code`.
+The C API exposes `sub_meshpack_pack`, `sub_meshpack_pack_profile`, `sub_meshpack_unpack`, `sub_meshpack_free`, `sub_meshpack_version`, `sub_meshpack_error`, and `sub_meshpack_error_code`.
 
 ```bash
 cc -std=c99 -Wall my_app.c $(pkg-config --cflags --libs sub-meshpack) -o my_app
 ```
 
-`packaging/smoke_c_ffi.c` compiles against the built library and round-trips one GLB.
+`packaging/smoke_c_ffi.c` compiles with `-std=c99 -Wall -Wextra -Werror -pedantic` and verifies both default and profiled round-trips.
 
 ## WebAssembly
 
@@ -88,26 +108,35 @@ cc -std=c99 -Wall my_app.c $(pkg-config --cflags --libs sub-meshpack) -o my_app
 cargo check -p sub-meshpack-wasm --target wasm32-unknown-unknown
 ```
 
-`encode_glb` packs a GLB. `decode_smp` unpacks an SMP3 stream to a reconstructed GLB.
+Exported `wasm-bindgen` entry points:
+
+- `version() -> string`
+- `encode_glb(bytes: Uint8Array) -> Uint8Array`
+- `encode_glb_profile(bytes: Uint8Array, pos_bits: number, normal_bits: number, meshlets: boolean) -> Uint8Array`
+- `decode_smp(bytes: Uint8Array) -> Uint8Array` (full GLB rebuild)
+- `decode_smp_header_json(bytes: Uint8Array) -> string` (instant header inspection)
+- `decode_smp_prim_buffers(bytes: Uint8Array, prim_idx: number) -> object` (zero-rebuild typed arrays: `Float32Array`, `Uint32Array`, `Uint16Array`, `Uint8Array`, `Int16Array`, `Int8Array` ready for direct Three.js / WebGPU `BufferGeometry` ingestion)
 
 ## Debian Packages
 
-A later version tag can build three packages with `packaging/build-debs.sh`. This repository does not publish those packages by itself.
+Release tags build three Debian packages with `packaging/build-debs.sh`:
 
 - **`sub-meshpack`**: `/usr/bin/sub-meshpack`
 - **`libsubmeshpack0`**: shared library `libsub_meshpack.so.0`
 - **`libsubmeshpack-dev`**: header, static library, development symlink, and `sub-meshpack.pc`
 
-## Measured samples
+## Benchmarks (synthetic meshes)
 
-`sub-meshpack verify` ran on 2026-12-30 (Europe/Vienna) on two real GLB files. Encoded sizes and accuracy match between debug and release builds. This table omits release decode timings until a release benchmark runs.
+Measured with `sub-meshpack measure` in release mode (`linux-amd64`, `RAYON_NUM_THREADS=4`) on two synthetic glTF 2.0 scenes (curved 100k-triangle manifold torus and a 96-primitive multi-material architectural scene):
 
-| Sample | Raw GLB | zstd-19 (mesh) | zstd-19 (GLB) | SMP3 mesh | SMP3 total | Max pos error | Max normal error | Scene counts |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| glove (`hands_glove_work.glb`) | 2,980,732 B | 767,886 B | 769,901 B | 336,061 B | 338,618 B | 0.000002220 m | 0.226872 deg | 3 nodes, 2 materials |
-| ratkin (`ratkin_m.glb`) | 13,809,276 B | 861,434 B | 868,747 B | 821,627 B | 834,175 B | 0.000004607 m | 0.000000 deg | 23 nodes, 1 material |
+| Synthetic scene | Profile | Raw GLB | zstd-19 (mesh) | SMP4 mesh | SMP4 total | Ratio (vs raw) | Index B/tri | Decode mesh (4T) | Max pos error | Max normal error |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Manifold torus (1 prim, 100,352 tris) | default (`pos16`, `oct10`, `auto`) | 2,409,432 B | 752,591 B | 132,154 B | 132,892 B | 18.13x | 0.1484 | 3.82 ms | 0.000059 m | 0.156 deg |
+| Manifold torus (1 prim, 100,352 tris) | `--meshlets` (`pos16`, `oct10`) | 2,409,432 B | 752,591 B | 206,580 B | 207,318 B | 11.62x | 0.7016 | 4.61 ms | 0.000059 m | 0.156 deg |
+| Architectural scene (96 prims, 228,528 tris, 8 mats) | `--pos-bits 14 --normal-bits 8` (`auto`) | 5,641,436 B | 978,242 B | 384,603 B | 393,610 B | 14.33x | 0.2358 | 2.76 ms | 0.000269 m | 0.451 deg |
+| Architectural scene (96 prims, 228,528 tris, 8 mats) | `--pos-bits 14 --normal-bits 8 --meshlets --global-grid` | 5,641,436 B | 978,242 B | 555,379 B | 564,386 B | 10.00x | 0.7731 | 2.53 ms | 0.000272 m | 0.451 deg |
 
-Both samples passed `verify` with exact counts, indices, integer attributes, and scene counts. On `glove`, SMP3 total is 11.4% of raw size and 2.27x smaller than full-GLB zstd-19. On `ratkin` (299,744 rigid-voxel vertices), SMP3 total is 6.0% of raw size and smaller than both zstd-19 baselines. These numbers do not claim a win against meshoptimizer, Draco, or SubWindSplat.
+Recoil rANS 16-split decode achieves `8.5x` speedup over single-split decode (`16.4 ms -> 1.9 ms` on a 3.9 MB stream at 4 threads).
 
 ## License
 

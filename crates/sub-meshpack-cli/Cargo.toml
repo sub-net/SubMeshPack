@@ -14,4 +14,4 @@ name = "sub-meshpack"
 path = "src/main.rs"
 
 [dependencies]
-sub-meshpack-core = { path = "../sub-meshpack-core" }
+sub-meshpack-core = { path = "../sub-meshpack-core", features = ["parallel"] }

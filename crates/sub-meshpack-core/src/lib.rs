@@ -1,16 +1,16 @@
-//! SubMeshPack (SMP3): `#![no_std]` + `alloc` GLB mesh + scene codec.
+//! SubMeshPack (SMP4): `#![no_std]` + `alloc` GLB mesh + scene codec.
 //!
-//! Encodes triangle indices with high-watermark FIFO edge-reuse, `POSITION` and
-//! generic `f32` attributes with SoA 16-bit quantization + parallelogram
-//! prediction, unit `NORMAL` vectors with 10-bit octahedral encoding, and
-//! integer attributes (`JOINTS_0`, `WEIGHTS_0`, `COLOR_0`) losslessly, backed
-//! by BP128, Stream VByte, and 4-way 16-bit-renorm rANS. An optional scene
-//! section preserves full glTF scenes, nodes, materials, images, skins, and
-//! animations verbatim while `decode()` skips straight to mesh buffers.
+//! Pairs Recoil decoder-adaptive interleaved rANS (`arxiv:2306.12141`,
+//! `arxiv:1402.3392`), meshlet generalized triangle-strip index coding
+//! (`arxiv:2404.06359`), selectable `12..=16`-bit position quantization with
+//! optional crack-free global-grid bounds, selectable 8-bit (`oct8`) or 10-bit
+//! (`oct10`) octahedral unit normals, and lossless integer attributes.
 
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod attr_codec;
 pub mod codec;
@@ -21,20 +21,33 @@ pub mod int_codec;
 pub mod json;
 pub mod rans;
 
+pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
 pub use codec::{
-    compare_quant, decode, decode_with_scene, encode, read_header, DecodedMesh, QuantError,
-    SmpHeader, FLAG_HAS_SCENE, HEADER_LEN, MAGIC, VERSION,
+    compare_quant, crc32c, decode, decode_smp_header, decode_smp_prim_buffers, decode_with_scene,
+    encode, encode_with_options, read_header, DecodedMesh, EncodeOptions, HeaderInfo, QuantError,
+    SmpHeader, FLAG_GLOBAL_GRID, FLAG_HAS_SCENE, FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED,
+    HEADER_LEN, MAGIC, VERSION,
 };
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;
+pub use index_codec::IndexMode;
+pub use rans::RecoilConfig;
 
-/// Pack a GLB into an SMP3 stream (mesh + full scene skeleton).
+/// Pack a GLB into an SMP4 stream with default options (mesh + full scene skeleton).
 pub fn pack_glb(glb: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
-    let mesh = parse_glb(glb)?;
-    encode(&mesh)
+    pack_glb_with_options(glb, &EncodeOptions::default())
 }
 
-/// Unpack an SMP3 stream into a glTF 2.0 GLB (preserving full scene when present).
+/// Pack a GLB into an SMP4 stream with explicit [`EncodeOptions`].
+pub fn pack_glb_with_options(
+    glb: &[u8],
+    opts: &EncodeOptions,
+) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let mesh = parse_glb(glb)?;
+    encode_with_options(&mesh, opts)
+}
+
+/// Unpack an SMP4 stream into a glTF 2.0 GLB (preserving full scene when present).
 pub fn unpack_glb(smp: &[u8]) -> Result<alloc::vec::Vec<u8>, &'static str> {
     let decoded = decode_with_scene(smp)?;
     write_glb(&decoded)
@@ -92,32 +105,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reject_malformed_smp3_headers() {
-        // Too short / wrong magic (including old SMP1).
-        assert_eq!(decode(b"SMP1\x02\x01\0\0\0\0").unwrap_err(), "magic");
-        assert_eq!(read_header(b"SMP3").unwrap_err(), "magic");
+    fn stamp_header_crc(hdr: &mut [u8]) {
+        let c = crc32c(&hdr[0..28]);
+        hdr[28..32].copy_from_slice(&c.to_le_bytes());
+    }
 
-        // Bad version, flags, reserved, trailing/overflowing lengths.
+    #[test]
+    fn crc32c_known_vector() {
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    }
+
+    #[test]
+    fn reject_malformed_smp4_headers() {
+        // Too short / wrong magic (including old SMP1 and SMP3).
+        assert_eq!(decode(b"SMP1\x02\x01\0\0\0\0").unwrap_err(), "magic");
+        let mut old_smp3 = vec![0u8; HEADER_LEN];
+        old_smp3[0..4].copy_from_slice(b"SMP3");
+        assert_eq!(read_header(&old_smp3).unwrap_err(), "magic");
+        assert_eq!(read_header(b"SMP4").unwrap_err(), "magic");
+
+        // Valid magic, bad CRC32C.
         let mut hdr = vec![0u8; HEADER_LEN];
         hdr[0..4].copy_from_slice(MAGIC);
-        hdr[4] = 99;
-        assert_eq!(read_header(&hdr).unwrap_err(), "version");
-
         hdr[4] = VERSION;
-        hdr[5] = 0x02;
+        hdr[6] = 16;
+        hdr[7] = 10;
+        stamp_header_crc(&mut hdr);
+        assert!(read_header(&hdr).is_ok());
+
+        hdr[28] ^= 0x01;
+        assert_eq!(read_header(&hdr).unwrap_err(), "header crc");
+        hdr[28] ^= 0x01;
+
+        // Bad version.
+        hdr[4] = 99;
+        stamp_header_crc(&mut hdr);
+        assert_eq!(read_header(&hdr).unwrap_err(), "version");
+        hdr[4] = VERSION;
+
+        // Bad flags.
+        hdr[5] = 0x80;
+        stamp_header_crc(&mut hdr);
         assert_eq!(read_header(&hdr).unwrap_err(), "flags");
 
+        // SCENE_JSON_COMPRESSED without HAS_SCENE.
+        hdr[5] = FLAG_SCENE_JSON_COMPRESSED;
+        stamp_header_crc(&mut hdr);
+        assert_eq!(read_header(&hdr).unwrap_err(), "flags");
         hdr[5] = 0;
-        hdr[6] = 1;
-        assert_eq!(read_header(&hdr).unwrap_err(), "reserved");
 
-        hdr[6] = 0;
-        hdr[20..28].copy_from_slice(&1u64.to_le_bytes()); // scene_len > 0 without flag
+        // Bad pos_bits and normal_bits.
+        hdr[6] = 11;
+        stamp_header_crc(&mut hdr);
+        assert_eq!(read_header(&hdr).unwrap_err(), "pos bits");
+        hdr[6] = 17;
+        stamp_header_crc(&mut hdr);
+        assert_eq!(read_header(&hdr).unwrap_err(), "pos bits");
+        hdr[6] = 16;
+
+        hdr[7] = 9;
+        stamp_header_crc(&mut hdr);
+        assert_eq!(read_header(&hdr).unwrap_err(), "normal bits");
+        hdr[7] = 10;
+
+        // scene_len > 0 without HAS_SCENE.
+        hdr[20..28].copy_from_slice(&1u64.to_le_bytes());
+        stamp_header_crc(&mut hdr);
         assert_eq!(read_header(&hdr).unwrap_err(), "scene len");
 
+        // Length overflow.
         hdr[5] = FLAG_HAS_SCENE;
-        hdr[12..20].copy_from_slice(&u64::MAX.to_le_bytes()); // overflow
+        hdr[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+        stamp_header_crc(&mut hdr);
         assert_eq!(read_header(&hdr).unwrap_err(), "smp len");
 
         // Crafted nprims = u32::MAX with 0 mesh bytes must reject before allocating.
@@ -125,6 +184,7 @@ mod tests {
         hdr[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         hdr[12..20].copy_from_slice(&0u64.to_le_bytes());
         hdr[20..28].copy_from_slice(&0u64.to_le_bytes());
+        stamp_header_crc(&mut hdr);
         assert_eq!(decode(&hdr).unwrap_err(), "nprims");
     }
 
@@ -165,7 +225,6 @@ mod tests {
 
     #[test]
     fn typed_integer_attributes_and_zero_count_and_non_finite() {
-        // Skinned mesh with JOINTS_0 (u8 VEC4), WEIGHTS_0 (u16 VEC4 normalized), COLOR_0 (u8 VEC4 normalized).
         let pos = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
         let joints: Vec<u8> = vec![0, 1, 2, 0, 1, 2, 0, 0, 2, 0, 1, 3];
         let weights: Vec<u8> = [
@@ -250,6 +309,24 @@ mod tests {
             assert_eq!(encode(&bad_mesh).unwrap_err(), "non-finite attr");
         }
 
+        // Out-of-range vertex index rejected.
+        let bad_idx_mesh = make_mesh_from_prims(vec![PrimMesh {
+            vertex_count: 3,
+            index_count: 3,
+            index_comp_type: 5121,
+            mode: 4,
+            attrs: vec![AttrStream {
+                name: String::from("POSITION"),
+                comp_type: 5126,
+                ncomp: 3,
+                normalized: false,
+                count: 3,
+                bytes: f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            }],
+            indices: vec![0, 1, 5],
+        }]);
+        assert_eq!(encode(&bad_idx_mesh).unwrap_err(), "idx range");
+
         // count == 0 round-trips cleanly.
         let empty = make_mesh_from_prims(vec![PrimMesh {
             vertex_count: 0,
@@ -273,8 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn octahedral_normal_accuracy_under_0_2_deg() {
-        // Generate a sphere of unit normals spanning all 8 octants (including nz < 0 fold).
+    fn octahedral_normal_accuracy_oct10_and_oct8() {
         let mut pos = Vec::new();
         let mut norm = Vec::new();
         let mut idx = Vec::new();
@@ -332,55 +408,148 @@ mod tests {
             indices: idx,
         }]);
 
-        let smp = encode(&mesh).expect("encode sphere");
-        let dec = decode(&smp).expect("decode sphere");
-        let err = compare_quant(&mesh, &dec).expect("compare sphere");
-        assert!(err.counts_ok);
-        assert!(err.indices_ok);
-        assert!(err.int_attrs_ok);
+        // oct10 + default pos_bits=16
+        let smp10 = encode(&mesh).expect("encode sphere oct10");
+        let hdr10 = read_header(&smp10).expect("hdr10");
+        assert_eq!(hdr10.pos_bits, 16);
+        assert_eq!(hdr10.normal_bits, 10);
+        let dec10 = decode(&smp10).expect("decode sphere oct10");
+        let err10 = compare_quant(&mesh, &dec10).expect("compare oct10");
+        assert!(err10.counts_ok && err10.indices_ok && err10.int_attrs_ok);
         assert!(
-            err.max_normal_deg <= 0.2,
+            err10.max_normal_deg <= 0.2,
             "oct10 max_normal_deg = {}",
-            err.max_normal_deg
+            err10.max_normal_deg
         );
-        assert!(err.max_pos_m < 1e-4, "max_pos_m = {}", err.max_pos_m);
+        assert!(err10.max_pos_m < 1e-4, "max_pos_m = {}", err10.max_pos_m);
+
+        // oct8 + pos_bits=14 + meshlets
+        let opts8 = EncodeOptions {
+            pos_bits: 14,
+            normal_precision: NormalPrecision::Bits8,
+            index_mode: IndexMode::Meshlets,
+            global_grid: true,
+            recoil: RecoilConfig::splits(4),
+            compress_scene_json: true,
+        };
+        let smp8 = encode_with_options(&mesh, &opts8).expect("encode sphere oct8");
+        let hdr8 = read_header(&smp8).expect("hdr8");
+        assert_eq!(hdr8.pos_bits, 14);
+        assert_eq!(hdr8.normal_bits, 8);
+        assert!(hdr8.global_grid());
+        assert!(hdr8.recoil_splits());
+        let dec8 = decode(&smp8).expect("decode sphere oct8");
+        let err8 = compare_quant(&mesh, &dec8).expect("compare oct8");
+        assert!(err8.counts_ok && err8.indices_ok && err8.int_attrs_ok);
+        assert!(
+            err8.max_normal_deg <= 0.8,
+            "oct8 max_normal_deg = {}",
+            err8.max_normal_deg
+        );
+        assert!(err8.max_pos_m < 5e-4, "pos14 max_pos_m = {}", err8.max_pos_m);
+    }
+
+    #[test]
+    fn global_grid_crack_free_and_random_access_prim_decode() {
+        // Two adjacent primitives sharing seam vertices (1.0, 0.0, 0.0) and (1.0, 1.0, 0.0).
+        let p0 = PrimMesh {
+            vertex_count: 4,
+            index_count: 6,
+            index_comp_type: 5123,
+            mode: 4,
+            attrs: vec![AttrStream {
+                name: String::from("POSITION"),
+                comp_type: 5126,
+                ncomp: 3,
+                normalized: false,
+                count: 4,
+                bytes: f32_bytes(&[
+                    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+                ]),
+            }],
+            indices: [0u16, 1, 2, 0, 2, 3]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        };
+        let p1 = PrimMesh {
+            vertex_count: 4,
+            index_count: 6,
+            index_comp_type: 5123,
+            mode: 4,
+            attrs: vec![AttrStream {
+                name: String::from("POSITION"),
+                comp_type: 5126,
+                ncomp: 3,
+                normalized: false,
+                count: 4,
+                bytes: f32_bytes(&[
+                    1.0, 0.0, 0.0, 3.3, 0.0, 0.0, 3.3, 2.7, 0.0, 1.0, 1.0, 0.0,
+                ]),
+            }],
+            indices: [0u16, 1, 2, 0, 2, 3]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        };
+
+        let mesh = make_mesh_from_prims(vec![p0, p1]);
+        let opts = EncodeOptions {
+            pos_bits: 14,
+            normal_precision: NormalPrecision::Bits8,
+            index_mode: IndexMode::Meshlets,
+            global_grid: true,
+            ..EncodeOptions::default()
+        };
+        let smp = encode_with_options(&mesh, &opts).expect("encode global grid");
+
+        // Random-access single-primitive decode matches full decode bit-for-bit.
+        let full = decode(&smp).expect("full decode");
+        let prim0 = decode_smp_prim_buffers(&smp, 0).expect("prim 0");
+        let prim1 = decode_smp_prim_buffers(&smp, 1).expect("prim 1");
+        assert!(decode_smp_prim_buffers(&smp, 2).is_err());
+
+        assert_eq!(prim0.attrs[0].bytes, full.prims[0].attrs[0].bytes);
+        assert_eq!(prim1.attrs[0].bytes, full.prims[1].attrs[0].bytes);
+        assert_eq!(prim1.indices, full.prims[1].indices);
+
+        // Seam vertices (1,0,0) = p0[1] / p1[0] and (1,1,0) = p0[2] / p1[3] must be bit-identical.
+        let f0 = glb::f32s(&prim0.attrs[0].bytes).unwrap();
+        let f1 = glb::f32s(&prim1.attrs[0].bytes).unwrap();
+        assert_eq!(&f0[3..6], &f1[0..3], "seam vertex (1,0,0) cracked");
+        assert_eq!(&f0[6..9], &f1[9..12], "seam vertex (1,1,0) cracked");
     }
 
     #[test]
     fn full_scene_preservation_and_shared_accessors() {
-        // Build a rich GLB with:
-        // - 2 primitives sharing POSITION accessor 0
-        // - JOINTS_0 (u8), WEIGHTS_0 (u8 normalized), non-indexed second prim
-        // - nodes (2), materials (1), images (1 with PNG magic bytes), skins (1 with IBM accessor),
-        //   animations (1 with time/value accessors), and custom extras.
         let mut bin = Vec::new();
         let pos_off = 0usize;
         let pos_bytes = f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        bin.extend_from_slice(&pos_bytes); // 36 bytes
+        bin.extend_from_slice(&pos_bytes);
 
         let joints_off = bin.len();
         let joints_bytes = vec![0u8, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0];
-        bin.extend_from_slice(&joints_bytes); // 12 bytes -> 48
+        bin.extend_from_slice(&joints_bytes);
 
         let idx_off = bin.len();
-        let idx_bytes = vec![0u8, 1, 2, 0]; // 3 bytes + 1 pad
-        bin.extend_from_slice(&idx_bytes); // -> 52
+        let idx_bytes = vec![0u8, 1, 2, 0];
+        bin.extend_from_slice(&idx_bytes);
 
         let ibm_off = bin.len();
         let ibm_bytes = f32_bytes(&[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
-        bin.extend_from_slice(&ibm_bytes); // 64 bytes -> 116
+        bin.extend_from_slice(&ibm_bytes);
 
         let anim_off = bin.len();
         let anim_bytes = f32_bytes(&[0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
-        bin.extend_from_slice(&anim_bytes); // 32 bytes -> 148
+        bin.extend_from_slice(&anim_bytes);
 
         let img_off = bin.len();
         let fake_png: Vec<u8> = vec![
             0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4,
         ];
-        bin.extend_from_slice(&fake_png); // 16 bytes -> 164
+        bin.extend_from_slice(&fake_png);
 
         let json = format!(
             r#"{{
@@ -433,16 +602,14 @@ mod tests {
         let smp = pack_glb(&glb_in).expect("pack rich glb");
         let hdr = read_header(&smp).expect("read_header");
         assert!(hdr.has_scene());
+        assert!(hdr.scene_json_compressed());
         assert_eq!(hdr.nprims, 2);
 
-        // Fast mesh-only decode skips scene.
         let fast_dec = decode(&smp).expect("fast decode");
         assert!(fast_dec.scene.is_none());
         let err = compare_quant(&parsed_in, &fast_dec).expect("compare");
         assert!(err.counts_ok && err.indices_ok && err.int_attrs_ok);
 
-        // Full unpack preserves nodes, materials, images (exact PNG bytes!), skins, animations,
-        // and splits shared accessor 0 cleanly.
         let glb_out = unpack_glb(&smp).expect("unpack rich glb");
         let parsed_out = parse_glb(&glb_out).expect("reparse rich glb");
         assert_eq!(parsed_out.scene_stats, parsed_in.scene_stats);
@@ -455,7 +622,6 @@ mod tests {
             fake_png,
             "image bytes must survive verbatim"
         );
-        // Verify material name UTF-8 and animation/IBM data survived.
         let out_jlen = u32::from_le_bytes(glb_out[12..16].try_into().unwrap()) as usize;
         let out_jstr = core::str::from_utf8(&glb_out[20..20 + out_jlen]).unwrap();
         assert!(out_jstr.contains("mat_café"));
@@ -465,15 +631,26 @@ mod tests {
             parsed_out.scene.as_ref().unwrap().other_bin.len(),
             parsed_in.scene.as_ref().unwrap().other_bin.len()
         );
+
+        // Also test uncompressed scene option.
+        let opts_raw = EncodeOptions {
+            compress_scene_json: false,
+            ..EncodeOptions::default()
+        };
+        let smp_raw = pack_glb_with_options(&glb_in, &opts_raw).expect("pack raw scene");
+        let hdr_raw = read_header(&smp_raw).expect("hdr raw");
+        assert!(hdr_raw.has_scene());
+        assert!(!hdr_raw.scene_json_compressed());
+        let glb_raw_out = unpack_glb(&smp_raw).expect("unpack raw scene");
+        let parsed_raw = parse_glb(&glb_raw_out).expect("reparse raw");
+        assert_eq!(parsed_raw.scene.as_ref().unwrap().image_bin, fake_png);
     }
 
     #[test]
     fn color_decorr_and_discrete_palette_roundtrip() {
-        // 1) High-cardinality grayscale COLOR_0 (R == G == B, A = 1.0) -> decorrelation wins.
         let n = 512usize;
         let mut gray = Vec::with_capacity(n * 4);
         for i in 0..n {
-            // Smooth non-repeating grayscale values (> count/4 unique) so palette aborts and decorr wins.
             let g = (i as f32) / ((n - 1) as f32);
             gray.extend_from_slice(&[g, g, g, 1.0]);
         }
@@ -498,8 +675,6 @@ mod tests {
             assert_eq!(fg[i * 4 + 3], 1.0);
         }
 
-        // 2) Discrete voxel-AO COLOR_0 over 32-color palette across 256 quads (1024 vertices)
-        //    -> ATTR_QUANT16_PALETTE wins and round-trips to exact 16-bit precision.
         let palette: Vec<[f32; 4]> = (0..32)
             .map(|k| {
                 let r = (k % 8) as f32 / 7.0;
@@ -513,7 +688,6 @@ mod tests {
         let mut colors = Vec::with_capacity(vcount * 4);
         let mut idx_u32 = Vec::with_capacity(nquads * 6);
         for q in 0..nquads {
-            // Mix quad-shared colors, recent FIFO colors, and jumps to exercise cmd 0, 1..15, 16.
             let c0 = palette[(q * 7 + (q / 4)) % palette.len()];
             let c1 = palette[(q * 7 + 1) % palette.len()];
             for c in [c0, c0, c1, c0] {

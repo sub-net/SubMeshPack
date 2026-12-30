@@ -79,13 +79,13 @@ int main(int argc, char **argv) {
     }
 
     rc = sub_meshpack_pack(glb, glb_len, &smp, &smp_len);
-    if (rc != SUB_MESHPACK_OK || !smp || smp_len < 28) {
+    if (rc != SUB_MESHPACK_OK || !smp || smp_len < 32) {
         fprintf(stderr, "smoke: pack failed: %s\n", sub_meshpack_error());
         free(glb);
         return 1;
     }
-    if (memcmp(smp, "SMP3", 4) != 0) {
-        fprintf(stderr, "smoke: packed magic is not SMP3\n");
+    if (memcmp(smp, "SMP4", 4) != 0) {
+        fprintf(stderr, "smoke: packed magic is not SMP4\n");
         sub_meshpack_free(smp, smp_len);
         free(glb);
         return 1;
@@ -106,6 +106,33 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("unpacked glb %zu bytes\n", out_len);
+    sub_meshpack_free(out, out_len);
+    out = NULL;
+    out_len = 0;
+
+    smp = NULL;
+    smp_len = 0;
+    rc = sub_meshpack_pack_profile(glb, glb_len, 14, 8, 1, 1, &smp, &smp_len);
+    if (rc != SUB_MESHPACK_OK || !smp || smp_len < 32) {
+        fprintf(stderr, "smoke: pack_profile failed: %s\n", sub_meshpack_error());
+        free(glb);
+        return 1;
+    }
+    if (memcmp(smp, "SMP4", 4) != 0 || smp[6] != 14 || smp[7] != 8) {
+        fprintf(stderr, "smoke: pack_profile header mismatch\n");
+        sub_meshpack_free(smp, smp_len);
+        free(glb);
+        return 1;
+    }
+    rc = sub_meshpack_unpack(smp, smp_len, &out, &out_len);
+    sub_meshpack_free(smp, smp_len);
+    if (rc != SUB_MESHPACK_OK || !out || out_len < 12 || memcmp(out, "glTF", 4) != 0) {
+        fprintf(stderr, "smoke: unpack profile failed: %s\n", sub_meshpack_error());
+        sub_meshpack_free(out, out_len);
+        free(glb);
+        return 1;
+    }
+    printf("packed profile %zu bytes -> unpacked %zu bytes\n", smp_len, out_len);
 
     sub_meshpack_free(out, out_len);
     free(glb);

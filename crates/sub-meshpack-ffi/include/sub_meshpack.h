@@ -15,9 +15,9 @@ extern "C" {
 #endif
 
 #define SUB_MESHPACK_VERSION_MAJOR 0
-#define SUB_MESHPACK_VERSION_MINOR 1
+#define SUB_MESHPACK_VERSION_MINOR 2
 #define SUB_MESHPACK_VERSION_PATCH 0
-#define SUB_MESHPACK_VERSION_STRING "0.1.0"
+#define SUB_MESHPACK_VERSION_STRING "0.2.0"
 
 #define SUB_MESHPACK_OK 0
 #define SUB_MESHPACK_ERR_NULL -1
@@ -38,13 +38,31 @@ const char *sub_meshpack_error(void);
 int32_t sub_meshpack_error_code(void);
 
 /*
- * Pack GLB bytes into a newly allocated SMP buffer.
+ * Pack GLB bytes into a newly allocated SMP4 buffer with default options.
  * On success, `*out` and `*out_len` describe a buffer the caller must release
  * with sub_meshpack_free(). Returns SUB_MESHPACK_OK or a negative error code.
  */
 int32_t sub_meshpack_pack(
     const uint8_t *glb,
     size_t glb_len,
+    uint8_t **out,
+    size_t *out_len
+);
+
+/*
+ * Pack GLB bytes into a newly allocated SMP4 buffer with explicit quality options.
+ * - `pos_bits`: position quantization bit depth in 12..=16 (0 selects default 16)
+ * - `normal_bits`: octahedral normal precision, 8 or 10 (0 selects default 10)
+ * - `meshlets`: non-zero forces meshlet generalized-strip index coding (0 = auto)
+ * - `global_grid`: non-zero enables crack-free scene-wide global-grid quantization
+ */
+int32_t sub_meshpack_pack_profile(
+    const uint8_t *glb,
+    size_t glb_len,
+    uint8_t pos_bits,
+    uint8_t normal_bits,
+    uint8_t meshlets,
+    uint8_t global_grid,
     uint8_t **out,
     size_t *out_len
 );

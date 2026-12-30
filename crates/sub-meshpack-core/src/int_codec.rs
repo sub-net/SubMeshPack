@@ -1,7 +1,7 @@
-//! Unified integer stream codec: BP128, StreamVByte, and byte-lane 4-way rANS.
+//! Unified integer stream codec: BP128, StreamVByte, and byte-lane Recoil rANS.
 //! `#![no_std]` + `alloc`, zero `unsafe`, `wasm32`-safe checked arithmetic.
 
-use crate::rans::{decode_rans4, encode_rans4};
+use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -626,11 +626,11 @@ fn decode_svb_u32(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u32>, 
 }
 
 // ---------------------------------------------------------------------------
-// Byte-Lane 4-way rANS
+// Byte-Lane Recoil rANS
 // ---------------------------------------------------------------------------
 
-fn write_lane(out: &mut Vec<u8>, lane: &[u8]) {
-    let comp = encode_rans4(lane);
+fn write_lane(out: &mut Vec<u8>, lane: &[u8], recoil: RecoilConfig) {
+    let comp = encode_rans_recoil(lane, recoil);
     if comp.len() < lane.len() {
         out.push(1);
         write_u32_le(out, comp.len() as u32);
@@ -662,12 +662,12 @@ fn read_lane<'a>(
             }
             Ok(LaneBuf::Raw(slice))
         }
-        1 => Ok(LaneBuf::Owned(decode_rans4(slice, count)?)),
+        1 => Ok(LaneBuf::Owned(decode_rans_recoil(slice, count)?)),
         _ => Err("lane codec"),
     }
 }
 
-fn encode_lane_rans4_u16(vals: &[u16]) -> Vec<u8> {
+fn encode_lane_rans4_u16(vals: &[u16], recoil: RecoilConfig) -> Vec<u8> {
     let mut max_v = 0u16;
     for &v in vals {
         max_v |= v;
@@ -681,13 +681,13 @@ fn encode_lane_rans4_u16(vals: &[u16]) -> Vec<u8> {
     for (dst, &v) in lane.iter_mut().zip(vals.iter()) {
         *dst = v as u8;
     }
-    write_lane(&mut out, &lane);
+    write_lane(&mut out, &lane, recoil);
 
     if nlanes == 2 {
         for (dst, &v) in lane.iter_mut().zip(vals.iter()) {
             *dst = (v >> 8) as u8;
         }
-        write_lane(&mut out, &lane);
+        write_lane(&mut out, &lane, recoil);
     }
     out
 }
@@ -715,7 +715,7 @@ fn decode_lane_rans4_u16(
     Ok(out)
 }
 
-fn encode_lane_rans4_u32(vals: &[u32]) -> Vec<u8> {
+fn encode_lane_rans4_u32(vals: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     let mut max_v = 0u32;
     for &v in vals {
         max_v |= v;
@@ -739,7 +739,7 @@ fn encode_lane_rans4_u32(vals: &[u32]) -> Vec<u8> {
         for (dst, &v) in lane.iter_mut().zip(vals.iter()) {
             *dst = (v >> sh) as u8;
         }
-        write_lane(&mut out, &lane);
+        write_lane(&mut out, &lane, recoil);
     }
     out
 }
@@ -807,8 +807,9 @@ fn prefer_bp128(bp_len: usize, other_len: usize) -> bool {
     (bp_len as u64) * 100 <= (other_len as u64) * 102
 }
 
-/// Encode a `u16` stream into `out` (0 bytes emitted when `vals` is empty).
-pub fn encode_u16s(vals: &[u16], out: &mut Vec<u8>) {
+/// Encode a `u16` stream into `out` using the provided Recoil configuration
+/// (0 bytes emitted when `vals` is empty).
+pub fn encode_u16s_with_recoil(vals: &[u16], out: &mut Vec<u8>, recoil: RecoilConfig) {
     if vals.is_empty() {
         return;
     }
@@ -821,13 +822,18 @@ pub fn encode_u16s(vals: &[u16], out: &mut Vec<u8>) {
             out.extend_from_slice(&svb);
         }
     } else {
-        let lr = encode_lane_rans4_u16(vals);
+        let lr = encode_lane_rans4_u16(vals, recoil);
         if prefer_bp128(bp.len(), lr.len()) {
             out.extend_from_slice(&bp);
         } else {
             out.extend_from_slice(&lr);
         }
     }
+}
+
+/// Encode a `u16` stream into `out` (0 bytes emitted when `vals` is empty).
+pub fn encode_u16s(vals: &[u16], out: &mut Vec<u8>) {
+    encode_u16s_with_recoil(vals, out, RecoilConfig::auto());
 }
 
 /// Decode a `u16` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
@@ -861,8 +867,9 @@ pub fn decode_u16s(data: &[u8], count: usize) -> Result<Vec<u16>, &'static str> 
     Ok(out)
 }
 
-/// Encode a `u32` stream into `out` (0 bytes emitted when `vals` is empty).
-pub fn encode_u32s(vals: &[u32], out: &mut Vec<u8>) {
+/// Encode a `u32` stream into `out` using the provided Recoil configuration
+/// (0 bytes emitted when `vals` is empty).
+pub fn encode_u32s_with_recoil(vals: &[u32], out: &mut Vec<u8>, recoil: RecoilConfig) {
     if vals.is_empty() {
         return;
     }
@@ -875,7 +882,7 @@ pub fn encode_u32s(vals: &[u32], out: &mut Vec<u8>) {
             out.extend_from_slice(&svb);
         }
     } else {
-        let lr = encode_lane_rans4_u32(vals);
+        let lr = encode_lane_rans4_u32(vals, recoil);
         let best_other = if svb.len() <= lr.len() { &svb } else { &lr };
         if prefer_bp128(bp.len(), best_other.len()) {
             out.extend_from_slice(&bp);
@@ -883,6 +890,11 @@ pub fn encode_u32s(vals: &[u32], out: &mut Vec<u8>) {
             out.extend_from_slice(best_other);
         }
     }
+}
+
+/// Encode a `u32` stream into `out` (0 bytes emitted when `vals` is empty).
+pub fn encode_u32s(vals: &[u32], out: &mut Vec<u8>) {
+    encode_u32s_with_recoil(vals, out, RecoilConfig::auto());
 }
 
 /// Decode a `u32` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
@@ -997,16 +1009,17 @@ mod tests {
 
     #[test]
     fn lane_rans4_all_lane_counts() {
+        let cfg = RecoilConfig::auto();
         // 1 lane & 2 lanes for u16
         let u16_1: Vec<u16> = (0..512).map(|k| ((k * 7) & 0x3F) as u16).collect();
-        let e1 = encode_lane_rans4_u16(&u16_1);
+        let e1 = encode_lane_rans4_u16(&u16_1, cfg);
         assert_eq!(e1[1], 1);
         assert_eq!(decode_u16s(&e1, u16_1.len()).unwrap(), u16_1);
 
         let u16_2: Vec<u16> = (0usize..512)
             .map(|k| if k.is_multiple_of(20) { 0x0100 + (k as u16) } else { (k & 0x1F) as u16 })
             .collect();
-        let e2 = encode_lane_rans4_u16(&u16_2);
+        let e2 = encode_lane_rans4_u16(&u16_2, cfg);
         assert_eq!(e2[1], 2);
         assert_eq!(decode_u16s(&e2, u16_2.len()).unwrap(), u16_2);
 
@@ -1015,7 +1028,7 @@ mod tests {
             let v: Vec<u32> = (0..300)
                 .map(|k| ((k as u32 & 0x1F) << shift) | (k as u32 & 7))
                 .collect();
-            let e = encode_lane_rans4_u32(&v);
+            let e = encode_lane_rans4_u32(&v, cfg);
             assert_eq!(decode_u32s(&e, v.len()).unwrap(), v, "shift={shift}");
         }
     }

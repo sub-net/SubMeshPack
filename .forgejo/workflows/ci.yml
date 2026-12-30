@@ -21,6 +21,7 @@ jobs:
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked -p sub-meshpack-core
+          cargo check --locked -p sub-meshpack-core --features parallel
           cargo check --locked -p sub-meshpack-cli
           cargo check --locked -p sub-meshpack-ffi
           cargo check --locked -p sub-meshpack-wasm
@@ -28,23 +29,30 @@ jobs:
             cargo check --locked -p sub-meshpack-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-meshpack-wasm --target wasm32-unknown-unknown
           fi
+      - name: cargo clippy --locked --workspace --all-targets
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: cargo test --locked --workspace
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo test --locked --workspace --no-fail-fast
-      - name: CLI and C99 smoke
+          cargo test --locked -p sub-meshpack-core --features parallel --no-fail-fast
+      - name: CLI, C99, and Debian packaging smoke
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo build --locked -p sub-meshpack-cli --bin sub-meshpack
           cargo build --locked -p sub-meshpack-ffi
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
           target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
           work="${RUNNER_TEMP:-/tmp}/submeshpack-ci"
           rm -rf "${work}"
           mkdir -p "${work}/lib"
-          cp "${target_dir}/debug/libsub_meshpack.so" "${work}/lib/libsub_meshpack.so.0.1.0"
-          ln -s libsub_meshpack.so.0.1.0 "${work}/lib/libsub_meshpack.so.0"
+          cp "${target_dir}/debug/libsub_meshpack.so" "${work}/lib/libsub_meshpack.so.${ver}"
+          ln -s "libsub_meshpack.so.${ver}" "${work}/lib/libsub_meshpack.so.0"
           ln -s libsub_meshpack.so.0 "${work}/lib/libsub_meshpack.so"
           python3 - "${work}/tri.glb" <<'PY'
           import json, struct, sys
@@ -85,13 +93,20 @@ jobs:
           open(sys.argv[1], "wb").write(out)
           PY
           "${target_dir}/debug/sub-meshpack" pack "${work}/tri.glb" "${work}/tri.smp"
+          "${target_dir}/debug/sub-meshpack" pack --pos-bits 14 --normal-bits 8 --meshlets --global-grid "${work}/tri.glb" "${work}/tri_web.smp"
           "${target_dir}/debug/sub-meshpack" info "${work}/tri.smp"
+          "${target_dir}/debug/sub-meshpack" info "${work}/tri_web.smp"
           "${target_dir}/debug/sub-meshpack" unpack "${work}/tri.smp" "${work}/tri.out.glb"
           "${target_dir}/debug/sub-meshpack" verify "${work}/tri.glb"
+          "${target_dir}/debug/sub-meshpack" verify --pos-bits 14 --normal-bits 8 --meshlets --global-grid "${work}/tri.glb"
+          "${target_dir}/debug/sub-meshpack" measure "${work}/tri.glb"
           cc -std=c99 -Wall -Wextra -Werror -pedantic \
             packaging/smoke_c_ffi.c \
             -Icrates/sub-meshpack-ffi/include \
             -L"${work}/lib" -Wl,-rpath,"${work}/lib" -lsub_meshpack \
             -o "${work}/smoke_c_ffi"
           "${work}/smoke_c_ffi" "${work}/tri.glb"
+          if command -v dpkg-deb >/dev/null 2>&1; then
+            packaging/build-debs.sh --out-dir "${work}/debs" --bin-dir "${target_dir}/debug"
+          fi
           rm -rf "${work}"

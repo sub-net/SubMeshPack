@@ -1,39 +1,133 @@
-//! SMP3 container framing: 28-byte header, independent per-stream mesh section,
-//! and optional scene/GLB-skeleton section.
+//! SMP4 container framing: 32-byte CRC32C-protected header, independent
+//! per-primitive mesh section, and optional Recoil-compressed scene/GLB-skeleton section.
 
-use crate::attr_codec::{decode_attr, encode_attr, libm_sqrt};
-use crate::glb::{
-    comp_type_size, f32s, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton,
+use crate::attr_codec::{
+    decode_attr, encode_attr_with_options, libm_sqrt, AttrEncodeOptions, GlobalGridAabb,
+    NormalPrecision, ATTR_INT_DELTA, ATTR_OCT_NORMAL, ATTR_QUANT16_PALETTE,
+    ATTR_QUANT16_PARALLELOGRAM, ATTR_QUANT16_PARA_DECORR,
 };
-use crate::index_codec::{build_pred_plan, decode_indices, encode_indices};
+use crate::glb::{
+    comp_type_size, f32s, u32s_from_indices, AttrStream, GlbMesh, PrimBinding, PrimMesh,
+    SceneSkeleton,
+};
+use crate::index_codec::{
+    build_pred_plan, decode_indices, encode_indices_with_options, triangles_winding_equal,
+    IndexMode,
+};
 use crate::int_codec::{
     read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le, MAX_ELEMS,
 };
-use crate::rans::{decode_rans4, encode_rans4};
+use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Public wire magic. Decoder accepts only this format.
-pub const MAGIC: &[u8; 4] = b"SMP3";
+/// Public wire magic. Decoder accepts only `SMP4` version 1.
+pub const MAGIC: &[u8; 4] = b"SMP4";
 pub const VERSION: u8 = 1;
-pub const FLAG_HAS_SCENE: u8 = 1;
-pub const HEADER_LEN: usize = 28;
+pub const HEADER_LEN: usize = 32;
+
+pub const FLAG_HAS_SCENE: u8 = 1 << 0;
+pub const FLAG_SCENE_JSON_COMPRESSED: u8 = 1 << 1;
+pub const FLAG_GLOBAL_GRID: u8 = 1 << 2;
+pub const FLAG_RECOIL_SPLITS: u8 = 1 << 3;
+const ALL_FLAGS: u8 =
+    FLAG_HAS_SCENE | FLAG_SCENE_JSON_COMPRESSED | FLAG_GLOBAL_GRID | FLAG_RECOIL_SPLITS;
 
 const ATTR_NORMALIZED: u8 = 1;
 const MAX_SCENE_BYTES: usize = MAX_ELEMS;
 
+/// Castagnoli CRC32C lookup table (polynomial `0x82F6_3B78`, reflected).
+static CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Compute CRC32C (Castagnoli) over `data`.
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+/// Encoding profile and feature options for `SMP4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeOptions {
+    /// Uniform quantization bit depth for `POSITION` (`12..=16`, default `16`).
+    pub pos_bits: u8,
+    /// Octahedral normal precision (`Bits8` or `Bits10`, default `Bits10`).
+    pub normal_precision: NormalPrecision,
+    /// Triangle index coding mode (`Auto`, `Meshlets`, or `FifoOnly`).
+    pub index_mode: IndexMode,
+    /// When `true`, quantize `POSITION` across all primitives onto one shared scene-wide AABB lattice.
+    pub global_grid: bool,
+    /// Recoil rANS split configuration (`0` = auto, or `1 | 4 | 8 | 16`).
+    pub recoil: RecoilConfig,
+    /// When `true` (default), compress glTF template JSON and non-image `other_bin` with Recoil rANS.
+    pub compress_scene_json: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            pos_bits: 16,
+            normal_precision: NormalPrecision::Bits10,
+            index_mode: IndexMode::Auto,
+            global_grid: false,
+            recoil: RecoilConfig::auto(),
+            compress_scene_json: true,
+        }
+    }
+}
+
+/// Decoded 32-byte `SMP4` container header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmpHeader {
     pub version: u8,
     pub flags: u8,
+    pub pos_bits: u8,
+    pub normal_bits: u8,
     pub nprims: u32,
     pub mesh_len: u64,
     pub scene_len: u64,
+    pub header_crc32: u32,
 }
 
+/// Alias for [`SmpHeader`].
+pub type HeaderInfo = SmpHeader;
+
 impl SmpHeader {
-    pub fn has_scene(&self) -> bool {
+    pub const fn has_scene(&self) -> bool {
         (self.flags & FLAG_HAS_SCENE) != 0
+    }
+
+    pub const fn scene_json_compressed(&self) -> bool {
+        (self.flags & FLAG_SCENE_JSON_COMPRESSED) != 0
+    }
+
+    pub const fn global_grid(&self) -> bool {
+        (self.flags & FLAG_GLOBAL_GRID) != 0
+    }
+
+    pub const fn recoil_splits(&self) -> bool {
+        (self.flags & FLAG_RECOIL_SPLITS) != 0
     }
 }
 
@@ -53,28 +147,44 @@ pub struct QuantError {
     pub int_attrs_ok: bool,
 }
 
+/// Parse and validate the 32-byte `SMP4` header (including CRC32C and length bounds).
 pub fn read_header(bytes: &[u8]) -> Result<SmpHeader, &'static str> {
     if bytes.len() < HEADER_LEN || &bytes[0..4] != MAGIC {
         return Err("magic");
     }
+    let stored_crc = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let calc_crc = crc32c(&bytes[0..28]);
+    if stored_crc != calc_crc {
+        return Err("header crc");
+    }
+
     let version = bytes[4];
     if version != VERSION {
         return Err("version");
     }
     let flags = bytes[5];
-    if (flags & !FLAG_HAS_SCENE) != 0 {
+    if (flags & !ALL_FLAGS) != 0 {
         return Err("flags");
     }
-    let mut i = 6usize;
-    let reserved = read_u16_le(bytes, &mut i)?;
-    if reserved != 0 {
-        return Err("reserved");
+    let pos_bits = bytes[6];
+    if !(12..=16).contains(&pos_bits) {
+        return Err("pos bits");
     }
+    let normal_bits = bytes[7];
+    if normal_bits != 8 && normal_bits != 10 {
+        return Err("normal bits");
+    }
+
+    let mut i = 8usize;
     let nprims = read_u32_le(bytes, &mut i)?;
     let mesh_len = read_u64_le(bytes, &mut i)?;
     let scene_len = read_u64_le(bytes, &mut i)?;
+
     if (flags & FLAG_HAS_SCENE) == 0 && scene_len != 0 {
         return Err("scene len");
+    }
+    if (flags & FLAG_HAS_SCENE) == 0 && (flags & FLAG_SCENE_JSON_COMPRESSED) != 0 {
+        return Err("flags");
     }
     let mesh_len_u = usize::try_from(mesh_len).map_err(|_| "mesh len")?;
     let scene_len_u = usize::try_from(scene_len).map_err(|_| "scene len")?;
@@ -85,17 +195,89 @@ pub fn read_header(bytes: &[u8]) -> Result<SmpHeader, &'static str> {
     if total != bytes.len() {
         return Err("smp len");
     }
+
     Ok(SmpHeader {
         version,
         flags,
+        pos_bits,
+        normal_bits,
         nprims,
         mesh_len,
         scene_len,
+        header_crc32: stored_crc,
     })
 }
 
+/// Alias for [`read_header`] for zero-rebuild metadata inspection.
+pub fn decode_smp_header(bytes: &[u8]) -> Result<SmpHeader, &'static str> {
+    read_header(bytes)
+}
+
+fn compute_global_grid_aabb(prims: &[PrimMesh]) -> Result<Option<GlobalGridAabb>, &'static str> {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    let mut found = false;
+
+    for prim in prims {
+        for attr in &prim.attrs {
+            if attr.name == "POSITION" && attr.comp_type == 5126 && attr.ncomp == 3 && attr.count > 0
+            {
+                let vals = f32s(&attr.bytes)?;
+                if vals.len() != (attr.count as usize).saturating_mul(3) {
+                    return Err("attr bytes");
+                }
+                for chunk in vals.chunks_exact(3) {
+                    for c in 0..3 {
+                        let v = chunk[c];
+                        if !v.is_finite() {
+                            return Err("non-finite attr");
+                        }
+                        if v < mn[c] {
+                            mn[c] = v;
+                        }
+                        if v > mx[c] {
+                            mx[c] = v;
+                        }
+                    }
+                }
+                found = true;
+            }
+        }
+    }
+
+    if found {
+        Ok(Some(GlobalGridAabb { min: mn, max: mx }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Encode a parsed GLB mesh with default `SMP4` options.
 pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
+    encode_with_options(mesh, &EncodeOptions::default())
+}
+
+/// Encode a parsed GLB mesh with explicit `SMP4` options.
+pub fn encode_with_options(mesh: &GlbMesh, opts: &EncodeOptions) -> Result<Vec<u8>, &'static str> {
+    if !(12..=16).contains(&opts.pos_bits) {
+        return Err("pos bits");
+    }
+    let normal_bits = opts.normal_precision.bits();
     let nprims = u32::try_from(mesh.prims.len()).map_err(|_| "nprims")?;
+
+    let global_aabb = if opts.global_grid {
+        compute_global_grid_aabb(&mesh.prims)?
+    } else {
+        None
+    };
+
+    let attr_opts = AttrEncodeOptions {
+        pos_bits: opts.pos_bits,
+        normal_precision: opts.normal_precision,
+        global_grid: global_aabb,
+        recoil: opts.recoil,
+    };
+
     let mut mesh_sec = Vec::new();
     for prim in &mesh.prims {
         if prim.mode > 6 {
@@ -103,6 +285,9 @@ pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
         }
         if prim.attrs.is_empty() || prim.attrs.len() > 255 {
             return Err("nattr");
+        }
+        if (prim.vertex_count as usize) > MAX_ELEMS || (prim.index_count as usize) > MAX_ELEMS {
+            return Err("attr overflow");
         }
         let idx_ct_u16 = u16::try_from(prim.index_comp_type).map_err(|_| "ict")?;
         let expect_idx_bytes = if prim.index_comp_type == 0 {
@@ -124,15 +309,19 @@ pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
         if prim.indices.len() != expect_idx_bytes {
             return Err("idx bytes");
         }
-        let (idx_codec, idx_payload) =
-            encode_indices(&prim.indices, prim.index_comp_type, prim.mode)?;
-        let idx_u32s = if prim.index_count > 0 && prim.mode == 4 {
-            crate::glb::u32s_from_indices(&prim.indices, prim.index_comp_type)?
-        } else {
-            Vec::new()
-        };
-        let pred_plan = if prim.mode == 4 && !idx_u32s.is_empty() {
-            build_pred_plan(&idx_u32s, prim.vertex_count)
+
+        let (idx_codec, idx_payload, emitted_idx_u32s) = encode_indices_with_options(
+            &prim.indices,
+            prim.index_comp_type,
+            prim.mode,
+            opts.index_mode,
+            opts.recoil,
+        )?;
+        if emitted_idx_u32s.iter().any(|&v| v >= prim.vertex_count) {
+            return Err("idx range");
+        }
+        let pred_plan = if prim.mode == 4 && !emitted_idx_u32s.is_empty() {
+            build_pred_plan(&emitted_idx_u32s, prim.vertex_count)
         } else {
             None
         };
@@ -159,7 +348,8 @@ pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
             }
             let ct_u16 = u16::try_from(attr.comp_type).map_err(|_| "ctype")?;
             let _ = comp_type_size(attr.comp_type)?;
-            let (attr_codec, attr_payload) = encode_attr(attr, pred_plan.as_ref())?;
+            let (attr_codec, attr_payload) =
+                encode_attr_with_options(attr, pred_plan.as_ref(), &attr_opts)?;
             mesh_sec.push(name.len() as u8);
             mesh_sec.extend_from_slice(name);
             write_u16_le(&mut mesh_sec, ct_u16);
@@ -174,28 +364,46 @@ pub fn encode(mesh: &GlbMesh) -> Result<Vec<u8>, &'static str> {
         }
     }
 
+    let mut flags = 0u8;
+    if opts.global_grid {
+        flags |= FLAG_GLOBAL_GRID;
+    }
+    if opts.recoil.num_splits != 1 {
+        flags |= FLAG_RECOIL_SPLITS;
+    }
+
     let mut scene_sec = Vec::new();
-    let flags = if let Some(scene) = &mesh.scene {
-        encode_scene_section(scene, &mesh.prims, &mut scene_sec)?;
-        FLAG_HAS_SCENE
-    } else {
-        0
-    };
+    if let Some(scene) = &mesh.scene {
+        encode_scene_section(
+            scene,
+            &mesh.prims,
+            opts.compress_scene_json,
+            opts.recoil,
+            &mut scene_sec,
+        )?;
+        flags |= FLAG_HAS_SCENE;
+        if opts.compress_scene_json {
+            flags |= FLAG_SCENE_JSON_COMPRESSED;
+        }
+    }
 
     let mut out = Vec::with_capacity(HEADER_LEN + mesh_sec.len() + scene_sec.len());
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.push(flags);
-    write_u16_le(&mut out, 0);
+    out.push(opts.pos_bits);
+    out.push(normal_bits);
     write_u32_le(&mut out, nprims);
     write_u64_le(&mut out, mesh_sec.len() as u64);
     write_u64_le(&mut out, scene_sec.len() as u64);
+    let hdr_crc = crc32c(&out[0..28]);
+    write_u32_le(&mut out, hdr_crc);
     out.extend_from_slice(&mesh_sec);
     out.extend_from_slice(&scene_sec);
     Ok(out)
 }
 
-/// Fast engine decode path: decodes ONLY the Mesh Section (`bytes[28 .. 28 + mesh_len]`)
+/// Fast engine decode path: decodes ONLY the Mesh Section (`bytes[32 .. 32 + mesh_len]`)
 /// and skips JSON, images, skins, and animations.
 pub fn decode(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
     let hdr = read_header(bytes)?;
@@ -210,11 +418,311 @@ pub fn decode_with_scene(bytes: &[u8]) -> Result<DecodedMesh, &'static str> {
     let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
     let prims = decode_mesh_section(&bytes[HEADER_LEN..mesh_end], hdr.nprims as usize)?;
     let scene = if hdr.has_scene() {
-        Some(decode_scene_section(&bytes[mesh_end..], &prims)?)
+        Some(decode_scene_section(
+            &bytes[mesh_end..],
+            &prims,
+            hdr.scene_json_compressed(),
+        )?)
     } else {
         None
     };
     Ok(DecodedMesh { prims, scene })
+}
+
+/// Zero-rebuild random-access primitive decoder: skips earlier primitives in O(1)
+/// per primitive and decodes only primitive `prim_idx`.
+pub fn decode_smp_prim_buffers(bytes: &[u8], prim_idx: u32) -> Result<PrimMesh, &'static str> {
+    let hdr = read_header(bytes)?;
+    if prim_idx >= hdr.nprims {
+        return Err("prim index");
+    }
+    let mesh_end = HEADER_LEN + hdr.mesh_len as usize;
+    let mesh_bytes = &bytes[HEADER_LEN..mesh_end];
+    let nprims = hdr.nprims as usize;
+    if nprims > mesh_bytes.len() / 17 {
+        return Err("nprims");
+    }
+    let mut i = 0usize;
+    let target = prim_idx as usize;
+    for p in 0..=target {
+        if p < target {
+            skip_prim(mesh_bytes, &mut i)?;
+        } else {
+            return decode_prim(mesh_bytes, &mut i);
+        }
+    }
+    Err("prim index")
+}
+
+fn skip_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<(), &'static str> {
+    let _vertex_count = read_u32_le(mesh_bytes, i)?;
+    let _index_count = read_u32_le(mesh_bytes, i)?;
+    let _index_comp_type = read_u16_le(mesh_bytes, i)?;
+    if *i + 3 > mesh_bytes.len() {
+        return Err("prim hdr");
+    }
+    let mode = mesh_bytes[*i] as u32;
+    *i += 1;
+    if mode > 6 {
+        return Err("mode");
+    }
+    let nattr = mesh_bytes[*i] as usize;
+    *i += 1;
+    if nattr == 0 {
+        return Err("no attrs");
+    }
+    let _idx_codec = mesh_bytes[*i];
+    *i += 1;
+    let idx_plen = read_u32_le(mesh_bytes, i)? as usize;
+    let idx_end = i.checked_add(idx_plen).ok_or("idx payload")?;
+    if idx_end > mesh_bytes.len() {
+        return Err("idx payload");
+    }
+    *i = idx_end;
+
+    for _ in 0..nattr {
+        if *i >= mesh_bytes.len() {
+            return Err("attr hdr");
+        }
+        let nlen = mesh_bytes[*i] as usize;
+        *i += 1;
+        if nlen == 0 {
+            return Err("name");
+        }
+        let name_end = i.checked_add(nlen).ok_or("attr hdr")?;
+        if name_end > mesh_bytes.len() {
+            return Err("attr hdr");
+        }
+        *i = name_end;
+        let _comp_type = read_u16_le(mesh_bytes, i)?;
+        if *i + 3 > mesh_bytes.len() {
+            return Err("attr hdr");
+        }
+        *i += 3; // ncomp, attr_flags, attr_codec
+        let attr_plen = read_u32_le(mesh_bytes, i)? as usize;
+        let attr_end = i.checked_add(attr_plen).ok_or("attr payload")?;
+        if attr_end > mesh_bytes.len() {
+            return Err("attr payload");
+        }
+        *i = attr_end;
+    }
+    Ok(())
+}
+
+fn attr_needs_pred_plan(attr_codec: u8, payload: &[u8]) -> bool {
+    match attr_codec {
+        ATTR_QUANT16_PARALLELOGRAM
+        | ATTR_QUANT16_PARA_DECORR
+        | ATTR_QUANT16_PALETTE
+        | ATTR_INT_DELTA => true,
+        ATTR_OCT_NORMAL => payload.get(1) != Some(&0),
+        _ => false,
+    }
+}
+
+fn decode_prim(mesh_bytes: &[u8], i: &mut usize) -> Result<PrimMesh, &'static str> {
+    let vertex_count = read_u32_le(mesh_bytes, i)?;
+    let index_count = read_u32_le(mesh_bytes, i)?;
+    if (vertex_count as usize) > MAX_ELEMS || (index_count as usize) > MAX_ELEMS {
+        return Err("attr overflow");
+    }
+    let index_comp_type = read_u16_le(mesh_bytes, i)? as u32;
+    if *i + 3 > mesh_bytes.len() {
+        return Err("prim hdr");
+    }
+    let mode = mesh_bytes[*i] as u32;
+    *i += 1;
+    if mode > 6 {
+        return Err("mode");
+    }
+    let nattr = mesh_bytes[*i] as usize;
+    *i += 1;
+    if nattr == 0 {
+        return Err("no attrs");
+    }
+    let idx_codec = mesh_bytes[*i];
+    *i += 1;
+    let idx_plen = read_u32_le(mesh_bytes, i)? as usize;
+    let idx_end = i.checked_add(idx_plen).ok_or("idx payload")?;
+    if idx_end > mesh_bytes.len() {
+        return Err("idx payload");
+    }
+    let (indices, idx_u32s) = decode_indices(
+        idx_codec,
+        &mesh_bytes[*i..idx_end],
+        index_comp_type,
+        index_count,
+    )?;
+    *i = idx_end;
+
+    if idx_u32s.iter().any(|&v| v >= vertex_count) {
+        return Err("idx range");
+    }
+
+    // Parse attribute headers first so PredPlan is built at most once (lazily)
+    // and large single-primitive attributes can decode concurrently under `parallel`.
+    struct AttrSlice<'a> {
+        name: String,
+        comp_type: u32,
+        ncomp: u8,
+        normalized: bool,
+        attr_codec: u8,
+        payload: &'a [u8],
+    }
+
+    let mut attr_slices = Vec::with_capacity(nattr);
+    let mut need_pred_plan = false;
+    for _ in 0..nattr {
+        if *i >= mesh_bytes.len() {
+            return Err("attr hdr");
+        }
+        let nlen = mesh_bytes[*i] as usize;
+        *i += 1;
+        if nlen == 0 {
+            return Err("name");
+        }
+        let name_end = i.checked_add(nlen).ok_or("attr hdr")?;
+        if name_end > mesh_bytes.len() {
+            return Err("attr hdr");
+        }
+        let name =
+            String::from_utf8(mesh_bytes[*i..name_end].to_vec()).map_err(|_| "name utf8")?;
+        *i = name_end;
+        let comp_type = read_u16_le(mesh_bytes, i)? as u32;
+        if *i + 3 > mesh_bytes.len() {
+            return Err("attr hdr");
+        }
+        let ncomp = mesh_bytes[*i];
+        *i += 1;
+        let attr_flags = mesh_bytes[*i];
+        *i += 1;
+        if (attr_flags & !ATTR_NORMALIZED) != 0 {
+            return Err("attr flags");
+        }
+        let normalized = (attr_flags & ATTR_NORMALIZED) != 0;
+        let attr_codec = mesh_bytes[*i];
+        *i += 1;
+        let attr_plen = read_u32_le(mesh_bytes, i)? as usize;
+        let attr_end = i.checked_add(attr_plen).ok_or("attr payload")?;
+        if attr_end > mesh_bytes.len() {
+            return Err("attr payload");
+        }
+        let payload = &mesh_bytes[*i..attr_end];
+        *i = attr_end;
+        if attr_needs_pred_plan(attr_codec, payload) {
+            need_pred_plan = true;
+        }
+        attr_slices.push(AttrSlice {
+            name,
+            comp_type,
+            ncomp,
+            normalized,
+            attr_codec,
+            payload,
+        });
+    }
+
+    let pred_plan = if need_pred_plan && mode == 4 && !idx_u32s.is_empty() {
+        build_pred_plan(&idx_u32s, vertex_count)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "parallel")]
+    let attrs: Vec<AttrStream> = if attr_slices.len() > 1 && vertex_count >= 4096 {
+        use rayon::prelude::*;
+        let plan_ref = pred_plan.as_ref();
+        attr_slices
+            .into_par_iter()
+            .map(|a| {
+                let p = if attr_needs_pred_plan(a.attr_codec, a.payload) {
+                    plan_ref
+                } else {
+                    None
+                };
+                let raw = decode_attr(
+                    a.attr_codec,
+                    a.payload,
+                    a.comp_type,
+                    a.ncomp,
+                    vertex_count,
+                    p,
+                )?;
+                Ok(AttrStream {
+                    name: a.name,
+                    comp_type: a.comp_type,
+                    ncomp: a.ncomp,
+                    normalized: a.normalized,
+                    count: vertex_count,
+                    bytes: raw,
+                })
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?
+    } else {
+        let mut out = Vec::with_capacity(attr_slices.len());
+        for a in attr_slices {
+            let p = if attr_needs_pred_plan(a.attr_codec, a.payload) {
+                pred_plan.as_ref()
+            } else {
+                None
+            };
+            let raw = decode_attr(
+                a.attr_codec,
+                a.payload,
+                a.comp_type,
+                a.ncomp,
+                vertex_count,
+                p,
+            )?;
+            out.push(AttrStream {
+                name: a.name,
+                comp_type: a.comp_type,
+                ncomp: a.ncomp,
+                normalized: a.normalized,
+                count: vertex_count,
+                bytes: raw,
+            });
+        }
+        out
+    };
+
+    #[cfg(not(feature = "parallel"))]
+    let attrs: Vec<AttrStream> = {
+        let mut out = Vec::with_capacity(attr_slices.len());
+        for a in attr_slices {
+            let p = if attr_needs_pred_plan(a.attr_codec, a.payload) {
+                pred_plan.as_ref()
+            } else {
+                None
+            };
+            let raw = decode_attr(
+                a.attr_codec,
+                a.payload,
+                a.comp_type,
+                a.ncomp,
+                vertex_count,
+                p,
+            )?;
+            out.push(AttrStream {
+                name: a.name,
+                comp_type: a.comp_type,
+                ncomp: a.ncomp,
+                normalized: a.normalized,
+                count: vertex_count,
+                bytes: raw,
+            });
+        }
+        out
+    };
+
+    Ok(PrimMesh {
+        vertex_count,
+        index_count,
+        index_comp_type,
+        mode,
+        attrs,
+        indices,
+    })
 }
 
 fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>, &'static str> {
@@ -222,104 +730,37 @@ fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>
     if nprims > mesh_bytes.len() / 17 {
         return Err("nprims");
     }
+
+    #[cfg(feature = "parallel")]
+    if nprims > 1 {
+        use rayon::prelude::*;
+        let mut i = 0usize;
+        let mut ranges = Vec::with_capacity(nprims);
+        for _ in 0..nprims {
+            let start = i;
+            skip_prim(mesh_bytes, &mut i)?;
+            ranges.push((start, i));
+        }
+        if i != mesh_bytes.len() {
+            return Err("mesh trailing");
+        }
+        return ranges
+            .into_par_iter()
+            .map(|(start, end)| {
+                let mut pos = 0usize;
+                let prim = decode_prim(&mesh_bytes[start..end], &mut pos)?;
+                if pos != end - start {
+                    return Err("mesh trailing");
+                }
+                Ok(prim)
+            })
+            .collect();
+    }
+
     let mut i = 0usize;
     let mut prims = Vec::with_capacity(nprims);
     for _ in 0..nprims {
-        let vertex_count = read_u32_le(mesh_bytes, &mut i)?;
-        let index_count = read_u32_le(mesh_bytes, &mut i)?;
-        let index_comp_type = read_u16_le(mesh_bytes, &mut i)? as u32;
-        if i + 3 > mesh_bytes.len() {
-            return Err("prim hdr");
-        }
-        let mode = mesh_bytes[i] as u32;
-        i += 1;
-        if mode > 6 {
-            return Err("mode");
-        }
-        let nattr = mesh_bytes[i] as usize;
-        i += 1;
-        if nattr == 0 {
-            return Err("no attrs");
-        }
-        let idx_codec = mesh_bytes[i];
-        i += 1;
-        let idx_plen = read_u32_le(mesh_bytes, &mut i)? as usize;
-        let idx_end = i.checked_add(idx_plen).ok_or("idx payload")?;
-        if idx_end > mesh_bytes.len() {
-            return Err("idx payload");
-        }
-        let (indices, idx_u32s) =
-            decode_indices(idx_codec, &mesh_bytes[i..idx_end], index_comp_type, index_count)?;
-        i = idx_end;
-
-        let pred_plan = if mode == 4 && !idx_u32s.is_empty() {
-            build_pred_plan(&idx_u32s, vertex_count)
-        } else {
-            None
-        };
-
-        let mut attrs = Vec::with_capacity(nattr);
-        for _ in 0..nattr {
-            if i >= mesh_bytes.len() {
-                return Err("attr hdr");
-            }
-            let nlen = mesh_bytes[i] as usize;
-            i += 1;
-            if nlen == 0 {
-                return Err("name");
-            }
-            let name_end = i.checked_add(nlen).ok_or("attr hdr")?;
-            if name_end > mesh_bytes.len() {
-                return Err("attr hdr");
-            }
-            let name = String::from_utf8(mesh_bytes[i..name_end].to_vec()).map_err(|_| "name utf8")?;
-            i = name_end;
-            let comp_type = read_u16_le(mesh_bytes, &mut i)? as u32;
-            if i + 3 > mesh_bytes.len() {
-                return Err("attr hdr");
-            }
-            let ncomp = mesh_bytes[i];
-            i += 1;
-            let attr_flags = mesh_bytes[i];
-            i += 1;
-            if (attr_flags & !ATTR_NORMALIZED) != 0 {
-                return Err("attr flags");
-            }
-            let normalized = (attr_flags & ATTR_NORMALIZED) != 0;
-            let attr_codec = mesh_bytes[i];
-            i += 1;
-            let attr_plen = read_u32_le(mesh_bytes, &mut i)? as usize;
-            let attr_end = i.checked_add(attr_plen).ok_or("attr payload")?;
-            if attr_end > mesh_bytes.len() {
-                return Err("attr payload");
-            }
-            let raw = decode_attr(
-                attr_codec,
-                &mesh_bytes[i..attr_end],
-                comp_type,
-                ncomp,
-                vertex_count,
-                pred_plan.as_ref(),
-            )?;
-            i = attr_end;
-            attrs.push(AttrStream {
-                name,
-                comp_type,
-                ncomp,
-                normalized,
-                count: vertex_count,
-                bytes: raw,
-            });
-        }
-
-        prims.push(PrimMesh {
-            vertex_count,
-            index_count,
-            index_comp_type,
-            mode,
-            attrs,
-            indices,
-        });
+        prims.push(decode_prim(mesh_bytes, &mut i)?);
     }
     if i != mesh_bytes.len() {
         return Err("mesh trailing");
@@ -327,32 +768,383 @@ fn decode_mesh_section(mesh_bytes: &[u8], nprims: usize) -> Result<Vec<PrimMesh>
     Ok(prims)
 }
 
-fn compress_optional_rans4(raw: &[u8]) -> (u8, Vec<u8>) {
-    if raw.len() >= 64 {
-        let comp = encode_rans4(raw);
-        if comp.len() < raw.len() {
-            return (1, comp);
-        }
-    }
-    (0, raw.to_vec())
+const SCENE_CODEC_RAW: u8 = 0;
+const SCENE_CODEC_RECOIL: u8 = 1;
+const SCENE_CODEC_LZ_RECOIL: u8 = 2;
+
+const LZ_HASH_BITS: usize = 14;
+const LZ_HASH_SIZE: usize = 1 << LZ_HASH_BITS;
+const LZ_MIN_MATCH: usize = 4;
+const LZ_MAX_DIST: usize = 65_535;
+const LZ_MAX_MATCH: usize = 16_384;
+
+#[inline]
+fn lz_hash4(data: &[u8], pos: usize) -> usize {
+    let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+    ((v.wrapping_mul(0x1E35_A7BD)) >> (32 - LZ_HASH_BITS)) as usize
 }
 
-fn decompress_optional_rans4(
+fn push_varint(out: &mut Vec<u8>, mut val: usize) {
+    loop {
+        let mut b = (val & 0x7F) as u8;
+        val >>= 7;
+        if val != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint(src: &[u8], pos: &mut usize) -> Result<usize, &'static str> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= src.len() {
+            return Err("lz varint eof");
+        }
+        let b = src[*pos];
+        *pos += 1;
+        if shift >= 28 {
+            return Err("lz varint overflow");
+        }
+        val |= ((b & 0x7F) as usize) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+fn write_lz_substream(out: &mut Vec<u8>, raw: &[u8], recoil: RecoilConfig) -> Result<(), &'static str> {
+    if raw.len() >= 64 {
+        let comp = encode_rans_recoil(raw, recoil);
+        if comp.len() < raw.len() {
+            out.push(1);
+            write_u32_le(out, u32::try_from(comp.len()).map_err(|_| "lz sub len")?);
+            out.extend_from_slice(&comp);
+            return Ok(());
+        }
+    }
+    out.push(0);
+    write_u32_le(out, u32::try_from(raw.len()).map_err(|_| "lz sub len")?);
+    out.extend_from_slice(raw);
+    Ok(())
+}
+
+fn read_lz_substream(
+    src: &[u8],
+    i: &mut usize,
+    raw_len: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if *i >= src.len() {
+        return Err("lz sub hdr");
+    }
+    let sub_codec = src[*i];
+    *i += 1;
+    let comp_len = read_u32_le(src, i)? as usize;
+    let end = i.checked_add(comp_len).ok_or("lz sub len")?;
+    if end > src.len() {
+        return Err("lz sub len");
+    }
+    let slice = &src[*i..end];
+    *i = end;
+    match sub_codec {
+        0 => {
+            if slice.len() != raw_len {
+                return Err("lz sub raw len");
+            }
+            Ok(slice.to_vec())
+        }
+        1 => decode_rans_recoil(slice, raw_len),
+        _ => Err("lz sub codec"),
+    }
+}
+
+#[inline]
+fn find_best_match(
+    raw: &[u8],
+    pos: usize,
+    slot: [u32; 2],
+) -> (usize, usize) {
+    let mut best_len = 0usize;
+    let mut best_dist = 0usize;
+    let max_len = (raw.len() - pos).min(LZ_MAX_MATCH);
+    if max_len < LZ_MIN_MATCH {
+        return (0, 0);
+    }
+    for &cand_u32 in &slot {
+        if cand_u32 == u32::MAX {
+            continue;
+        }
+        let cand = cand_u32 as usize;
+        if cand >= pos {
+            continue;
+        }
+        let dist = pos - cand;
+        if dist == 0 || dist > LZ_MAX_DIST {
+            continue;
+        }
+        if raw[cand..cand + LZ_MIN_MATCH] != raw[pos..pos + LZ_MIN_MATCH] {
+            continue;
+        }
+        let mut mlen = LZ_MIN_MATCH;
+        while mlen < max_len && raw[cand + mlen] == raw[pos + mlen] {
+            mlen += 1;
+        }
+        if mlen > best_len || (mlen == best_len && dist < best_dist) {
+            best_len = mlen;
+            best_dist = dist;
+        }
+    }
+    (best_len, best_dist)
+}
+
+#[inline]
+fn insert_hash(table: &mut [[u32; 2]], raw: &[u8], pos: usize) {
+    if pos + LZ_MIN_MATCH <= raw.len() {
+        let h = lz_hash4(raw, pos);
+        let prev = table[h][0];
+        table[h] = [pos as u32, prev];
+    }
+}
+
+fn encode_scene_lz_recoil(raw: &[u8], recoil: RecoilConfig) -> Result<Vec<u8>, &'static str> {
+    let n = raw.len();
+    let mut table = alloc::vec![[u32::MAX; 2]; LZ_HASH_SIZE];
+    let mut tokens = Vec::with_capacity(n / 8 + 16);
+    let mut literals = Vec::with_capacity(n / 2 + 16);
+    let mut dist_lo = Vec::with_capacity(n / 8 + 16);
+    let mut dist_hi = Vec::with_capacity(n / 8 + 16);
+    let mut extra = Vec::new();
+
+    let mut pos = 0usize;
+    let mut anchor = 0usize;
+
+    while pos + LZ_MIN_MATCH <= n {
+        let h = lz_hash4(raw, pos);
+        let slot = table[h];
+        table[h] = [pos as u32, slot[0]];
+
+        let (mut mlen, mut mdist) = find_best_match(raw, pos, slot);
+        if mlen >= LZ_MIN_MATCH {
+            // One-step lazy match: if pos+1 yields a strictly better match, emit raw[pos] as literal.
+            if pos + 1 + LZ_MIN_MATCH <= n && mlen < LZ_MAX_MATCH {
+                let h_next = lz_hash4(raw, pos + 1);
+                let (next_len, next_dist) = find_best_match(raw, pos + 1, table[h_next]);
+                if next_len > mlen + 1 {
+                    pos += 1;
+                    let slot2 = table[h_next];
+                    table[h_next] = [pos as u32, slot2[0]];
+                    mlen = next_len;
+                    mdist = next_dist;
+                }
+            }
+
+            let lit_len = pos - anchor;
+            let lit_code = lit_len.min(15) as u8;
+            let m_adj = mlen - LZ_MIN_MATCH; // >= 0
+            let match_code = (m_adj + 1).min(15) as u8; // 1..=15
+            tokens.push((lit_code << 4) | match_code);
+            if lit_len >= 15 {
+                push_varint(&mut extra, lit_len - 15);
+            }
+            if m_adj >= 14 {
+                push_varint(&mut extra, m_adj - 14);
+            }
+            literals.extend_from_slice(&raw[anchor..pos]);
+            let d = (mdist - 1) as u16;
+            dist_lo.push((d & 0xFF) as u8);
+            dist_hi.push((d >> 8) as u8);
+
+            // Insert intermediate positions for strong match chaining without excessive work.
+            let step_end = (pos + mlen).min(n);
+            let mut k = pos + 1;
+            let stride = if mlen > 64 { 4 } else { 1 };
+            while k < step_end {
+                insert_hash(&mut table, raw, k);
+                k += stride;
+            }
+            pos += mlen;
+            anchor = pos;
+        } else {
+            pos += 1;
+        }
+    }
+
+    // Trailing literals (match_code = 0).
+    let tail_len = n - anchor;
+    if tail_len > 0 {
+        let lit_code = tail_len.min(15) as u8;
+        tokens.push(lit_code << 4);
+        if tail_len >= 15 {
+            push_varint(&mut extra, tail_len - 15);
+        }
+        literals.extend_from_slice(&raw[anchor..n]);
+    }
+
+    let mut out = Vec::with_capacity(16 + tokens.len() + literals.len() / 2);
+    write_u32_le(&mut out, u32::try_from(tokens.len()).map_err(|_| "lz len")?);
+    write_u32_le(&mut out, u32::try_from(literals.len()).map_err(|_| "lz len")?);
+    write_u32_le(&mut out, u32::try_from(dist_lo.len()).map_err(|_| "lz len")?);
+    write_u32_le(&mut out, u32::try_from(extra.len()).map_err(|_| "lz len")?);
+    write_lz_substream(&mut out, &tokens, recoil)?;
+    write_lz_substream(&mut out, &literals, recoil)?;
+    write_lz_substream(&mut out, &dist_lo, recoil)?;
+    write_lz_substream(&mut out, &dist_hi, recoil)?;
+    write_lz_substream(&mut out, &extra, recoil)?;
+    Ok(out)
+}
+
+fn decode_scene_lz_recoil(comp: &[u8], raw_len: usize) -> Result<Vec<u8>, &'static str> {
+    if raw_len > MAX_SCENE_BYTES {
+        return Err("scene overflow");
+    }
+    let mut i = 0usize;
+    let n_tokens = read_u32_le(comp, &mut i)? as usize;
+    let n_literals = read_u32_le(comp, &mut i)? as usize;
+    let n_matches = read_u32_le(comp, &mut i)? as usize;
+    let extra_len = read_u32_le(comp, &mut i)? as usize;
+
+    // Strict pre-decode bounds against raw_len to prevent allocation bombs.
+    if n_tokens > raw_len || n_literals > raw_len || n_matches > raw_len / LZ_MIN_MATCH || extra_len > raw_len {
+        return Err("lz bounds");
+    }
+
+    let tokens = read_lz_substream(comp, &mut i, n_tokens)?;
+    let literals = read_lz_substream(comp, &mut i, n_literals)?;
+    let dist_lo = read_lz_substream(comp, &mut i, n_matches)?;
+    let dist_hi = read_lz_substream(comp, &mut i, n_matches)?;
+    let extra = read_lz_substream(comp, &mut i, extra_len)?;
+    if i != comp.len() {
+        return Err("lz trailing");
+    }
+
+    let mut out = Vec::with_capacity(raw_len.min(comp.len().saturating_mul(16).max(1024)));
+    let mut lit_pos = 0usize;
+    let mut match_idx = 0usize;
+    let mut extra_pos = 0usize;
+
+    for &tok in &tokens {
+        let lit_code = (tok >> 4) as usize;
+        let match_code = (tok & 0x0F) as usize;
+
+        let lit_len = if lit_code == 15 {
+            15usize
+                .checked_add(read_varint(&extra, &mut extra_pos)?)
+                .ok_or("lz lit overflow")?
+        } else {
+            lit_code
+        };
+        let match_len = if match_code == 0 {
+            0usize
+        } else if match_code == 15 {
+            (LZ_MIN_MATCH + 14)
+                .checked_add(read_varint(&extra, &mut extra_pos)?)
+                .ok_or("lz match overflow")?
+        } else {
+            match_code + (LZ_MIN_MATCH - 1)
+        };
+
+        if lit_len > 0 {
+            let lit_end = lit_pos.checked_add(lit_len).ok_or("lz lit oob")?;
+            if lit_end > literals.len() {
+                return Err("lz lit oob");
+            }
+            let out_end = out.len().checked_add(lit_len).ok_or("lz out overflow")?;
+            if out_end > raw_len {
+                return Err("lz out overflow");
+            }
+            out.extend_from_slice(&literals[lit_pos..lit_end]);
+            lit_pos = lit_end;
+        }
+
+        if match_len > 0 {
+            if match_idx >= n_matches {
+                return Err("lz match count");
+            }
+            let dist = (usize::from(dist_lo[match_idx]) | (usize::from(dist_hi[match_idx]) << 8)) + 1;
+            match_idx += 1;
+            if dist > out.len() {
+                return Err("lz match dist");
+            }
+            let out_end = out.len().checked_add(match_len).ok_or("lz out overflow")?;
+            if out_end > raw_len {
+                return Err("lz out overflow");
+            }
+            let src_start = out.len() - dist;
+            if dist >= match_len {
+                out.extend_from_within(src_start..src_start + match_len);
+            } else {
+                for k in 0..match_len {
+                    let b = out[src_start + k];
+                    out.push(b);
+                }
+            }
+        }
+    }
+
+    if lit_pos != literals.len()
+        || match_idx != n_matches
+        || extra_pos != extra.len()
+        || out.len() != raw_len
+    {
+        return Err("lz size mismatch");
+    }
+    Ok(out)
+}
+
+fn compress_optional_recoil(raw: &[u8], allow_compress: bool, recoil: RecoilConfig) -> (u8, Vec<u8>) {
+    if !allow_compress || raw.len() < 64 {
+        return (SCENE_CODEC_RAW, raw.to_vec());
+    }
+    let mut best_codec = SCENE_CODEC_RAW;
+    let mut best_bytes = raw.to_vec();
+
+    let rans_comp = encode_rans_recoil(raw, recoil);
+    if rans_comp.len() < best_bytes.len() {
+        best_codec = SCENE_CODEC_RECOIL;
+        best_bytes = rans_comp;
+    }
+    if let Ok(lz_comp) = encode_scene_lz_recoil(raw, recoil) {
+        if lz_comp.len() < best_bytes.len() {
+            best_codec = SCENE_CODEC_LZ_RECOIL;
+            best_bytes = lz_comp;
+        }
+    }
+    (best_codec, best_bytes)
+}
+
+fn decompress_optional_recoil(
     codec: u8,
     comp: &[u8],
     raw_len: usize,
+    allow_compressed: bool,
 ) -> Result<Vec<u8>, &'static str> {
     if raw_len > MAX_SCENE_BYTES {
         return Err("scene overflow");
     }
     match codec {
-        0 => {
+        SCENE_CODEC_RAW => {
             if comp.len() != raw_len {
                 return Err("scene raw len");
             }
             Ok(comp.to_vec())
         }
-        1 => decode_rans4(comp, raw_len),
+        SCENE_CODEC_RECOIL => {
+            if !allow_compressed {
+                return Err("scene codec");
+            }
+            decode_rans_recoil(comp, raw_len)
+        }
+        SCENE_CODEC_LZ_RECOIL => {
+            if !allow_compressed {
+                return Err("scene codec");
+            }
+            decode_scene_lz_recoil(comp, raw_len)
+        }
         _ => Err("scene codec"),
     }
 }
@@ -360,13 +1152,16 @@ fn decompress_optional_rans4(
 fn encode_scene_section(
     scene: &SceneSkeleton,
     prims: &[PrimMesh],
+    compress_scene: bool,
+    recoil: RecoilConfig,
     out: &mut Vec<u8>,
 ) -> Result<(), &'static str> {
     if scene.bindings.len() != prims.len() {
         return Err("scene bindings");
     }
     let json_raw_len = u32::try_from(scene.template_json.len()).map_err(|_| "scene json len")?;
-    let (json_codec, json_comp) = compress_optional_rans4(&scene.template_json);
+    let (json_codec, json_comp) =
+        compress_optional_recoil(&scene.template_json, compress_scene, recoil);
     write_u32_le(out, json_raw_len);
     out.push(json_codec);
     write_u32_le(
@@ -386,7 +1181,8 @@ fn encode_scene_section(
     }
 
     let other_raw_len = u32::try_from(scene.other_bin.len()).map_err(|_| "other bin len")?;
-    let (other_codec, other_comp) = compress_optional_rans4(&scene.other_bin);
+    let (other_codec, other_comp) =
+        compress_optional_recoil(&scene.other_bin, compress_scene, recoil);
     out.push(other_codec);
     write_u32_le(out, other_raw_len);
     write_u32_le(
@@ -395,6 +1191,7 @@ fn encode_scene_section(
     );
     out.extend_from_slice(&other_comp);
 
+    // Pre-compressed image buffers (PNG, JPEG, WebP, KTX2) are stored verbatim.
     write_u32_le(
         out,
         u32::try_from(scene.image_bin.len()).map_err(|_| "image bin len")?,
@@ -406,6 +1203,7 @@ fn encode_scene_section(
 fn decode_scene_section(
     scene_bytes: &[u8],
     prims: &[PrimMesh],
+    allow_compressed: bool,
 ) -> Result<SceneSkeleton, &'static str> {
     let mut i = 0usize;
     let json_raw_len = read_u32_le(scene_bytes, &mut i)? as usize;
@@ -419,8 +1217,12 @@ fn decode_scene_section(
     if json_end > scene_bytes.len() {
         return Err("scene json");
     }
-    let template_json =
-        decompress_optional_rans4(json_codec, &scene_bytes[i..json_end], json_raw_len)?;
+    let template_json = decompress_optional_recoil(
+        json_codec,
+        &scene_bytes[i..json_end],
+        json_raw_len,
+        allow_compressed,
+    )?;
     i = json_end;
 
     let mut bindings = Vec::with_capacity(prims.len());
@@ -444,8 +1246,12 @@ fn decode_scene_section(
     if other_end > scene_bytes.len() {
         return Err("scene other");
     }
-    let other_bin =
-        decompress_optional_rans4(other_codec, &scene_bytes[i..other_end], other_raw_len)?;
+    let other_bin = decompress_optional_recoil(
+        other_codec,
+        &scene_bytes[i..other_end],
+        other_raw_len,
+        allow_compressed,
+    )?;
     i = other_end;
 
     let image_len = read_u32_le(scene_bytes, &mut i)? as usize;
@@ -484,7 +1290,20 @@ pub fn compare_quant(orig: &GlbMesh, decoded: &DecodedMesh) -> Result<QuantError
             err.counts_ok = false;
         }
         if a.indices != b.indices {
-            err.indices_ok = false;
+            if a.mode == 4
+                && b.mode == 4
+                && a.index_count == b.index_count
+                && a.index_comp_type == b.index_comp_type
+                && a.index_comp_type != 0
+            {
+                let ua = u32s_from_indices(&a.indices, a.index_comp_type)?;
+                let ub = u32s_from_indices(&b.indices, b.index_comp_type)?;
+                if !triangles_winding_equal(&ua, &ub) {
+                    err.indices_ok = false;
+                }
+            } else {
+                err.indices_ok = false;
+            }
         }
         for (x, y) in a.attrs.iter().zip(b.attrs.iter()) {
             if x.name != y.name
@@ -572,4 +1391,141 @@ fn normal_angle_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dz = a[2] / la - b[2] / lb;
     let d = libm_sqrt(dx * dx + dy * dy + dz * dz);
     2.0 * asin_unit_f32(0.5 * d) * (180.0 / core::f32::consts::PI)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+
+    fn make_synthetic_gltf_json(num_nodes: usize) -> Vec<u8> {
+        let mut s = String::from(r#"{"asset":{"version":"2.0","generator":"test"},"scene":0,"scenes":[{"nodes":["#);
+        for i in 0..num_nodes {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!("{i}"));
+        }
+        s.push_str(r#"]}],"nodes":["#);
+        for i in 0..num_nodes {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                r#"{{"name":"structural_part_{i:04}","mesh":{i},"translation":[{:.3},{:.3},0.0],"rotation":[0,0,0,1]}}"#,
+                (i % 16) as f32 * 1.25,
+                (i / 16) as f32 * 2.5
+            ));
+        }
+        s.push_str(r#"],"accessors":["#);
+        for i in 0..num_nodes {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&format!(
+                r#"{{"bufferView":{},"componentType":5126,"count":128,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}}"#,
+                i * 2
+            ));
+        }
+        s.push_str(r#"]}"#);
+        s.into_bytes()
+    }
+
+    #[test]
+    fn scene_lz_recoil_roundtrip_and_beats_order0_rans() {
+        let json = make_synthetic_gltf_json(300);
+        assert!(json.len() > 50_000);
+        let rans_only = encode_rans_recoil(&json, RecoilConfig::auto());
+        let (codec, comp) = compress_optional_recoil(&json, true, RecoilConfig::auto());
+        assert_eq!(codec, SCENE_CODEC_LZ_RECOIL);
+        assert!(
+            comp.len() * 5 < json.len(),
+            "expected >5x compression on repetitive glTF JSON, got {} -> {}",
+            json.len(),
+            comp.len()
+        );
+        assert!(
+            comp.len() * 2 < rans_only.len(),
+            "expected LZ+Recoil ({}) to strongly beat order-0 rANS ({})",
+            comp.len(),
+            rans_only.len()
+        );
+        let decoded = decompress_optional_recoil(codec, &comp, json.len(), true).expect("decode lz");
+        assert_eq!(decoded, json);
+
+        // Exercise RLE overlap (dist=1, dist=3), long literal runs (>300), long matches (>300), and tail literals.
+        let mut tricky = Vec::new();
+        for i in 0..400u16 {
+            tricky.push(((i.wrapping_mul(37)) ^ (i >> 3)) as u8);
+        }
+        tricky.extend(core::iter::repeat_n(b'A', 600)); // dist=1 RLE match > 300
+        for _ in 0..200 {
+            tricky.extend_from_slice(b"xyz"); // dist=3 overlap match
+        }
+        tricky.extend_from_slice(b"tail-literals-end!");
+        let lz = encode_scene_lz_recoil(&tricky, RecoilConfig::auto()).expect("encode tricky");
+        let dec = decode_scene_lz_recoil(&lz, tricky.len()).expect("decode tricky");
+        assert_eq!(dec, tricky);
+    }
+
+    #[test]
+    fn scene_lz_recoil_rejects_adversarial_payloads() {
+        // Helper to pack raw (uncompressed sub-streams) LZ payload for targeted corruption tests.
+        fn build_raw_lz(
+            tokens: &[u8],
+            literals: &[u8],
+            dist_lo: &[u8],
+            dist_hi: &[u8],
+            extra: &[u8],
+        ) -> Vec<u8> {
+            let mut out = Vec::new();
+            write_u32_le(&mut out, tokens.len() as u32);
+            write_u32_le(&mut out, literals.len() as u32);
+            write_u32_le(&mut out, dist_lo.len() as u32);
+            write_u32_le(&mut out, extra.len() as u32);
+            for s in [tokens, literals, dist_lo, dist_hi, extra] {
+                out.push(0); // raw sub-stream
+                write_u32_le(&mut out, s.len() as u32);
+                out.extend_from_slice(s);
+            }
+            out
+        }
+
+        // 1) Out-of-bounds match distance (dist=5 when only 2 bytes emitted).
+        let bad_dist = build_raw_lz(&[(2 << 4) | 1], b"ab", &[4], &[0], &[]);
+        assert_eq!(decode_scene_lz_recoil(&bad_dist, 6).unwrap_err(), "lz match dist");
+
+        // 2) Expansion bomb: match claims 200 bytes when raw_len is only 16.
+        let mut bomb_extra = Vec::new();
+        push_varint(&mut bomb_extra, 200);
+        let bomb = build_raw_lz(&[(4 << 4) | 15], b"abcd", &[0], &[0], &bomb_extra);
+        assert_eq!(decode_scene_lz_recoil(&bomb, 16).unwrap_err(), "lz out overflow");
+
+        // 3) Count bomb: n_tokens > raw_len rejected before decoding substreams.
+        let mut count_bomb = Vec::new();
+        write_u32_le(&mut count_bomb, 1000);
+        write_u32_le(&mut count_bomb, 0);
+        write_u32_le(&mut count_bomb, 0);
+        write_u32_le(&mut count_bomb, 0);
+        assert_eq!(decode_scene_lz_recoil(&count_bomb, 16).unwrap_err(), "lz bounds");
+
+        // 4) Varint overflow (unterminated continuation bytes).
+        let bad_varint = build_raw_lz(&[(15 << 4)], &[b'x'; 20], &[], &[], &[0x80; 6]);
+        assert_eq!(
+            decode_scene_lz_recoil(&bad_varint, 100).unwrap_err(),
+            "lz varint overflow"
+        );
+
+        // 5) Trailing garbage bytes after LZ payload.
+        let mut trailing = build_raw_lz(&[(4 << 4)], b"abcd", &[], &[], &[]);
+        trailing.push(0xFF);
+        assert_eq!(decode_scene_lz_recoil(&trailing, 4).unwrap_err(), "lz trailing");
+
+        // 6) Reject LZ codec when FLAG_SCENE_JSON_COMPRESSED is cleared.
+        let valid_lz = build_raw_lz(&[(4 << 4)], b"abcd", &[], &[], &[]);
+        assert_eq!(
+            decompress_optional_recoil(SCENE_CODEC_LZ_RECOIL, &valid_lz, 4, false).unwrap_err(),
+            "scene codec"
+        );
+    }
 }

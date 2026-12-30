@@ -15,5 +15,6 @@ categories = ["compression", "wasm", "multimedia"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+js-sys = "0.3"
 sub-meshpack-core = { path = "../sub-meshpack-core" }
 wasm-bindgen = "0.2"

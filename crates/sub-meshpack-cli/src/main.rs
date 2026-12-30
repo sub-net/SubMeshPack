@@ -1,4 +1,4 @@
-//! `sub-meshpack` CLI: pack, unpack, info, verify, measure.
+//! `sub-meshpack` CLI: pack, unpack, info, verify, measure (`SMP4`).
 
 use std::env;
 use std::fs;
@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_meshpack_core::{
-    compare_quant, decode, encode, pack_glb, parse_glb, read_header, unpack_glb, DecodedMesh,
-    GlbMesh, SceneStats, MAGIC,
+    compare_quant, decode, encode_with_options, index_codec::encode_indices_with_options,
+    pack_glb_with_options, parse_glb, rans, read_header, unpack_glb, DecodedMesh, EncodeOptions,
+    GlbMesh, IndexMode, NormalPrecision, RecoilConfig, SceneStats, MAGIC,
 };
 
 const WARMUP: usize = 5;
@@ -44,11 +45,20 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "sub-meshpack pack <in.glb> <out.smp>
+        "sub-meshpack pack [options] <in.glb> <out.smp>
 sub-meshpack unpack <in.smp> <out.glb>
 sub-meshpack info <in.smp>
-sub-meshpack verify <in.glb>
-sub-meshpack measure <in.glb>..."
+sub-meshpack verify [options] <in.glb>
+sub-meshpack measure [options] <in.glb>...
+
+Options:
+  --pos-bits <12..16>        Position quantization bits (default: 16)
+  --normal-bits <8|10>       Octahedral normal bits (default: 10)
+  --meshlets                 Force meshlet generalized-strip index coding
+  --no-meshlets              Disable meshlet index coding (FIFO/delta only)
+  --global-grid              Enable crack-free scene-wide global-grid quantization
+  --recoil-splits <0|1|4|8|16>  Recoil rANS split count (default: 0 = auto)
+  --no-compress-scene        Store scene JSON and non-image views uncompressed"
     );
 }
 
@@ -57,13 +67,76 @@ fn usage_and_exit() -> ! {
     process::exit(2);
 }
 
-fn cmd_pack(args: &[String]) -> Result<(), String> {
-    if args.len() != 2 {
-        return Err("pack needs <in.glb> <out.smp>".into());
+fn parse_encode_options(args: &[String]) -> Result<(EncodeOptions, Vec<String>), String> {
+    let mut opts = EncodeOptions::default();
+    let mut pos = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pos-bits" => {
+                i += 1;
+                let v: u8 = args
+                    .get(i)
+                    .ok_or("--pos-bits requires a value")?
+                    .parse()
+                    .map_err(|_| "--pos-bits must be an integer in 12..=16")?;
+                if !(12..=16).contains(&v) {
+                    return Err("--pos-bits must be in 12..=16".into());
+                }
+                opts.pos_bits = v;
+            }
+            "--normal-bits" => {
+                i += 1;
+                let v: u8 = args
+                    .get(i)
+                    .ok_or("--normal-bits requires a value")?
+                    .parse()
+                    .map_err(|_| "--normal-bits must be 8 or 10")?;
+                opts.normal_precision = NormalPrecision::from_bits(v)
+                    .map_err(|_| "--normal-bits must be 8 or 10")?;
+            }
+            "--meshlets" => {
+                opts.index_mode = IndexMode::Meshlets;
+            }
+            "--no-meshlets" => {
+                opts.index_mode = IndexMode::FifoOnly;
+            }
+            "--global-grid" => {
+                opts.global_grid = true;
+            }
+            "--recoil-splits" => {
+                i += 1;
+                let v: u8 = args
+                    .get(i)
+                    .ok_or("--recoil-splits requires a value")?
+                    .parse()
+                    .map_err(|_| "--recoil-splits must be 0, 1, 4, 8, or 16")?;
+                if !matches!(v, 0 | 1 | 4 | 8 | 16) {
+                    return Err("--recoil-splits must be 0, 1, 4, 8, or 16".into());
+                }
+                opts.recoil = RecoilConfig::splits(v);
+            }
+            "--no-compress-scene" => {
+                opts.compress_scene_json = false;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option {flag}"));
+            }
+            other => pos.push(other.to_string()),
+        }
+        i += 1;
     }
-    let glb = fs::read(&args[0]).map_err(|e| e.to_string())?;
-    let packed = pack_glb(&glb).map_err(|e| e.to_string())?;
-    fs::write(&args[1], packed).map_err(|e| e.to_string())?;
+    Ok((opts, pos))
+}
+
+fn cmd_pack(args: &[String]) -> Result<(), String> {
+    let (opts, pos) = parse_encode_options(args)?;
+    if pos.len() != 2 {
+        return Err("pack needs [options] <in.glb> <out.smp>".into());
+    }
+    let glb = fs::read(&pos[0]).map_err(|e| e.to_string())?;
+    let packed = pack_glb_with_options(&glb, &opts).map_err(|e| e.to_string())?;
+    fs::write(&pos[1], packed).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -96,7 +169,14 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
     println!("bytes {}", packed.len());
     println!("magic {}", String::from_utf8_lossy(MAGIC));
     println!("version {}", hdr.version);
+    println!("flags 0x{:02x}", hdr.flags);
     println!("has_scene {}", hdr.has_scene());
+    println!("scene_json_compressed {}", hdr.scene_json_compressed());
+    println!("global_grid {}", hdr.global_grid());
+    println!("recoil_splits {}", hdr.recoil_splits());
+    println!("pos_bits {}", hdr.pos_bits);
+    println!("normal_bits {}", hdr.normal_bits);
+    println!("header_crc32 0x{:08x}", hdr.header_crc32);
     println!("mesh_packed_bytes {}", hdr.mesh_len);
     println!("scene_packed_bytes {}", hdr.scene_len);
     println!("prims {}", decoded.prims.len());
@@ -107,11 +187,12 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err("verify needs <in.glb>".into());
+    let (opts, pos) = parse_encode_options(args)?;
+    if pos.len() != 1 {
+        return Err("verify needs [options] <in.glb>".into());
     }
-    let report = roundtrip(&args[0])?;
-    print_roundtrip(&args[0], &report);
+    let report = roundtrip(&pos[0], &opts)?;
+    print_roundtrip(&pos[0], &report);
     if !report.counts_ok
         || !report.indices_ok
         || !report.int_attrs_ok
@@ -126,11 +207,12 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_measure(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("measure needs at least one GLB path".into());
+    let (opts, pos) = parse_encode_options(args)?;
+    if pos.is_empty() {
+        return Err("measure needs [options] <in.glb>...".into());
     }
-    for path in args {
-        measure_one(path)?;
+    for path in &pos {
+        measure_one(path, &opts)?;
     }
     Ok(())
 }
@@ -140,6 +222,9 @@ struct Roundtrip {
     packed_bytes: usize,
     mesh_packed_bytes: u64,
     scene_packed_bytes: u64,
+    pos_bits: u8,
+    normal_bits: u8,
+    global_grid: bool,
     glb_bytes: usize,
     counts_ok: bool,
     indices_ok: bool,
@@ -152,10 +237,10 @@ struct Roundtrip {
     scene_stats: SceneStats,
 }
 
-fn roundtrip(path: &str) -> Result<Roundtrip, String> {
+fn roundtrip(path: &str, opts: &EncodeOptions) -> Result<Roundtrip, String> {
     let glb = fs::read(path).map_err(|e| e.to_string())?;
     let mesh = parse_glb(&glb).map_err(|e| e.to_string())?;
-    let packed = encode(&mesh).map_err(|e| e.to_string())?;
+    let packed = encode_with_options(&mesh, opts).map_err(|e| e.to_string())?;
     let hdr = read_header(&packed).map_err(|e| e.to_string())?;
     let decoded = decode(&packed).map_err(|e| e.to_string())?;
     let err = compare_quant(&mesh, &decoded).map_err(|e| e.to_string())?;
@@ -175,6 +260,9 @@ fn roundtrip(path: &str) -> Result<Roundtrip, String> {
         packed_bytes: packed.len(),
         mesh_packed_bytes: hdr.mesh_len,
         scene_packed_bytes: hdr.scene_len,
+        pos_bits: hdr.pos_bits,
+        normal_bits: hdr.normal_bits,
+        global_grid: hdr.global_grid(),
         glb_bytes: rebuilt.len(),
         counts_ok: err.counts_ok && rebuilt_err.counts_ok,
         indices_ok: err.indices_ok && rebuilt_err.indices_ok,
@@ -197,11 +285,14 @@ fn as_decoded(mesh: &GlbMesh) -> DecodedMesh {
 
 fn print_roundtrip(path: &str, report: &Roundtrip) {
     println!(
-        "verify path {path} raw_bytes {} packed_bytes {} mesh_packed_bytes {} scene_packed_bytes {} glb_bytes {} counts_ok {} indices_ok {} int_attrs_ok {} scene_ok {} glb_ok {} max_pos_m {:.9} max_normal_deg {:.6} max_attr_abs {:.9} nodes {} materials {} images {} skins {} animations {}",
+        "verify path {path} raw_bytes {} packed_bytes {} mesh_packed_bytes {} scene_packed_bytes {} pos_bits {} normal_bits {} global_grid {} glb_bytes {} counts_ok {} indices_ok {} int_attrs_ok {} scene_ok {} glb_ok {} max_pos_m {:.9} max_normal_deg {:.6} max_attr_abs {:.9} nodes {} materials {} images {} skins {} animations {}",
         report.raw_bytes,
         report.packed_bytes,
         report.mesh_packed_bytes,
         report.scene_packed_bytes,
+        report.pos_bits,
+        report.normal_bits,
+        report.global_grid,
         report.glb_bytes,
         report.counts_ok,
         report.indices_ok,
@@ -235,14 +326,36 @@ fn extract_mesh_bytes(mesh: &GlbMesh) -> Vec<u8> {
     out
 }
 
-fn measure_one(path: &str) -> Result<(), String> {
+fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
     let glb = fs::read(path).map_err(|e| e.to_string())?;
     let mesh = parse_glb(&glb).map_err(|e| e.to_string())?;
     let extracted = extract_mesh_bytes(&mesh);
-    let packed = encode(&mesh).map_err(|e| e.to_string())?;
+    let packed = encode_with_options(&mesh, opts).map_err(|e| e.to_string())?;
     let hdr = read_header(&packed).map_err(|e| e.to_string())?;
     let decoded = decode(&packed).map_err(|e| e.to_string())?;
     let err = compare_quant(&mesh, &decoded).map_err(|e| e.to_string())?;
+
+    let mut total_tris = 0u64;
+    let mut total_idx_packed = 0usize;
+    let mut meshlet_prims = 0usize;
+    for prim in &mesh.prims {
+        if prim.mode == 4 && prim.index_count > 0 {
+            total_tris += (prim.index_count / 3) as u64;
+            if let Ok((tag, payload, _)) = encode_indices_with_options(
+                &prim.indices,
+                prim.index_comp_type,
+                prim.mode,
+                opts.index_mode,
+                opts.recoil,
+            ) {
+                total_idx_packed += payload.len();
+                if tag == sub_meshpack_core::index_codec::IDX_MESHLET_STRIP {
+                    meshlet_prims += 1;
+                }
+            }
+        }
+    }
+
     let decode_mesh_ms = median_ms(|| {
         let d = decode(&packed).expect("decode");
         black_box(d.prims.len());
@@ -261,6 +374,10 @@ fn measure_one(path: &str) -> Result<(), String> {
     let total_packed_bytes = packed.len();
 
     println!("=== measure {path} ===");
+    println!(
+        "profile pos_bits={} normal_bits={} index_mode={:?} global_grid={} recoil_splits={}",
+        hdr.pos_bits, hdr.normal_bits, opts.index_mode, hdr.global_grid(), opts.recoil.num_splits
+    );
     println!("raw_bytes {}", glb.len());
     println!("mesh_bytes {}", mesh.mesh_bytes);
     println!("extracted_mesh_bytes {}", extracted.len());
@@ -269,9 +386,42 @@ fn measure_one(path: &str) -> Result<(), String> {
     println!("mesh_packed_bytes {mesh_packed_bytes}");
     println!("scene_packed_bytes {}", hdr.scene_len);
     println!("total_packed_bytes {total_packed_bytes}");
+    println!(
+        "ratio_raw_to_total {:.2}x",
+        glb.len() as f64 / total_packed_bytes.max(1) as f64
+    );
+    if total_tris > 0 {
+        println!("triangles {total_tris}");
+        println!("index_packed_bytes {total_idx_packed}");
+        println!(
+            "index_bytes_per_tri {:.4}",
+            total_idx_packed as f64 / total_tris as f64
+        );
+        println!("meshlet_prims {meshlet_prims}/{}", mesh.prims.len());
+    }
     println!("decode_mesh_ms {decode_mesh_ms:.4}");
     println!("unpack_glb_ms {unpack_glb_ms:.4}");
     println!("raw_read_median_ms {raw_read_ms:.4}");
+
+    // Report Recoil 1-split vs 16-split decode scaling on extracted stream when >= 64 KiB.
+    if extracted.len() >= 65536 {
+        let recoil_buf = rans::encode_rans_recoil(&extracted, RecoilConfig::splits(16));
+        let recoil_1_ms = median_ms(|| {
+            let d = rans::decode_rans_recoil_with_splits(&recoil_buf, extracted.len(), 1)
+                .expect("recoil 1");
+            black_box(d.len());
+        });
+        let recoil_16_ms = median_ms(|| {
+            let d = rans::decode_rans_recoil_with_splits(&recoil_buf, extracted.len(), 16)
+                .expect("recoil 16");
+            black_box(d.len());
+        });
+        println!("recoil_stream_bytes {}", recoil_buf.len());
+        println!("recoil_1split_ms {recoil_1_ms:.4}");
+        println!("recoil_16split_ms {recoil_16_ms:.4}");
+        println!("recoil_speedup {:.2}x", recoil_1_ms / recoil_16_ms.max(1e-9));
+    }
+
     println!("counts_ok {}", err.counts_ok);
     println!("indices_ok {}", err.indices_ok);
     println!("int_attrs_ok {}", err.int_attrs_ok);
@@ -296,6 +446,10 @@ fn measure_one(path: &str) -> Result<(), String> {
             println!("zstd19_mesh_decode_median_ms {:.4}", z.decode_median_ms);
             println!("zstd19_mesh_decode_timer {}", z.timer);
             println!("beats_zstd19_mesh_size {}", mesh_packed_bytes < z.bytes);
+            println!(
+                "ratio_zstd19_mesh_to_smp_mesh {:.2}x",
+                z.bytes as f64 / mesh_packed_bytes.max(1) as f64
+            );
             println!(
                 "faster_than_zstd19_mesh_decode {}",
                 decode_mesh_ms < z.decode_median_ms
@@ -521,6 +675,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_cli_options() {
+        let args: Vec<String> = [
+            "--pos-bits",
+            "14",
+            "--normal-bits",
+            "8",
+            "--meshlets",
+            "--global-grid",
+            "--recoil-splits",
+            "8",
+            "in.glb",
+            "out.smp",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (opts, pos) = parse_encode_options(&args).unwrap();
+        assert_eq!(opts.pos_bits, 14);
+        assert_eq!(opts.normal_precision, NormalPrecision::Bits8);
+        assert_eq!(opts.index_mode, IndexMode::Meshlets);
+        assert!(opts.global_grid);
+        assert_eq!(opts.recoil, RecoilConfig::splits(8));
+        assert_eq!(pos, vec!["in.glb", "out.smp"]);
+    }
+
+    #[test]
     fn extract_mesh_bytes_concatenates_attrs_and_indices() {
         let mesh = GlbMesh {
             file_bytes: 100,
@@ -577,11 +757,11 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_and_zstd_baseline_work_on_scene_glb() {
+    fn roundtrip_and_profile_work_on_scene_glb() {
         let glb = make_scene_triangle_glb();
         let tmp = TempFileGuard(unique_temp_path("tri", "glb"));
         fs::write(&tmp.0, &glb).unwrap();
-        let report = roundtrip(tmp.0.to_str().unwrap()).unwrap();
+        let report = roundtrip(tmp.0.to_str().unwrap(), &EncodeOptions::default()).unwrap();
         assert!(report.counts_ok);
         assert!(report.indices_ok);
         assert!(report.int_attrs_ok);
@@ -594,6 +774,20 @@ mod tests {
         assert_eq!(report.scene_stats.image_count, 1);
         assert!(report.mesh_packed_bytes > 0);
         assert!(report.scene_packed_bytes > 0);
+
+        let web_opts = EncodeOptions {
+            pos_bits: 14,
+            normal_precision: NormalPrecision::Bits8,
+            index_mode: IndexMode::Meshlets,
+            global_grid: true,
+            ..EncodeOptions::default()
+        };
+        let web_report = roundtrip(tmp.0.to_str().unwrap(), &web_opts).unwrap();
+        assert!(web_report.counts_ok && web_report.indices_ok && web_report.int_attrs_ok);
+        assert!(web_report.scene_ok && web_report.glb_ok);
+        assert_eq!(web_report.pos_bits, 14);
+        assert_eq!(web_report.normal_bits, 8);
+        assert!(web_report.global_grid);
 
         if which_zstd().is_some() {
             let mesh = parse_glb(&glb).unwrap();

@@ -6,7 +6,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-use sub_meshpack_core::{pack_glb, unpack_glb};
+use sub_meshpack_core::{
+    pack_glb, pack_glb_with_options, unpack_glb, EncodeOptions, IndexMode, NormalPrecision,
+};
 
 pub const SUB_MESHPACK_OK: i32 = 0;
 pub const SUB_MESHPACK_ERR_NULL: i32 = -1;
@@ -203,6 +205,73 @@ pub unsafe extern "C" fn sub_meshpack_pack(
     out_len: *mut usize,
 ) -> i32 {
     run_codec(glb, glb_len, out, out_len, pack_glb)
+}
+
+/// # Safety
+/// `glb` must be readable for `glb_len` bytes. `out` and `out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn sub_meshpack_pack_profile(
+    glb: *const u8,
+    glb_len: usize,
+    pos_bits: u8,
+    normal_bits: u8,
+    meshlets: u8,
+    global_grid: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_error();
+        if out.is_null() || out_len.is_null() {
+            set_error(SUB_MESHPACK_ERR_NULL, "null output pointer");
+            return SUB_MESHPACK_ERR_NULL;
+        }
+        let pb = if pos_bits == 0 { 16 } else { pos_bits };
+        if !(12..=16).contains(&pb) {
+            set_error(SUB_MESHPACK_ERR_ARG, "pos_bits must be 12..=16 or 0");
+            return SUB_MESHPACK_ERR_ARG;
+        }
+        let nb = if normal_bits == 0 { 10 } else { normal_bits };
+        let normal_precision = match NormalPrecision::from_bits(nb) {
+            Ok(p) => p,
+            Err(_) => {
+                set_error(SUB_MESHPACK_ERR_ARG, "normal_bits must be 8, 10, or 0");
+                return SUB_MESHPACK_ERR_ARG;
+            }
+        };
+        let owned = match unsafe { copy_in(glb, glb_len) } {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                set_error(code, msg);
+                return code;
+            }
+        };
+        let opts = EncodeOptions {
+            pos_bits: pb,
+            normal_precision,
+            index_mode: if meshlets != 0 {
+                IndexMode::Meshlets
+            } else {
+                IndexMode::Auto
+            },
+            global_grid: global_grid != 0,
+            ..EncodeOptions::default()
+        };
+        match pack_glb_with_options(&owned, &opts) {
+            Ok(bytes) => leak_buf(bytes, out, out_len),
+            Err(msg) => {
+                set_error(SUB_MESHPACK_ERR_CODEC, msg);
+                SUB_MESHPACK_ERR_CODEC
+            }
+        }
+    }));
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_MESHPACK_ERR_PANIC
+        }
+    }
 }
 
 /// # Safety
