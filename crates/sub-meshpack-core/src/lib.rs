@@ -7,7 +7,8 @@
 //! (`oct10`) octahedral unit normals, and lossless integer attributes.
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;

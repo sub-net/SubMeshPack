@@ -20,34 +20,49 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          cargo check --locked -p sub-meshpack-core
+          cargo check --locked -p sub-meshpack-core --no-default-features
           cargo check --locked -p sub-meshpack-core --features parallel
+          cargo check --locked -p sub-meshpack-core --features simd
+          cargo check --locked -p sub-meshpack-core --features simd,parallel
+          cargo check --locked -p sub-meshpack-cli --no-default-features
           cargo check --locked -p sub-meshpack-cli
           cargo check --locked -p sub-meshpack-ffi
+          cargo check --locked -p sub-meshpack-ffi --features simd
           cargo check --locked -p sub-meshpack-wasm
+          cargo check --locked -p sub-meshpack-wasm --features simd
           if rustup target list --installed 2>/dev/null | grep -Fx wasm32-unknown-unknown >/dev/null; then
-            cargo check --locked -p sub-meshpack-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-meshpack-core --no-default-features --target wasm32-unknown-unknown
             cargo check --locked -p sub-meshpack-wasm --target wasm32-unknown-unknown
+            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-meshpack-core --features simd --target wasm32-unknown-unknown
+            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-meshpack-wasm --features simd --target wasm32-unknown-unknown
           fi
       - name: cargo clippy --locked --workspace --all-targets
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p sub-meshpack-core --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p sub-meshpack-core --features parallel --all-targets -- -D warnings
+          cargo clippy --locked -p sub-meshpack-core --features simd --all-targets -- -D warnings
+          cargo clippy --locked -p sub-meshpack-core --features simd,parallel --all-targets -- -D warnings
       - name: cargo test --locked --workspace
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p sub-meshpack-core --no-default-features --no-fail-fast
           cargo test --locked -p sub-meshpack-core --features parallel --no-fail-fast
+          cargo test --locked -p sub-meshpack-core --features simd --no-fail-fast
+          cargo test --locked -p sub-meshpack-core --features simd,parallel --no-fail-fast
       - name: CLI, C99, and Debian packaging smoke
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo build --locked -p sub-meshpack-cli --bin sub-meshpack
-          cargo build --locked -p sub-meshpack-ffi
+          cargo build --locked -p sub-meshpack-ffi --features simd
           ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
           target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          test "$("${target_dir}/debug/sub-meshpack" --version)" = "sub-meshpack ${ver}"
           work="${RUNNER_TEMP:-/tmp}/submeshpack-ci"
           rm -rf "${work}"
           mkdir -p "${work}/lib"

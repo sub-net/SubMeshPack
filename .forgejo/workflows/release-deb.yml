@@ -54,6 +54,7 @@ jobs:
             echo "error: tag ${ver} does not match workspace ${ws} or header ${hdr}" >&2
             exit 1
           fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "version=${ver}" >> "${GITHUB_OUTPUT}"
           echo "arch=$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)" >> "${GITHUB_OUTPUT}"
           echo "multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)" >> "${GITHUB_OUTPUT}"
@@ -64,7 +65,7 @@ jobs:
           export CARGO_TARGET_DIR="${RUNNER_TEMP}/submeshpack-release-target"
           mkdir -p "${CARGO_TARGET_DIR}"
           cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack
-          cargo build --locked --release -p sub-meshpack-ffi
+          cargo build --locked --release -p sub-meshpack-ffi --features simd
           echo "RELEASE_BIN_DIR=${CARGO_TARGET_DIR}/release" >> "${GITHUB_ENV}"
       - name: Build Debian packages
         env:
@@ -91,3 +92,90 @@ jobs:
             dpkg-deb -c "${dist}/${f}"
           done
           (cd "${dist}" && sha256sum -c SHA256SUMS)
+          echo "DIST_DIR=${dist}" >> "${GITHUB_ENV}"
+      - name: Publish Forgejo Release
+        env:
+          TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TOKEN}" ]]; then
+            echo "error: github.token is empty" >&2
+            exit 1
+          fi
+          api="${GITHUB_API_URL:-${GITHUB_SERVER_URL}/api/v1}/repos/${GITHUB_REPOSITORY}"
+          hdr=(-H "Authorization: token ${TOKEN}")
+
+          get_release_id() {
+            local body status
+            body="$(mktemp)"
+            status="$(curl -sS "${hdr[@]}" -o "${body}" -w '%{http_code}' "${api}/releases/tags/${TAG}")"
+            if [[ "${status}" == "200" ]]; then
+              python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "${body}"
+              rm -f "${body}"
+              return 0
+            fi
+            rm -f "${body}"
+            return 1
+          }
+
+          rid=""
+          if ! rid="$(get_release_id)"; then
+            payload="$(python3 -c 'import json,sys; tag=sys.argv[1]; arch=sys.argv[2]; print(json.dumps({"tag_name": tag, "name": f"SubMeshPack {tag}", "body": f"SubMeshPack {tag} Debian packages ({arch}) and SHA256SUMS.", "draft": False, "prerelease": False}))' "${TAG}" "${ARCH}")"
+            resp="$(mktemp)"
+            status="$(curl -sS "${hdr[@]}" -X POST -H 'Content-Type: application/json' -o "${resp}" -w '%{http_code}' -d "${payload}" "${api}/releases")"
+            if [[ "${status}" == "201" || "${status}" == "200" ]]; then
+              rid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "${resp}")"
+            else
+              cat "${resp}" >&2
+              rm -f "${resp}"
+              rid="$(get_release_id)" || { echo "error: failed to create or fetch release for ${TAG} (HTTP ${status})" >&2; exit 1; }
+            fi
+            rm -f "${resp}"
+          fi
+          echo "Using release id ${rid} for tag ${TAG}"
+
+          assets_json="$(mktemp)"
+          curl -fsS "${hdr[@]}" "${api}/releases/${rid}/assets" > "${assets_json}"
+
+          files=(
+            "sub-meshpack_${VERSION}-1_${ARCH}.deb"
+            "libsubmeshpack0_${VERSION}-1_${ARCH}.deb"
+            "libsubmeshpack-dev_${VERSION}-1_${ARCH}.deb"
+            "SHA256SUMS"
+          )
+
+          for name in "${files[@]}"; do
+            existing_ids="$(python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); target=sys.argv[2]; print("\n".join(str(a["id"]) for a in data if a.get("name")==target))' "${assets_json}" "${name}")"
+            if [[ -n "${existing_ids}" ]]; then
+              while IFS= read -r aid; do
+                [[ -n "${aid}" ]] || continue
+                curl -fsS "${hdr[@]}" -X DELETE "${api}/releases/${rid}/assets/${aid}" >/dev/null
+              done <<< "${existing_ids}"
+            fi
+            curl -fsS "${hdr[@]}" -X POST \
+              -F "attachment=@${DIST_DIR}/${name};filename=${name}" \
+              "${api}/releases/${rid}/assets?name=${name}" >/dev/null
+          done
+          rm -f "${assets_json}"
+
+          verify_json="$(mktemp)"
+          curl -fsS "${hdr[@]}" "${api}/releases/${rid}/assets" > "${verify_json}"
+          python3 - "${verify_json}" "${files[@]}" <<'PY'
+          import json, sys
+          assets = {a["name"]: a for a in json.load(open(sys.argv[1]))}
+          for name in sys.argv[2:]:
+              if name not in assets:
+                  sys.exit(f"missing uploaded asset: {name}")
+              if int(assets[name].get("size", 0)) <= 0:
+                  sys.exit(f"empty uploaded asset: {name}")
+              print(f"verified asset: {name} ({assets[name]['size']} bytes)")
+          PY
+          rm -f "${verify_json}"
+      - name: Clean up temporary directories
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/submeshpack-dist" "${RUNNER_TEMP}/submeshpack-release-target"

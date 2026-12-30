@@ -13,5 +13,9 @@ readme = "../../README.md"
 name = "sub-meshpack"
 path = "src/main.rs"
 
+[features]
+default = ["simd"]
+simd = ["sub-meshpack-core/simd"]
+
 [dependencies]
 sub-meshpack-core = { path = "../sub-meshpack-core", features = ["parallel"] }

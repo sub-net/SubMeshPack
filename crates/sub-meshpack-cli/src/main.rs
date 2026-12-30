@@ -31,6 +31,10 @@ fn main() {
         "info" => cmd_info(&rest),
         "verify" => cmd_verify(&rest),
         "measure" => cmd_measure(&rest),
+        "-V" | "--version" | "version" => {
+            println!("sub-meshpack {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

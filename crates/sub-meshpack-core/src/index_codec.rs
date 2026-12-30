@@ -7,6 +7,7 @@ use crate::int_codec::{
     zigzag_i32, MAX_ELEMS,
 };
 use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -176,16 +177,14 @@ fn parse_raw_indices(raw: &[u8], comp_type: u32) -> Result<Vec<u32>, &'static st
     let mut out = Vec::with_capacity(count);
     match comp_type {
         COMP_U8 => out.extend(raw.iter().map(|&b| u32::from(b))),
-        COMP_U16 => {
-            for c in raw.chunks_exact(2) {
-                out.push(u32::from(u16::from_le_bytes([c[0], c[1]])));
-            }
-        }
-        COMP_U32 => {
-            for c in raw.chunks_exact(4) {
-                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-            }
-        }
+        COMP_U16 => out.extend(
+            raw.chunks_exact(2)
+                .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))),
+        ),
+        COMP_U32 => out.extend(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        ),
         _ => return Err("idx comp_type"),
     }
     Ok(out)
@@ -259,12 +258,91 @@ fn read_rans_or_raw<'a>(
 // IDX_FIFO_HWM (exact-order 16-entry edge/vertex FIFO + high-watermark)
 // ---------------------------------------------------------------------------
 
-#[inline]
+/// Precomputed `(edge_slot, rot, v2_kind)` table for `IDX_FIFO_HWM` hit commands `0..192`,
+/// eliminating per-triangle `t / 3` and `t % 3` division/modulo during decode.
+const FIFO_CMD_LUT: [(u8, u8, u8); 192] = {
+    let mut lut = [(0u8, 0u8, 0u8); 192];
+    let mut cmd = 0usize;
+    while cmd < 192 {
+        let v2_kind = (cmd & 3) as u8;
+        let t = cmd >> 2;
+        let rot = (t % 3) as u8;
+        let e = (t / 3) as u8;
+        lut[cmd] = (e, rot, v2_kind);
+        cmd += 1;
+    }
+    lut
+};
+
+#[inline(always)]
+fn pack_edge_u64(u: u32, v: u32) -> u64 {
+    ((u as u64) << 32) | (v as u64)
+}
+
+#[inline(always)]
 fn find_in_vert_fifo(vert_fifo: &[u32; 16], vhead: usize, x: u32) -> Option<u8> {
-    let filled = vhead.min(16);
-    for s in 0..filled {
-        if vert_fifo[(vhead - 1 - s) & 15] == x {
-            return Some(s as u8);
+    if vhead >= 16 {
+        let top = vhead & 15;
+        for (s, &v) in vert_fifo[..top].iter().rev().enumerate() {
+            if v == x {
+                return Some(s as u8);
+            }
+        }
+        for (s, &v) in vert_fifo[top..].iter().rev().enumerate() {
+            if v == x {
+                return Some((top + s) as u8);
+            }
+        }
+    } else {
+        for (s, &v) in vert_fifo[..vhead].iter().rev().enumerate() {
+            if v == x {
+                return Some(s as u8);
+            }
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn find_in_edge_fifo(
+    edge_fifo: &[u64; 16],
+    ehead: usize,
+    e_ba: u64,
+    e_cb: u64,
+    e_ac: u64,
+) -> Option<(usize, u8)> {
+    #[inline(always)]
+    fn match_rot(edge: u64, e_ba: u64, e_cb: u64, e_ac: u64) -> Option<u8> {
+        if (edge == e_ba) | (edge == e_cb) | (edge == e_ac) {
+            Some(if edge == e_ba {
+                0
+            } else if edge == e_cb {
+                1
+            } else {
+                2
+            })
+        } else {
+            None
+        }
+    }
+
+    if ehead >= 16 {
+        let top = ehead & 15;
+        for (e, &edge) in edge_fifo[..top].iter().rev().enumerate() {
+            if let Some(rot) = match_rot(edge, e_ba, e_cb, e_ac) {
+                return Some((e, rot));
+            }
+        }
+        for (e, &edge) in edge_fifo[top..].iter().rev().enumerate() {
+            if let Some(rot) = match_rot(edge, e_ba, e_cb, e_ac) {
+                return Some((top + e, rot));
+            }
+        }
+    } else {
+        for (e, &edge) in edge_fifo[..ehead].iter().rev().enumerate() {
+            if let Some(rot) = match_rot(edge, e_ba, e_cb, e_ac) {
+                return Some((e, rot));
+            }
         }
     }
     None
@@ -272,7 +350,7 @@ fn find_in_vert_fifo(vert_fifo: &[u32; 16], vhead: usize, x: u32) -> Option<u8> 
 
 fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     let ntris = indices.len() / 3;
-    let mut edge_fifo = [(0u32, 0u32); 16];
+    let mut edge_fifo = [0u64; 16];
     let mut ehead = 0usize;
     let mut vert_fifo = [0u32; 16];
     let mut vhead = 0usize;
@@ -296,26 +374,16 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
 
     for tri in indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
+        let e_ba = pack_edge_u64(b, a);
+        let e_cb = pack_edge_u64(c, b);
+        let e_ac = pack_edge_u64(a, c);
 
-        let efilled = ehead.min(16);
-        let mut hit = None;
-        for e in 0..efilled {
-            let edge = edge_fifo[(ehead - 1 - e) & 15];
-            if edge == (b, a) {
-                hit = Some((e, 0usize, a, b, c));
-                break;
-            }
-            if edge == (c, b) {
-                hit = Some((e, 1usize, b, c, a));
-                break;
-            }
-            if edge == (a, c) {
-                hit = Some((e, 2usize, c, a, b));
-                break;
-            }
-        }
-
-        if let Some((e, rot, v0, v1, v2)) = hit {
+        if let Some((e, rot)) = find_in_edge_fifo(&edge_fifo, ehead, e_ba, e_cb, e_ac) {
+            let (v0, v1, v2) = match rot {
+                0 => (a, b, c),
+                1 => (b, c, a),
+                _ => (c, a, b),
+            };
             let v2_kind = if v2 == next_v {
                 0usize
             } else if let Some(slot) = find_in_vert_fifo(&vert_fifo, vhead, v2) {
@@ -332,15 +400,14 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
                     3usize
                 }
             };
-            cmds.push(((e * 3 + rot) * 4 + v2_kind) as u8);
+            cmds.push(((e * 3 + usize::from(rot)) * 4 + v2_kind) as u8);
             next_v = next_v.max(v2.wrapping_add(1));
             last_v = v2;
             vert_fifo[vhead & 15] = v2;
             vhead += 1;
-            edge_fifo[ehead & 15] = (v1, v2);
-            ehead += 1;
-            edge_fifo[ehead & 15] = (v2, v0);
-            ehead += 1;
+            edge_fifo[ehead & 15] = pack_edge_u64(v1, v2);
+            edge_fifo[(ehead + 1) & 15] = pack_edge_u64(v2, v0);
+            ehead += 2;
         } else {
             let mut ks = [0u8; 3];
             for (slot_k, &x) in ks.iter_mut().zip([a, b, c].iter()) {
@@ -366,12 +433,10 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
                 vert_fifo[vhead & 15] = x;
                 vhead += 1;
             }
-            edge_fifo[ehead & 15] = (a, b);
-            ehead += 1;
-            edge_fifo[ehead & 15] = (b, c);
-            ehead += 1;
-            edge_fifo[ehead & 15] = (c, a);
-            ehead += 1;
+            edge_fifo[ehead & 15] = pack_edge_u64(a, b);
+            edge_fifo[(ehead + 1) & 15] = pack_edge_u64(b, c);
+            edge_fifo[(ehead + 2) & 15] = pack_edge_u64(c, a);
+            ehead += 3;
             cmds.push(192 + (ks[0] << 4) + (ks[1] << 2) + ks[2]);
         }
     }
@@ -408,6 +473,9 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
     count: usize,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let miss_count = miss_u32s.len();
+    // Caller guarantees `aux_packed.len() == aux_count.div_ceil(2)`, so clamping
+    // lets LLVM elide bounds checks on `aux_packed[idx >> 1]` while preserving `aux_count`.
+    let aux_count = aux_count.min(aux_packed.len().saturating_mul(2));
     let mut edge_fifo = [(0u32, 0u32); 16];
     let mut ehead = 0usize;
     let mut vert_fifo = [0u32; 16];
@@ -425,55 +493,51 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
     };
     let mut idx_iter = indices.chunks_exact_mut(3);
 
-    let read_aux = |aux_idx: &mut usize| -> Result<usize, &'static str> {
-        let idx = *aux_idx;
-        if idx >= aux_count {
-            return Err("idx aux eof");
-        }
-        *aux_idx = idx + 1;
-        let b = aux_packed[idx >> 1];
-        let nib = if (idx & 1) == 0 { b & 0x0F } else { b >> 4 };
-        Ok(usize::from(nib))
-    };
-
     for (&cmd, rdst) in cmds.iter().zip(raw.chunks_exact_mut(F::TRI_BYTES)) {
         let (a, b, c) = if cmd < 192 {
-            let v2_kind = cmd & 3;
-            let t = cmd >> 2;
-            let rot = t % 3;
-            let e = usize::from(t / 3);
-            if e >= ehead.min(16) {
+            let (e_u8, rot, v2_kind) = FIFO_CMD_LUT[usize::from(cmd)];
+            let e = usize::from(e_u8);
+            // `e < 16`, so `e >= ehead` is exact for `e >= ehead.min(16)`.
+            if e >= ehead {
                 return Err("idx edge fifo");
             }
-            let (v1, v0) = edge_fifo[(ehead - 1 - e) & 15];
+            let (v1, v0) = edge_fifo[ehead.wrapping_sub(1).wrapping_sub(e) & 15];
             let v2 = match v2_kind {
                 0 => next_v,
                 1 => {
-                    let s = read_aux(&mut aux_idx)?;
-                    if s >= vhead.min(16) {
+                    if aux_idx >= aux_count {
+                        return Err("idx aux eof");
+                    }
+                    let b = aux_packed[aux_idx >> 1];
+                    let s = usize::from((b >> ((aux_idx & 1) << 2)) & 0x0F);
+                    aux_idx += 1;
+                    // `s < 16`, so `s >= vhead` is exact for `s >= vhead.min(16)`.
+                    if s >= vhead {
                         return Err("idx vert fifo");
                     }
-                    vert_fifo[(vhead - 1 - s) & 15]
-                }
-                2 => {
-                    let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
-                    miss_idx += 1;
-                    v0.wrapping_add(unzigzag_u32(zz) as u32)
+                    vert_fifo[vhead.wrapping_sub(1).wrapping_sub(s) & 15]
                 }
                 _ => {
-                    let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
+                    if miss_idx >= miss_count {
+                        return Err("idx miss eof");
+                    }
+                    let zz = miss_u32s[miss_idx];
                     miss_idx += 1;
-                    v1.wrapping_add(unzigzag_u32(zz) as u32)
+                    let base = if v2_kind == 2 { v0 } else { v1 };
+                    base.wrapping_add(unzigzag_u32(zz) as u32)
                 }
             };
+            // `v0` and `v1` were already range-checked when pushed to `edge_fifo`.
+            if v2 > max_val {
+                return Err("idx range");
+            }
             next_v = next_v.max(v2.wrapping_add(1));
             last_v = v2;
             vert_fifo[vhead & 15] = v2;
             vhead += 1;
             edge_fifo[ehead & 15] = (v1, v2);
-            ehead += 1;
-            edge_fifo[ehead & 15] = (v2, v0);
-            ehead += 1;
+            edge_fifo[(ehead + 1) & 15] = (v2, v0);
+            ehead += 2;
             match rot {
                 0 => (v0, v1, v2),
                 1 => (v2, v0, v1),
@@ -481,27 +545,31 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
             }
         } else {
             let bits = cmd - 192;
-            let ks = [(bits >> 4) & 3, (bits >> 2) & 3, bits & 3];
+            let ks = [bits >> 4, (bits >> 2) & 3, bits & 3];
             let mut tri = [0u32; 3];
             for (dst, k) in tri.iter_mut().zip(ks) {
                 let x = match k {
                     0 => next_v,
                     1 => {
-                        let s = read_aux(&mut aux_idx)?;
-                        if s >= vhead.min(16) {
+                        if aux_idx >= aux_count {
+                            return Err("idx aux eof");
+                        }
+                        let b = aux_packed[aux_idx >> 1];
+                        let s = usize::from((b >> ((aux_idx & 1) << 2)) & 0x0F);
+                        aux_idx += 1;
+                        if s >= vhead {
                             return Err("idx vert fifo");
                         }
-                        vert_fifo[(vhead - 1 - s) & 15]
-                    }
-                    2 => {
-                        let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
-                        miss_idx += 1;
-                        next_v.wrapping_add(unzigzag_u32(zz) as u32)
+                        vert_fifo[vhead.wrapping_sub(1).wrapping_sub(s) & 15]
                     }
                     _ => {
-                        let zz = *miss_u32s.get(miss_idx).ok_or("idx miss eof")?;
+                        if miss_idx >= miss_count {
+                            return Err("idx miss eof");
+                        }
+                        let zz = miss_u32s[miss_idx];
                         miss_idx += 1;
-                        last_v.wrapping_add(unzigzag_u32(zz) as u32)
+                        let base = if k == 2 { next_v } else { last_v };
+                        base.wrapping_add(unzigzag_u32(zz) as u32)
                     }
                 };
                 *dst = x;
@@ -511,18 +579,16 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
                 vhead += 1;
             }
             let [a, b, c] = tri;
+            if a.max(b).max(c) > max_val {
+                return Err("idx range");
+            }
             edge_fifo[ehead & 15] = (a, b);
-            ehead += 1;
-            edge_fifo[ehead & 15] = (b, c);
-            ehead += 1;
-            edge_fifo[ehead & 15] = (c, a);
-            ehead += 1;
+            edge_fifo[(ehead + 1) & 15] = (b, c);
+            edge_fifo[(ehead + 2) & 15] = (c, a);
+            ehead += 3;
             (a, b, c)
         };
 
-        if a.max(b).max(c) > max_val {
-            return Err("idx range");
-        }
         F::write_tri(rdst, a, b, c);
         if NEED_U32 {
             if let Some(idst) = idx_iter.next() {
@@ -630,15 +696,17 @@ fn decode_delta_loop<F: RawIndexFmt, const NEED_U32: bool>(
 ) -> Result<Vec<u8>, &'static str> {
     let mut raw = vec![0u8; deltas.len() * F::ELEM_SIZE];
     let mut prev = 0u32;
+    let mut max_seen = 0u32;
     for (slot, rdst) in deltas.iter_mut().zip(raw.chunks_exact_mut(F::ELEM_SIZE)) {
         prev = prev.wrapping_add(unzigzag_u32(*slot) as u32);
-        if prev > max_val {
-            return Err("idx range");
-        }
+        max_seen = max_seen.max(prev);
         if NEED_U32 {
             *slot = prev;
         }
         F::write_one(rdst, prev);
+    }
+    if max_seen > max_val {
+        return Err("idx range");
     }
     Ok(raw)
 }
@@ -1594,14 +1662,13 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
     } else {
         Vec::new()
     };
-    let mut raw_tris = raw.chunks_exact_mut(F::TRI_BYTES);
-    let mut idx_tris = indices.chunks_exact_mut(3);
 
     let mut local_verts = [0u32; MAX_MESHLET_VERTS];
     let mut prev_base = 0u32;
     let mut gap_idx = 0usize;
     let mut cmd_idx = 0usize;
     let mut delta_idx = 0usize;
+    let max_val_u64 = u64::from(max_val);
 
     for m in 0..num_meshlets {
         let vc_u8 = vcounts[m];
@@ -1609,22 +1676,23 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
         let tc = usize::from(tcounts[m]);
 
         let base = prev_base.wrapping_add(unzigzag_u32(bases[m]) as u32);
-        if base > max_val {
-            return Err("idx range");
-        }
         prev_base = base;
-        let mut g = base;
-        local_verts[0] = g;
-        for dst in &mut local_verts[1..vc] {
-            g = g
-                .checked_add(1)
-                .and_then(|v| v.checked_add(gaps[gap_idx]))
-                .ok_or("idx meshlet gap overflow")?;
-            gap_idx += 1;
-            if g > max_val {
-                return Err("idx range");
-            }
-            *dst = g;
+        let m_gaps = &gaps[gap_idx..gap_idx + (vc - 1)];
+        gap_idx += vc - 1;
+        // `vc <= 64`, so summing `1 + gap` in `u64` cannot overflow `u64`;
+        // strict monotonicity means checking the final value validates all `0..vc`.
+        let mut g = u64::from(base);
+        local_verts[0] = base;
+        for (dst, &gap) in local_verts[1..vc].iter_mut().zip(m_gaps.iter()) {
+            g += 1 + u64::from(gap);
+            *dst = g as u32;
+        }
+        if g > max_val_u64 {
+            return Err(if g > u64::from(u32::MAX) {
+                "idx meshlet gap overflow"
+            } else {
+                "idx range"
+            });
         }
 
         let mut branch_edges = [(0u8, 0u8); BRANCH_SLOTS];
@@ -1636,9 +1704,16 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
         let mut last_side = false;
 
         let m_cmds = &cmds[cmd_idx..cmd_idx + tc];
+        let m_raw = &mut raw[cmd_idx * F::TRI_BYTES..(cmd_idx + tc) * F::TRI_BYTES];
+        let m_idx = if NEED_U32 {
+            &mut indices[cmd_idx * 3..(cmd_idx + tc) * 3]
+        } else {
+            &mut []
+        };
+        let mut idx_tris = m_idx.chunks_exact_mut(3);
         cmd_idx += tc;
 
-        for &cmd in m_cmds {
+        for (&cmd, rdst) in m_cmds.iter().zip(m_raw.chunks_exact_mut(F::TRI_BYTES)) {
             match cmd {
                 0..=5 => {
                     if !has_prev {
@@ -1646,7 +1721,7 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
                     }
                     let is_flip = cmd < 3;
                     let sub = if is_flip { cmd } else { cmd - 3 };
-                    let chosen_side = if is_flip { !last_side } else { last_side };
+                    let chosen_side = last_side ^ is_flip;
                     let (e0, e1, pred, unused) = if chosen_side {
                         (p0, p2, p0, (p2, p1))
                     } else {
@@ -1675,10 +1750,11 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
                 }
                 6..=13 => {
                     let s = usize::from(cmd - 6);
-                    if s >= bhead.min(BRANCH_SLOTS) {
+                    // `s < 8 == BRANCH_SLOTS`, so `s >= bhead` is exact for `s >= bhead.min(BRANCH_SLOTS)`.
+                    if s >= bhead {
                         return Err("idx meshlet branch");
                     }
-                    let (e0, e1) = branch_edges[(bhead - 1 - s) & (BRANCH_SLOTS - 1)];
+                    let (e0, e1) = branch_edges[bhead.wrapping_sub(1).wrapping_sub(s) & (BRANCH_SLOTS - 1)];
                     let d = *local_deltas
                         .get(delta_idx)
                         .ok_or("idx meshlet delta eof")?;
@@ -1717,9 +1793,7 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
             let ga = local_verts[(p0 & 63) as usize];
             let gb = local_verts[(p1 & 63) as usize];
             let gc = local_verts[(p2 & 63) as usize];
-            if let Some(rdst) = raw_tris.next() {
-                F::write_tri(rdst, ga, gb, gc);
-            }
+            F::write_tri(rdst, ga, gb, gc);
             if NEED_U32 {
                 if let Some(idst) = idx_tris.next() {
                     idst[0] = ga;
@@ -2069,7 +2143,7 @@ fn edge_hash(lo: u32, hi: u32) -> usize {
 
 trait EdgeCache {
     fn lookup(&self, lo: u32, hi: u32) -> Option<u32>;
-    fn insert(&mut self, p: u32, q: u32, opp: u32);
+    fn insert_tri(&mut self, a: u32, b: u32, c: u32);
 }
 
 struct NoEdgeCache;
@@ -2080,70 +2154,49 @@ impl EdgeCache for NoEdgeCache {
     }
 
     #[inline(always)]
-    fn insert(&mut self, _p: u32, _q: u32, _opp: u32) {}
+    fn insert_tri(&mut self, _a: u32, _b: u32, _c: u32) {}
 }
 
 /// Exact open-addressed emulation of the 4096-slot direct-mapped edge cache for
 /// small primitives: keyed by the exact 12-bit `edge_hash(lo, hi) & 4095` slot so
 /// collision evictions stay 100% bit-exact with the full 4096-entry table.
+/// `slot_h1` stores `edge_hash + 1` in `1..=4096`, leaving `0` as empty for zero-init.
 #[derive(Clone, Copy)]
 struct SmallEdgeEntry {
-    slot_h: u32,
-    lo: u32,
-    hi: u32,
+    key: u64,
     opp: u32,
+    slot_h1: u16,
+    _pad: u16,
 }
 
 const EMPTY_SMALL_EDGE: SmallEdgeEntry = SmallEdgeEntry {
-    slot_h: u32::MAX,
-    lo: 0,
-    hi: 0,
+    key: 0,
     opp: 0,
+    slot_h1: 0,
+    _pad: 0,
 };
 
-struct SmallEdgeCache<'a> {
-    table: &'a mut [SmallEdgeEntry],
+struct SmallEdgeCache<'a, const N: usize> {
+    table: &'a mut [SmallEdgeEntry; N],
 }
 
-impl EdgeCache for SmallEdgeCache<'_> {
+impl<const N: usize> SmallEdgeCache<'_, N> {
     #[inline(always)]
-    fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
-        let h = edge_hash(lo, hi) as u32;
-        let mask = self.table.len() - 1;
-        let mut idx = (h as usize) & mask;
-        loop {
-            let e = self.table[idx];
-            if e.slot_h == h {
-                return if e.lo == lo && e.hi == hi {
-                    Some(e.opp)
-                } else {
-                    None
-                };
-            }
-            if e.slot_h == u32::MAX {
-                return None;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    #[inline(always)]
-    fn insert(&mut self, p: u32, q: u32, opp: u32) {
-        if p == q || opp == p || opp == q {
-            return;
-        }
+    fn insert_ordered(&mut self, p: u32, q: u32, opp: u32) {
         let (lo, hi) = if p < q { (p, q) } else { (q, p) };
-        let h = edge_hash(lo, hi) as u32;
-        let mask = self.table.len() - 1;
-        let mut idx = (h as usize) & mask;
+        let h = edge_hash(lo, hi);
+        let h1 = (h as u16) + 1;
+        let key = pack_edge_u64(lo, hi);
+        let mask = N - 1;
+        let mut idx = h & mask;
         loop {
-            let sh = self.table[idx].slot_h;
-            if sh == h || sh == u32::MAX {
+            let sh = self.table[idx].slot_h1;
+            if sh == h1 || sh == 0 {
                 self.table[idx] = SmallEdgeEntry {
-                    slot_h: h,
-                    lo,
-                    hi,
+                    key,
                     opp,
+                    slot_h1: h1,
+                    _pad: 0,
                 };
                 return;
             }
@@ -2152,35 +2205,80 @@ impl EdgeCache for SmallEdgeCache<'_> {
     }
 }
 
+impl<const N: usize> EdgeCache for SmallEdgeCache<'_, N> {
+    #[inline(always)]
+    fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
+        let h = edge_hash(lo, hi);
+        let h1 = (h as u16) + 1;
+        let key = pack_edge_u64(lo, hi);
+        let mask = N - 1;
+        let mut idx = h & mask;
+        loop {
+            let e = self.table[idx];
+            if e.slot_h1 == h1 {
+                return if e.key == key { Some(e.opp) } else { None };
+            }
+            if e.slot_h1 == 0 {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn insert_tri(&mut self, a: u32, b: u32, c: u32) {
+        self.insert_ordered(a, b, c);
+        self.insert_ordered(b, c, a);
+        self.insert_ordered(c, a, b);
+    }
+}
+
+/// 4096-slot direct-mapped edge cache with zero-initialized SoA arrays (`edges` stores
+/// `((lo as u64) << 32) | hi`, which is always `>= 1` since `lo < hi`, so `0` is empty)
+/// and statically sized boxes so `& 4095` indexing compiles without bounds checks.
 struct FullEdgeCache {
-    table: Vec<(u32, u32, u32)>,
+    edges: Box<[u64; 4096]>,
+    opps: Box<[u32; 4096]>,
 }
 
 impl FullEdgeCache {
     fn new() -> Self {
-        Self {
-            table: vec![(u32::MAX, u32::MAX, u32::MAX); 4096],
-        }
+        let edges: Box<[u64; 4096]> = vec![0u64; 4096]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let opps: Box<[u32; 4096]> = vec![0u32; 4096]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self { edges, opps }
+    }
+
+    #[inline(always)]
+    fn insert_ordered(&mut self, p: u32, q: u32, opp: u32) {
+        let (lo, hi) = if p < q { (p, q) } else { (q, p) };
+        let h = edge_hash(lo, hi);
+        self.edges[h] = pack_edge_u64(lo, hi);
+        self.opps[h] = opp;
     }
 }
 
 impl EdgeCache for FullEdgeCache {
     #[inline(always)]
     fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
-        let (clo, chi, copp) = self.table[edge_hash(lo, hi)];
-        if clo == lo && chi == hi {
-            Some(copp)
+        let h = edge_hash(lo, hi);
+        if self.edges[h] == pack_edge_u64(lo, hi) {
+            Some(self.opps[h])
         } else {
             None
         }
     }
 
     #[inline(always)]
-    fn insert(&mut self, p: u32, q: u32, opp: u32) {
-        if p != q && opp != p && opp != q {
-            let (lo, hi) = if p < q { (p, q) } else { (q, p) };
-            self.table[edge_hash(lo, hi)] = (lo, hi, opp);
-        }
+    fn insert_tri(&mut self, a: u32, b: u32, c: u32) {
+        self.insert_ordered(a, b, c);
+        self.insert_ordered(b, c, a);
+        self.insert_ordered(c, a, b);
     }
 }
 
@@ -2212,79 +2310,86 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
     v_count: usize,
     cache: &mut C,
 ) -> PredPlan {
-    let mut seen = vec![false; v_count];
+    let mut seen_buf = vec![false; v_count];
+    let seen = &mut seen_buf[..v_count];
     let mut ops = Vec::with_capacity(v_count);
 
     for tri in indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        let mut sa = seen[au];
+        let mut sb = seen[bu];
+        let sc = seen[cu];
 
-        // (u = a, v = b, w = c)
-        if !seen[cu] {
-            let su = seen[au];
-            let sv = seen[bu];
-            let op = if su && sv {
-                para_or_mid(cache, a, b, c)
-            } else if su {
-                PredOp {
-                    dst: c,
-                    kind: 1,
-                    a,
-                    b: 0,
-                    c: 0,
-                }
-            } else if sv {
-                PredOp {
-                    dst: c,
-                    kind: 1,
-                    a: b,
-                    b: 0,
-                    c: 0,
-                }
-            } else {
-                PredOp {
-                    dst: c,
-                    kind: 0,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                }
-            };
-            seen[cu] = true;
-            ops.push(op);
+        if !(sa & sb & sc) {
+            // (u = a, v = b, w = c)
+            if !sc {
+                let op = if sa && sb {
+                    para_or_mid(cache, a, b, c)
+                } else if sa {
+                    PredOp {
+                        dst: c,
+                        kind: 1,
+                        a,
+                        b: 0,
+                        c: 0,
+                    }
+                } else if sb {
+                    PredOp {
+                        dst: c,
+                        kind: 1,
+                        a: b,
+                        b: 0,
+                        c: 0,
+                    }
+                } else {
+                    PredOp {
+                        dst: c,
+                        kind: 0,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                    }
+                };
+                seen[cu] = true;
+                ops.push(op);
+                sa |= a == c;
+                sb |= b == c;
+            }
+
+            // (u = b, v = c, w = a): seen[cu] is guaranteed true.
+            if !sa {
+                let op = if sb {
+                    para_or_mid(cache, b, c, a)
+                } else {
+                    PredOp {
+                        dst: a,
+                        kind: 1,
+                        a: c,
+                        b: 0,
+                        c: 0,
+                    }
+                };
+                seen[au] = true;
+                ops.push(op);
+                sb |= b == a;
+            }
+
+            // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
+            if !sb {
+                let op = para_or_mid(cache, c, a, b);
+                seen[bu] = true;
+                ops.push(op);
+            }
+
+            if ops.len() == v_count {
+                return PredPlan { ops };
+            }
         }
 
-        // (u = b, v = c, w = a): seen[cu] is guaranteed true.
-        if !seen[au] {
-            let op = if seen[bu] {
-                para_or_mid(cache, b, c, a)
-            } else {
-                PredOp {
-                    dst: a,
-                    kind: 1,
-                    a: c,
-                    b: 0,
-                    c: 0,
-                }
-            };
-            seen[au] = true;
-            ops.push(op);
+        if (a != b) & (b != c) & (a != c) {
+            cache.insert_tri(a, b, c);
         }
-
-        // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
-        if !seen[bu] {
-            let op = para_or_mid(cache, c, a, b);
-            seen[bu] = true;
-            ops.push(op);
-        }
-
-        if ops.len() == v_count {
-            return PredPlan { ops };
-        }
-
-        cache.insert(a, b, c);
-        cache.insert(b, c, a);
-        cache.insert(c, a, b);
     }
 
     for (v, &was_seen) in seen.iter().enumerate() {
@@ -2313,20 +2418,27 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
     {
         return None;
     }
-    if indices.iter().any(|&idx| idx >= vertex_count) {
+    if indices.iter().copied().fold(0u32, u32::max) >= vertex_count {
         return None;
     }
 
-    let mut seen = vec![false; v_count];
+    let mut seen_buf = vec![false; v_count];
+    let seen = &mut seen_buf[..v_count];
     let mut ops = Vec::with_capacity(v_count);
 
     for tri in indices.chunks_exact(3) {
         let (a, b, c) = (tri[0], tri[1], tri[2]);
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        let mut sa = seen[au];
+        let mut sb = seen[bu];
+        let sc = seen[cu];
+        if sa & sb & sc {
+            continue;
+        }
 
         // (u = a, v = b, w = c)
-        if !seen[cu] {
-            let op = if seen[au] {
+        if !sc {
+            let op = if sa {
                 PredOp {
                     dst: c,
                     kind: 1,
@@ -2334,7 +2446,7 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
                     b: 0,
                     c: 0,
                 }
-            } else if seen[bu] {
+            } else if sb {
                 PredOp {
                     dst: c,
                     kind: 1,
@@ -2353,11 +2465,13 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
             };
             seen[cu] = true;
             ops.push(op);
+            sa |= a == c;
+            sb |= b == c;
         }
 
         // (u = b, v = c, w = a): seen[cu] is guaranteed true.
-        if !seen[au] {
-            let pred_a = if seen[bu] { b } else { c };
+        if !sa {
+            let pred_a = if sb { b } else { c };
             seen[au] = true;
             ops.push(PredOp {
                 dst: a,
@@ -2366,10 +2480,11 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
                 b: 0,
                 c: 0,
             });
+            sb |= b == a;
         }
 
         // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
-        if !seen[bu] {
+        if !sb {
             seen[bu] = true;
             ops.push(PredOp {
                 dst: b,
@@ -2410,7 +2525,7 @@ pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     {
         return None;
     }
-    if indices.iter().any(|&idx| idx >= vertex_count) {
+    if indices.iter().copied().fold(0u32, u32::max) >= vertex_count {
         return None;
     }
 
@@ -2431,7 +2546,10 @@ pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
         let mut cache = SmallEdgeCache { table: &mut buf };
         build_pred_plan_with_cache(indices, v_count, &mut cache)
     } else if ntris <= 170 {
-        let mut buf = vec![EMPTY_SMALL_EDGE; 1024];
+        let mut buf: Box<[SmallEdgeEntry; 1024]> = vec![EMPTY_SMALL_EDGE; 1024]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
         let mut cache = SmallEdgeCache { table: &mut buf };
         build_pred_plan_with_cache(indices, v_count, &mut cache)
     } else {
@@ -3126,11 +3244,11 @@ mod tests {
             assert_plans(&big_grid[..ntris * 3], 441);
         }
 
-        // Degenerate, duplicate, non-manifold, and unreferenced vertices.
+        // Degenerate (a==b, a==c, b==c, a==b==c), duplicate, non-manifold, and unreferenced vertices.
         let tricky = vec![
-            0, 1, 2, 2, 1, 3, 4, 4, 5, 6, 6, 6, 0, 1, 7, 7, 0, 8, 9, 10, 9,
+            0, 1, 2, 2, 1, 3, 4, 4, 5, 6, 6, 6, 0, 1, 7, 7, 0, 8, 9, 10, 9, 11, 12, 12, 13, 1, 13,
         ];
-        assert_plans(&tricky, 14);
+        assert_plans(&tricky, 16);
 
         // Explicit 12-bit edge_hash collision inside the smallest (ntris <= 5) stack cache:
         // find a distinct edge (p, q) whose edge_hash(p, q) == edge_hash(0, 1).
@@ -3216,5 +3334,57 @@ mod tests {
         // IDX_EMPTY with vertex_count = 0 must succeed.
         let (re, ie) = decode_indices_bounded(IDX_EMPTY, &[], 0, 0, 0, false).unwrap();
         assert!(re.is_empty() && ie.is_empty());
+    }
+
+    #[test]
+    fn fifo_lut_and_ring_search_parity() {
+        for (cmd, &(e, rot, v2_kind)) in FIFO_CMD_LUT.iter().enumerate() {
+            let t = cmd >> 2;
+            assert_eq!(e as usize, t / 3);
+            assert_eq!(rot as usize, t % 3);
+            assert_eq!(v2_kind as usize, cmd & 3);
+        }
+
+        let mut vert_fifo = [0u32; 16];
+        let mut edge_fifo = [0u64; 16];
+        for head in 0usize..40 {
+            if head > 0 {
+                let v = ((head * 5) % 11) as u32;
+                vert_fifo[(head - 1) & 15] = v;
+                edge_fifo[(head - 1) & 15] = pack_edge_u64(v, (v + 1) % 11);
+            }
+            let filled = head.min(16);
+            for probe in 0u32..12 {
+                let expected_v = (0..filled)
+                    .find(|&s| vert_fifo[(head - 1 - s) & 15] == probe)
+                    .map(|s| s as u8);
+                assert_eq!(find_in_vert_fifo(&vert_fifo, head, probe), expected_v);
+
+                let (a, b, c) = (probe, (probe + 1) % 11, (probe + 2) % 11);
+                let e_ba = pack_edge_u64(b, a);
+                let e_cb = pack_edge_u64(c, b);
+                let e_ac = pack_edge_u64(a, c);
+                let mut expected_e = None;
+                for e in 0..filled {
+                    let edge = edge_fifo[(head - 1 - e) & 15];
+                    if edge == e_ba {
+                        expected_e = Some((e, 0u8));
+                        break;
+                    }
+                    if edge == e_cb {
+                        expected_e = Some((e, 1u8));
+                        break;
+                    }
+                    if edge == e_ac {
+                        expected_e = Some((e, 2u8));
+                        break;
+                    }
+                }
+                assert_eq!(
+                    find_in_edge_fifo(&edge_fifo, head, e_ba, e_cb, e_ac),
+                    expected_e
+                );
+            }
+        }
     }
 }

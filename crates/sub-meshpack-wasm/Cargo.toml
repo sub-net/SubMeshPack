@@ -14,6 +14,10 @@ categories = ["compression", "wasm", "multimedia"]
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+simd = ["sub-meshpack-core/simd"]
+
 [dependencies]
 js-sys = "0.3"
 sub-meshpack-core = { path = "../sub-meshpack-core" }

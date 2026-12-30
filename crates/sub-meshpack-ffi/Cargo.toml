@@ -15,5 +15,10 @@ categories = ["multimedia", "compression", "api-bindings"]
 name = "sub_meshpack"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+parallel = ["sub-meshpack-core/parallel"]
+simd = ["sub-meshpack-core/std", "sub-meshpack-core/simd"]
+
 [dependencies]
 sub-meshpack-core = { path = "../sub-meshpack-core" }
