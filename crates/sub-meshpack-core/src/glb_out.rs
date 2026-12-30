@@ -208,12 +208,24 @@ fn write_glb_with_scene(
     );
     write_json(&root, &mut json_str);
 
-    write_glb_with_payloads(
-        json_str.as_bytes(),
-        bin_len,
-        &[&scene.other_bin, &scene.image_bin],
-        prims,
-    )
+    let (mut out, expected_total) = start_glb_buffer(json_str.as_bytes(), bin_len)?;
+    out.extend_from_slice(&scene.other_bin);
+    pad4(&mut out);
+    out.extend_from_slice(&scene.image_bin);
+    pad4(&mut out);
+    for prim in prims {
+        for attr in &prim.attrs {
+            pad4(&mut out);
+            out.extend_from_slice(&attr.bytes);
+        }
+        if prim.index_count > 0 {
+            pad4(&mut out);
+            out.extend_from_slice(&prim.indices);
+        }
+    }
+    pad4(&mut out);
+    debug_assert_eq!(out.len(), expected_total);
+    Ok(out)
 }
 
 fn collect_prim_locs(root: &Json) -> Result<Vec<(usize, usize)>, &'static str> {
@@ -328,7 +340,20 @@ fn write_glb_minimal(prims: &[PrimMesh]) -> Result<Vec<u8>, &'static str> {
 
     let bin_len = bin_cursor;
     let json = assemble_json(&prims_json, &views, &accessors, bin_len);
-    write_glb_with_payloads(json.as_bytes(), bin_len, &[], prims)
+    let (mut out, expected_total) = start_glb_buffer(json.as_bytes(), bin_len)?;
+    for prim in prims {
+        for attr in &prim.attrs {
+            pad4(&mut out);
+            out.extend_from_slice(&attr.bytes);
+        }
+        if prim.index_count > 0 {
+            pad4(&mut out);
+            out.extend_from_slice(&prim.indices);
+        }
+    }
+    pad4(&mut out);
+    debug_assert_eq!(out.len(), expected_total);
+    Ok(out)
 }
 
 fn write_primitive_minimal(
@@ -679,153 +704,6 @@ fn escape_json(name: &str) -> String {
     out
 }
 
-#[cfg(feature = "parallel")]
-const PARALLEL_BIN_COPY_THRESHOLD: usize = 1024 * 1024;
-
-fn write_glb_with_payloads(
-    json: &[u8],
-    bin_len: usize,
-    prefix_bins: &[&[u8]],
-    prims: &[PrimMesh],
-) -> Result<Vec<u8>, &'static str> {
-    #[cfg(feature = "parallel")]
-    {
-        let prefix_bytes: usize = prefix_bins.iter().map(|b| b.len()).sum();
-        let prim_bytes: usize = prims
-            .iter()
-            .map(|p| {
-                p.attrs.iter().map(|a| a.bytes.len()).sum::<usize>()
-                    + if p.index_count > 0 {
-                        p.indices.len()
-                    } else {
-                        0
-                    }
-            })
-            .sum();
-        if prefix_bytes.saturating_add(prim_bytes) >= PARALLEL_BIN_COPY_THRESHOLD {
-            return write_glb_parallel(json, bin_len, prefix_bins, prims);
-        }
-    }
-    write_glb_serial(json, bin_len, prefix_bins, prims)
-}
-
-fn write_glb_serial(
-    json: &[u8],
-    bin_len: usize,
-    prefix_bins: &[&[u8]],
-    prims: &[PrimMesh],
-) -> Result<Vec<u8>, &'static str> {
-    let (mut out, expected_total) = start_glb_buffer(json, bin_len)?;
-    for pbin in prefix_bins {
-        out.extend_from_slice(pbin);
-        pad4(&mut out);
-    }
-    for prim in prims {
-        for attr in &prim.attrs {
-            pad4(&mut out);
-            out.extend_from_slice(&attr.bytes);
-        }
-        if prim.index_count > 0 {
-            pad4(&mut out);
-            out.extend_from_slice(&prim.indices);
-        }
-    }
-    pad4(&mut out);
-    debug_assert_eq!(out.len(), expected_total);
-    Ok(out)
-}
-
-#[cfg(feature = "parallel")]
-fn write_glb_parallel(
-    json: &[u8],
-    bin_len: usize,
-    prefix_bins: &[&[u8]],
-    prims: &[PrimMesh],
-) -> Result<Vec<u8>, &'static str> {
-    use rayon::prelude::*;
-
-    let json_pad = pad_len(json.len());
-    let bin_pad = pad_len(bin_len);
-    let json_chunk = json.len().checked_add(json_pad).ok_or("glb overflow")?;
-    let bin_chunk = bin_len.checked_add(bin_pad).ok_or("glb overflow")?;
-    let total = 12usize
-        .checked_add(8)
-        .and_then(|v| v.checked_add(json_chunk))
-        .and_then(|v| v.checked_add(8))
-        .and_then(|v| v.checked_add(bin_chunk))
-        .ok_or("glb overflow")?;
-    let total_u32 = u32::try_from(total).map_err(|_| "glb overflow")?;
-    let json_chunk_u32 = u32::try_from(json_chunk).map_err(|_| "glb overflow")?;
-    let bin_chunk_u32 = u32::try_from(bin_chunk).map_err(|_| "glb overflow")?;
-
-    let mut out = vec![0u8; total];
-    out[0..4].copy_from_slice(b"glTF");
-    out[4..8].copy_from_slice(&2u32.to_le_bytes());
-    out[8..12].copy_from_slice(&total_u32.to_le_bytes());
-    out[12..16].copy_from_slice(&json_chunk_u32.to_le_bytes());
-    out[16..20].copy_from_slice(b"JSON");
-    out[20..20 + json.len()].copy_from_slice(json);
-    out[20 + json.len()..20 + json_chunk].fill(b' ');
-    let bin_hdr = 20 + json_chunk;
-    out[bin_hdr..bin_hdr + 4].copy_from_slice(&bin_chunk_u32.to_le_bytes());
-    out[bin_hdr + 4..bin_hdr + 8].copy_from_slice(b"BIN\0");
-    let bin_start = bin_hdr + 8;
-
-    let mut segs: Vec<(usize, &[u8])> = Vec::new();
-    let mut off = 0usize;
-    for &pbin in prefix_bins {
-        off = align4(off)?;
-        if !pbin.is_empty() {
-            segs.push((off, pbin));
-            off = off.checked_add(pbin.len()).ok_or("bin overflow")?;
-        }
-    }
-    for prim in prims {
-        for attr in &prim.attrs {
-            off = align4(off)?;
-            if !attr.bytes.is_empty() {
-                segs.push((off, &attr.bytes));
-                off = off.checked_add(attr.bytes.len()).ok_or("bin overflow")?;
-            }
-        }
-        if prim.index_count > 0 {
-            off = align4(off)?;
-            if !prim.indices.is_empty() {
-                segs.push((off, &prim.indices));
-                off = off.checked_add(prim.indices.len()).ok_or("bin overflow")?;
-            }
-        }
-    }
-    debug_assert!(off <= bin_chunk);
-
-    const COPY_CHUNK: usize = 256 * 1024;
-    let mut cursor = 0usize;
-    let mut rest: &mut [u8] = &mut out[bin_start..];
-    let mut tasks: Vec<(&mut [u8], &[u8])> = Vec::with_capacity(segs.len());
-    for (seg_off, src) in segs {
-        let skip = seg_off - cursor;
-        let (_, after_skip) = rest.split_at_mut(skip);
-        let (mut dst, tail) = after_skip.split_at_mut(src.len());
-        rest = tail;
-        cursor = seg_off + src.len();
-        let mut s = src;
-        while dst.len() > COPY_CHUNK {
-            let (dh, dt) = dst.split_at_mut(COPY_CHUNK);
-            let (sh, st) = s.split_at(COPY_CHUNK);
-            tasks.push((dh, sh));
-            dst = dt;
-            s = st;
-        }
-        if !dst.is_empty() {
-            tasks.push((dst, s));
-        }
-    }
-    tasks
-        .into_par_iter()
-        .for_each(|(dst, src)| dst.copy_from_slice(src));
-    Ok(out)
-}
-
 /// Allocate the exact-sized GLB output buffer and emit the 12-byte GLB header,
 /// padded JSON chunk, and BIN chunk header so BIN payloads can be streamed directly.
 fn start_glb_buffer(json: &[u8], bin_len: usize) -> Result<(Vec<u8>, usize), &'static str> {
@@ -878,87 +756,4 @@ fn pad4(buf: &mut Vec<u8>) {
 #[inline]
 fn pad_len(n: usize) -> usize {
     (4 - (n & 3)) & 3
-}
-
-#[cfg(all(test, feature = "parallel"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_glb_parallel_matches_serial_bit_for_bit() {
-        let count = 40_000u32; // > 1 MiB across POSITION + COLOR_0 + indices
-        let pos: Vec<u8> = (0..(count as usize) * 12)
-            .map(|i| ((i * 13 + 5) & 0xFF) as u8)
-            .collect();
-        let u8_attr: Vec<u8> = (0..1003usize) // intentionally unaligned length
-            .map(|i| ((i * 7 + 3) & 0xFF) as u8)
-            .collect();
-        let color: Vec<u8> = (0..(count as usize) * 16)
-            .map(|i| ((i * 19 + 1) & 0xFF) as u8)
-            .collect();
-        let indices: Vec<u8> = (0..(count as usize) * 4)
-            .map(|i| ((i * 31 + 11) & 0xFF) as u8)
-            .collect();
-        let other_bin: Vec<u8> = vec![0xAA, 0xBB, 0xCC]; // unaligned prefix
-        let image_bin: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D]; // unaligned prefix
-
-        let prim = PrimMesh {
-            vertex_count: count,
-            index_count: count,
-            index_comp_type: 5125,
-            mode: 4,
-            attrs: vec![
-                AttrStream {
-                    name: String::from("POSITION"),
-                    comp_type: 5126,
-                    ncomp: 3,
-                    normalized: false,
-                    count,
-                    bytes: pos,
-                },
-                AttrStream {
-                    name: String::from("JOINTS_0"),
-                    comp_type: 5121,
-                    ncomp: 1,
-                    normalized: false,
-                    count: u8_attr.len() as u32,
-                    bytes: u8_attr,
-                },
-                AttrStream {
-                    name: String::from("COLOR_0"),
-                    comp_type: 5126,
-                    ncomp: 4,
-                    normalized: false,
-                    count,
-                    bytes: color,
-                },
-            ],
-            indices,
-        };
-        let prims = vec![prim];
-        let json = br#"{"asset":{"version":"2.0"}}"#; // length 27 (needs 1 space pad)
-
-        // With unaligned scene prefixes
-        let mut bin_len = align4(other_bin.len()).unwrap();
-        bin_len = align4(bin_len + image_bin.len()).unwrap();
-        for a in &prims[0].attrs {
-            bin_len = align4(bin_len).unwrap() + a.bytes.len();
-        }
-        bin_len = align4(bin_len).unwrap() + prims[0].indices.len();
-
-        let serial = write_glb_serial(json, bin_len, &[&other_bin, &image_bin], &prims).unwrap();
-        let parallel =
-            write_glb_parallel(json, bin_len, &[&other_bin, &image_bin], &prims).unwrap();
-        assert_eq!(parallel, serial);
-
-        // Minimal (empty prefixes)
-        let mut min_bin_len = 0usize;
-        for a in &prims[0].attrs {
-            min_bin_len = align4(min_bin_len).unwrap() + a.bytes.len();
-        }
-        min_bin_len = align4(min_bin_len).unwrap() + prims[0].indices.len();
-        let serial_min = write_glb_serial(json, min_bin_len, &[], &prims).unwrap();
-        let parallel_min = write_glb_parallel(json, min_bin_len, &[], &prims).unwrap();
-        assert_eq!(parallel_min, serial_min);
-    }
 }
