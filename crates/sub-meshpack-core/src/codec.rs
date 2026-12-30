@@ -16,9 +16,8 @@ use crate::glb::{
     SceneSkeleton,
 };
 use crate::index_codec::{
-    build_pred_plan, build_pred_plan_bounded, build_pred_plan_neighbor_bounded,
-    decode_indices_bounded_with_par, encode_indices_with_options, triangles_winding_equal,
-    IndexMode,
+    build_pred_plan, encode_indices_with_options, finish_indices_with_plan,
+    prepare_indices_decode_with_par, triangles_winding_equal, IndexMode, IndexPlanMode,
 };
 use crate::int_codec::{
     read_u16_le, read_u32_le, read_u64_le, write_u16_le, write_u32_le, write_u64_le, MAX_ELEMS,
@@ -739,8 +738,7 @@ struct ParsedPrim<'a> {
     idx_codec: u8,
     idx_payload: &'a [u8],
     attr_slices: Vec<AttrSlice<'a>>,
-    prim_plan_kind: PredPlanKind,
-    need_u32: bool,
+    plan_mode: IndexPlanMode,
 }
 
 fn parse_prim_slices<'a>(
@@ -829,7 +827,15 @@ fn parse_prim_slices<'a>(
         });
     }
 
-    let need_u32 = prim_plan_kind != PredPlanKind::None && mode == 4 && index_count > 0;
+    let plan_mode = if mode == 4 && index_count > 0 {
+        match prim_plan_kind {
+            PredPlanKind::None => IndexPlanMode::None,
+            PredPlanKind::NeighborOnly => IndexPlanMode::Neighbor,
+            PredPlanKind::Full => IndexPlanMode::Full,
+        }
+    } else {
+        IndexPlanMode::None
+    };
     Ok(ParsedPrim {
         vertex_count,
         index_count,
@@ -838,28 +844,30 @@ fn parse_prim_slices<'a>(
         idx_codec,
         idx_payload,
         attr_slices,
-        prim_plan_kind,
-        need_u32,
+        plan_mode,
     })
 }
 
 #[cfg(feature = "parallel")]
-struct PreparedPrim<'a> {
-    indices: Vec<u8>,
-    pred_plan: Option<crate::index_codec::PredPlan>,
-    prepared: Vec<PreparedAttr<'a>>,
-}
-
-#[cfg(feature = "parallel")]
-fn prepare_prim_parallel<'a>(parsed: &ParsedPrim<'a>) -> Result<PreparedPrim<'a>, &'static str> {
+fn prepare_prim_stage1<'a>(
+    parsed: &ParsedPrim<'a>,
+) -> Result<(crate::index_codec::PreparedIndices, Vec<PreparedAttr<'a>>), &'static str> {
     use rayon::prelude::*;
 
     let has_indices =
         parsed.index_count > 0 && parsed.idx_codec != crate::index_codec::IDX_EMPTY;
     let nattrs = parsed.attr_slices.len();
 
-    // Single-attribute primitive with no index decode: let Recoil rANS fan out internally.
+    // Single-attribute primitive with no index decode: validate empty index header
+    // and let Recoil rANS fan out internally on the sole attribute.
     if !has_indices && nattrs == 1 {
+        let prep_idx = prepare_indices_decode_with_par(
+            parsed.idx_codec,
+            parsed.idx_payload,
+            parsed.index_comp_type,
+            parsed.index_count,
+            false,
+        )?;
         let a = &parsed.attr_slices[0];
         let prep = prepare_attr_decode_with_par(
             a.attr_codec,
@@ -869,66 +877,40 @@ fn prepare_prim_parallel<'a>(parsed: &ParsedPrim<'a>) -> Result<PreparedPrim<'a>
             parsed.vertex_count,
             true,
         )?;
-        return Ok(PreparedPrim {
-            indices: Vec::new(),
-            pred_plan: None,
-            prepared: alloc::vec![prep],
-        });
+        return Ok((prep_idx, alloc::vec![prep]));
     }
 
-    let decode_idx_and_plan =
-        || -> Result<(Vec<u8>, Option<crate::index_codec::PredPlan>), &'static str> {
-            let (indices, idx_u32s) = decode_indices_bounded_with_par(
+    // Stage 1: Flat non-nested parallel entropy decode across indices + all attributes,
+    // keeping every thread's 16 KiB rANS LUT hot in L1d with zero nested Rayon.
+    let (idx_res, prep_res) = rayon::join(
+        || {
+            prepare_indices_decode_with_par(
                 parsed.idx_codec,
                 parsed.idx_payload,
                 parsed.index_comp_type,
                 parsed.index_count,
-                parsed.vertex_count,
-                parsed.need_u32,
                 false,
-            )?;
-            let pred_plan = if parsed.need_u32 && !idx_u32s.is_empty() {
-                match parsed.prim_plan_kind {
-                    PredPlanKind::None => None,
-                    PredPlanKind::NeighborOnly => {
-                        build_pred_plan_neighbor_bounded(&idx_u32s, parsed.vertex_count)
-                    }
-                    PredPlanKind::Full => build_pred_plan_bounded(&idx_u32s, parsed.vertex_count),
-                }
-            } else {
-                None
-            };
-            Ok((indices, pred_plan))
-        };
+            )
+        },
+        || {
+            parsed
+                .attr_slices
+                .par_iter()
+                .map(|a| {
+                    prepare_attr_decode_with_par(
+                        a.attr_codec,
+                        a.payload,
+                        a.comp_type,
+                        a.ncomp,
+                        parsed.vertex_count,
+                        false,
+                    )
+                })
+                .collect::<Result<Vec<PreparedAttr<'a>>, &'static str>>()
+        },
+    );
 
-    // Flat non-nested parallel stage: overlap `decode_indices + build_pred_plan` with
-    // per-attribute serial entropy decode (`allow_par = false`), keeping every thread's
-    // 16 KiB rANS LUT hot in L1d with zero nested Rayon oversubscription.
-    let (idx_res, prep_res) = rayon::join(decode_idx_and_plan, || {
-        parsed
-            .attr_slices
-            .par_iter()
-            .map(|a| {
-                prepare_attr_decode_with_par(
-                    a.attr_codec,
-                    a.payload,
-                    a.comp_type,
-                    a.ncomp,
-                    parsed.vertex_count,
-                    false,
-                )
-            })
-            .collect::<Result<Vec<PreparedAttr<'a>>, &'static str>>()
-    });
-
-    let (indices, pred_plan) = idx_res?;
-    let prepared = prep_res?;
-
-    Ok(PreparedPrim {
-        indices,
-        pred_plan,
-        prepared,
-    })
+    Ok((idx_res?, prep_res?))
 }
 
 fn decode_prim(
@@ -945,35 +927,114 @@ fn decode_prim(
     #[cfg(feature = "parallel")]
     if allow_parallel && vertex_count >= 4096 {
         use rayon::prelude::*;
-        let PreparedPrim {
-            indices,
-            pred_plan,
-            prepared,
-        } = prepare_prim_parallel(&parsed)?;
+
+        // Stage 1: Concurrent index entropy + all attribute entropies (flat, zero nested Rayon).
+        let (prep_idx, prepared) = prepare_prim_stage1(&parsed)?;
+        let nattrs = parsed.attr_slices.len();
+        let mut none_items: Vec<(usize, AttrSlice<'_>, PreparedAttr<'_>)> = Vec::new();
+        let mut plan_items: Vec<(usize, AttrSlice<'_>, PreparedAttr<'_>)> = Vec::new();
+        for (idx, (a, prep)) in parsed.attr_slices.into_iter().zip(prepared).enumerate() {
+            if a.plan_kind == PredPlanKind::None {
+                none_items.push((idx, a, prep));
+            } else {
+                plan_items.push((idx, a, prep));
+            }
+        }
+
+        // Stage 2: Fused single-pass index replay + PredPlan construction overlapped with
+        // all PredPlanKind::None attributes (e.g. Q16_DELTA, Q16_DELTA_DEC, INT_RAW).
+        let (indices, pred_plan, none_done) = if none_items.is_empty() {
+            let (indices, pred_plan) =
+                finish_indices_with_plan(prep_idx, vertex_count, parsed.plan_mode)?;
+            (indices, pred_plan, Vec::new())
+        } else {
+            let (idx_res, none_res) = rayon::join(
+                || finish_indices_with_plan(prep_idx, vertex_count, parsed.plan_mode),
+                || -> Result<Vec<(usize, AttrStream)>, &'static str> {
+                    if none_items.len() == 1 {
+                        let (idx, a, prep) = none_items.into_iter().next().unwrap();
+                        let raw = finish_attr_decode(prep, vertex_count, None, false)?;
+                        Ok(alloc::vec![(
+                            idx,
+                            AttrStream {
+                                name: a.name,
+                                comp_type: a.comp_type,
+                                ncomp: a.ncomp,
+                                normalized: a.normalized,
+                                count: vertex_count,
+                                bytes: raw,
+                            },
+                        )])
+                    } else {
+                        none_items
+                            .into_par_iter()
+                            .map(|(idx, a, prep)| {
+                                let raw = finish_attr_decode(prep, vertex_count, None, false)?;
+                                Ok((
+                                    idx,
+                                    AttrStream {
+                                        name: a.name,
+                                        comp_type: a.comp_type,
+                                        ncomp: a.ncomp,
+                                        normalized: a.normalized,
+                                        count: vertex_count,
+                                        bytes: raw,
+                                    },
+                                ))
+                            })
+                            .collect()
+                    }
+                },
+            );
+            let (indices, pred_plan) = idx_res?;
+            (indices, pred_plan, none_res?)
+        };
+
+        // Stage 3: Remaining PredPlan-dependent attributes in parallel (allowing inner
+        // palette gather parallelism only when few attributes share Stage 3).
         let plan_ref = pred_plan.as_ref();
-        // Stage 2: Per-attribute unwrap + dequantize/oct/gather in parallel
-        // (pure single-threaded per attribute, zero nested Rayon).
-        let attrs: Vec<AttrStream> = parsed
-            .attr_slices
-            .into_par_iter()
-            .zip(prepared.into_par_iter())
-            .map(|(a, prep)| {
-                let p = if a.plan_kind != PredPlanKind::None {
-                    plan_ref
-                } else {
-                    None
-                };
-                let raw = finish_attr_decode(prep, vertex_count, p)?;
-                Ok(AttrStream {
+        let allow_inner_par = plan_items.len() <= 4;
+        let plan_done: Vec<(usize, AttrStream)> = if plan_items.is_empty() {
+            Vec::new()
+        } else if plan_items.len() == 1 {
+            let (idx, a, prep) = plan_items.into_iter().next().unwrap();
+            let raw = finish_attr_decode(prep, vertex_count, plan_ref, allow_inner_par)?;
+            alloc::vec![(
+                idx,
+                AttrStream {
                     name: a.name,
                     comp_type: a.comp_type,
                     ncomp: a.ncomp,
                     normalized: a.normalized,
                     count: vertex_count,
                     bytes: raw,
+                },
+            )]
+        } else {
+            plan_items
+                .into_par_iter()
+                .map(|(idx, a, prep)| {
+                    let raw = finish_attr_decode(prep, vertex_count, plan_ref, allow_inner_par)?;
+                    Ok((
+                        idx,
+                        AttrStream {
+                            name: a.name,
+                            comp_type: a.comp_type,
+                            ncomp: a.ncomp,
+                            normalized: a.normalized,
+                            count: vertex_count,
+                            bytes: raw,
+                        },
+                    ))
                 })
-            })
-            .collect::<Result<Vec<_>, &'static str>>()?;
+                .collect::<Result<Vec<_>, &'static str>>()?
+        };
+
+        let mut slots: Vec<Option<AttrStream>> = (0..nattrs).map(|_| None).collect();
+        for (idx, attr) in none_done.into_iter().chain(plan_done) {
+            slots[idx] = Some(attr);
+        }
+        let attrs: Vec<AttrStream> = slots.into_iter().map(Option::unwrap).collect();
 
         return Ok(PrimMesh {
             vertex_count,
@@ -985,25 +1046,15 @@ fn decode_prim(
         });
     }
 
-    let (indices, idx_u32s) = decode_indices_bounded_with_par(
+    let prep_idx = prepare_indices_decode_with_par(
         parsed.idx_codec,
         parsed.idx_payload,
         index_comp_type,
         index_count,
-        vertex_count,
-        parsed.need_u32,
         allow_parallel,
     )?;
-
-    let pred_plan = if parsed.need_u32 && !idx_u32s.is_empty() {
-        match parsed.prim_plan_kind {
-            PredPlanKind::None => None,
-            PredPlanKind::NeighborOnly => build_pred_plan_neighbor_bounded(&idx_u32s, vertex_count),
-            PredPlanKind::Full => build_pred_plan_bounded(&idx_u32s, vertex_count),
-        }
-    } else {
-        None
-    };
+    let (indices, pred_plan) =
+        finish_indices_with_plan(prep_idx, vertex_count, parsed.plan_mode)?;
 
     let mut attrs = Vec::with_capacity(parsed.attr_slices.len());
     for a in parsed.attr_slices {
@@ -1055,33 +1106,111 @@ fn decode_quantized_prim(
     #[cfg(feature = "parallel")]
     if allow_parallel && vertex_count >= 4096 {
         use rayon::prelude::*;
-        let PreparedPrim {
-            indices,
-            pred_plan,
-            prepared,
-        } = prepare_prim_parallel(&parsed)?;
+
+        // Stage 1: Concurrent index entropy + all attribute entropies.
+        let (prep_idx, prepared) = prepare_prim_stage1(&parsed)?;
+        let nattrs = parsed.attr_slices.len();
+        let mut none_items: Vec<(usize, AttrSlice<'_>, PreparedAttr<'_>)> = Vec::new();
+        let mut plan_items: Vec<(usize, AttrSlice<'_>, PreparedAttr<'_>)> = Vec::new();
+        for (idx, (a, prep)) in parsed.attr_slices.into_iter().zip(prepared).enumerate() {
+            if a.plan_kind == PredPlanKind::None {
+                none_items.push((idx, a, prep));
+            } else {
+                plan_items.push((idx, a, prep));
+            }
+        }
+
+        // Stage 2: Fused index replay + PredPlan overlapped with PredPlanKind::None attributes.
+        let (indices, pred_plan, none_done) = if none_items.is_empty() {
+            let (indices, pred_plan) =
+                finish_indices_with_plan(prep_idx, vertex_count, parsed.plan_mode)?;
+            (indices, pred_plan, Vec::new())
+        } else {
+            let (idx_res, none_res) = rayon::join(
+                || finish_indices_with_plan(prep_idx, vertex_count, parsed.plan_mode),
+                || -> Result<Vec<(usize, QuantizedAttr)>, &'static str> {
+                    if none_items.len() == 1 {
+                        let (idx, a, prep) = none_items.into_iter().next().unwrap();
+                        let data = finish_attr_decode_quantized(prep, vertex_count, None)?;
+                        Ok(alloc::vec![(
+                            idx,
+                            QuantizedAttr {
+                                name: a.name,
+                                comp_type: a.comp_type,
+                                ncomp: a.ncomp,
+                                normalized: a.normalized,
+                                count: vertex_count,
+                                data,
+                            },
+                        )])
+                    } else {
+                        none_items
+                            .into_par_iter()
+                            .map(|(idx, a, prep)| {
+                                let data = finish_attr_decode_quantized(prep, vertex_count, None)?;
+                                Ok((
+                                    idx,
+                                    QuantizedAttr {
+                                        name: a.name,
+                                        comp_type: a.comp_type,
+                                        ncomp: a.ncomp,
+                                        normalized: a.normalized,
+                                        count: vertex_count,
+                                        data,
+                                    },
+                                ))
+                            })
+                            .collect()
+                    }
+                },
+            );
+            let (indices, pred_plan) = idx_res?;
+            (indices, pred_plan, none_res?)
+        };
+
+        // Stage 3: Remaining PredPlan-dependent attributes in parallel.
         let plan_ref = pred_plan.as_ref();
-        let attrs: Vec<QuantizedAttr> = parsed
-            .attr_slices
-            .into_par_iter()
-            .zip(prepared.into_par_iter())
-            .map(|(a, prep)| {
-                let p = if a.plan_kind != PredPlanKind::None {
-                    plan_ref
-                } else {
-                    None
-                };
-                let data = finish_attr_decode_quantized(prep, vertex_count, p)?;
-                Ok(QuantizedAttr {
+        let plan_done: Vec<(usize, QuantizedAttr)> = if plan_items.is_empty() {
+            Vec::new()
+        } else if plan_items.len() == 1 {
+            let (idx, a, prep) = plan_items.into_iter().next().unwrap();
+            let data = finish_attr_decode_quantized(prep, vertex_count, plan_ref)?;
+            alloc::vec![(
+                idx,
+                QuantizedAttr {
                     name: a.name,
                     comp_type: a.comp_type,
                     ncomp: a.ncomp,
                     normalized: a.normalized,
                     count: vertex_count,
                     data,
+                },
+            )]
+        } else {
+            plan_items
+                .into_par_iter()
+                .map(|(idx, a, prep)| {
+                    let data = finish_attr_decode_quantized(prep, vertex_count, plan_ref)?;
+                    Ok((
+                        idx,
+                        QuantizedAttr {
+                            name: a.name,
+                            comp_type: a.comp_type,
+                            ncomp: a.ncomp,
+                            normalized: a.normalized,
+                            count: vertex_count,
+                            data,
+                        },
+                    ))
                 })
-            })
-            .collect::<Result<Vec<_>, &'static str>>()?;
+                .collect::<Result<Vec<_>, &'static str>>()?
+        };
+
+        let mut slots: Vec<Option<QuantizedAttr>> = (0..nattrs).map(|_| None).collect();
+        for (idx, attr) in none_done.into_iter().chain(plan_done) {
+            slots[idx] = Some(attr);
+        }
+        let attrs: Vec<QuantizedAttr> = slots.into_iter().map(Option::unwrap).collect();
 
         return Ok(QuantizedPrim {
             vertex_count,
@@ -1093,25 +1222,15 @@ fn decode_quantized_prim(
         });
     }
 
-    let (indices, idx_u32s) = decode_indices_bounded_with_par(
+    let prep_idx = prepare_indices_decode_with_par(
         parsed.idx_codec,
         parsed.idx_payload,
         index_comp_type,
         index_count,
-        vertex_count,
-        parsed.need_u32,
         allow_parallel,
     )?;
-
-    let pred_plan = if parsed.need_u32 && !idx_u32s.is_empty() {
-        match parsed.prim_plan_kind {
-            PredPlanKind::None => None,
-            PredPlanKind::NeighborOnly => build_pred_plan_neighbor_bounded(&idx_u32s, vertex_count),
-            PredPlanKind::Full => build_pred_plan_bounded(&idx_u32s, vertex_count),
-        }
-    } else {
-        None
-    };
+    let (indices, pred_plan) =
+        finish_indices_with_plan(prep_idx, vertex_count, parsed.plan_mode)?;
 
     let mut attrs = Vec::with_capacity(parsed.attr_slices.len());
     for a in parsed.attr_slices {
@@ -1229,29 +1348,19 @@ pub fn decode_phase_stats(bytes: &[u8]) -> Result<DecodePhaseStats, &'static str
 
     for parsed in &parsed_prims {
         let t0 = Instant::now();
-        let (_indices, idx_u32s) = decode_indices_bounded_with_par(
+        let prep_idx = prepare_indices_decode_with_par(
             parsed.idx_codec,
             parsed.idx_payload,
             parsed.index_comp_type,
             parsed.index_count,
-            parsed.vertex_count,
-            parsed.need_u32,
             false,
         )?;
         serial_idx_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
-        let pred_plan = if parsed.need_u32 && !idx_u32s.is_empty() {
-            match parsed.prim_plan_kind {
-                PredPlanKind::None => None,
-                PredPlanKind::NeighborOnly => {
-                    build_pred_plan_neighbor_bounded(&idx_u32s, parsed.vertex_count)
-                }
-                PredPlanKind::Full => build_pred_plan_bounded(&idx_u32s, parsed.vertex_count),
-            }
-        } else {
-            None
-        };
+        let (indices, pred_plan) =
+            finish_indices_with_plan(prep_idx, parsed.vertex_count, parsed.plan_mode)?;
+        core::hint::black_box(indices.len());
         serial_plan_ms += t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();
@@ -1276,44 +1385,70 @@ pub fn decode_phase_stats(bytes: &[u8]) -> Result<DecodePhaseStats, &'static str
             } else {
                 None
             };
-            let raw = finish_attr_decode(prep, parsed.vertex_count, p)?;
+            let raw = finish_attr_decode(prep, parsed.vertex_count, p, false)?;
             core::hint::black_box(raw.len());
         }
         serial_finish_ms += t3.elapsed().as_secs_f64() * 1000.0;
     }
 
-    // 2. Parallel stage1 / finish timing (mirrors decode_prim for single-prim large meshes).
+    // 2. Parallel 3-stage timing (mirrors decode_prim for single-prim large meshes):
+    // `par_stage1_ms` = Stage 1 (entropy) + Stage 2 (fused idx+plan || PredPlanKind::None),
+    // `par_finish_ms` = Stage 3 (PredPlan-dependent attributes).
     #[cfg(feature = "parallel")]
     let (par_stage1_ms, par_finish_ms) = if nprims == 1 && parsed_prims[0].vertex_count >= 4096 {
         use rayon::prelude::*;
         let parsed = &parsed_prims[0];
+        let vc = parsed.vertex_count;
         let t0 = Instant::now();
-        let PreparedPrim {
-            indices,
-            pred_plan,
-            prepared,
-        } = prepare_prim_parallel(parsed)?;
+        let (prep_idx, prepared) = prepare_prim_stage1(parsed)?;
+        let mut none_items: Vec<PreparedAttr<'_>> = Vec::new();
+        let mut plan_items: Vec<PreparedAttr<'_>> = Vec::new();
+        for (a, prep) in parsed.attr_slices.iter().zip(prepared) {
+            if a.plan_kind == PredPlanKind::None {
+                none_items.push(prep);
+            } else {
+                plan_items.push(prep);
+            }
+        }
+        let (indices, pred_plan) = if none_items.is_empty() {
+            finish_indices_with_plan(prep_idx, vc, parsed.plan_mode)?
+        } else {
+            let (idx_res, none_res) = rayon::join(
+                || finish_indices_with_plan(prep_idx, vc, parsed.plan_mode),
+                || -> Result<usize, &'static str> {
+                    if none_items.len() == 1 {
+                        let prep = none_items.into_iter().next().unwrap();
+                        Ok(finish_attr_decode(prep, vc, None, false)?.len())
+                    } else {
+                        let lens: Vec<usize> = none_items
+                            .into_par_iter()
+                            .map(|prep| Ok(finish_attr_decode(prep, vc, None, false)?.len()))
+                            .collect::<Result<Vec<_>, &'static str>>()?;
+                        Ok(lens.into_iter().sum())
+                    }
+                },
+            );
+            core::hint::black_box(none_res?);
+            idx_res?
+        };
         core::hint::black_box(indices.len());
-        let s1 = t0.elapsed().as_secs_f64() * 1000.0;
+        let s12 = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = Instant::now();
         let plan_ref = pred_plan.as_ref();
-        let vc = parsed.vertex_count;
-        let _lens: Vec<usize> = parsed
-            .attr_slices
-            .par_iter()
-            .zip(prepared.into_par_iter())
-            .map(|(a, prep)| {
-                let p = if a.plan_kind != PredPlanKind::None {
-                    plan_ref
-                } else {
-                    None
-                };
-                Ok(finish_attr_decode(prep, vc, p)?.len())
-            })
-            .collect::<Result<Vec<_>, &'static str>>()?;
-        let s2 = t1.elapsed().as_secs_f64() * 1000.0;
-        (s1, s2)
+        let allow_inner_par = plan_items.len() <= 4;
+        if plan_items.len() == 1 {
+            let prep = plan_items.into_iter().next().unwrap();
+            core::hint::black_box(finish_attr_decode(prep, vc, plan_ref, allow_inner_par)?.len());
+        } else if !plan_items.is_empty() {
+            let _lens: Vec<usize> = plan_items
+                .into_par_iter()
+                .map(|prep| Ok(finish_attr_decode(prep, vc, plan_ref, allow_inner_par)?.len()))
+                .collect::<Result<Vec<_>, &'static str>>()?;
+            core::hint::black_box(_lens.len());
+        }
+        let s3 = t1.elapsed().as_secs_f64() * 1000.0;
+        (s12, s3)
     } else {
         (serial_idx_ms + serial_plan_ms + serial_entropy_ms, serial_finish_ms)
     };

@@ -249,27 +249,12 @@ fn write_rans_or_raw(bytes: &[u8], recoil: RecoilConfig, out: &mut Vec<u8>) {
     }
 }
 
-enum ByteStream<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-}
-
-impl ByteStream<'_> {
-    #[inline]
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            ByteStream::Borrowed(s) => s,
-            ByteStream::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-fn read_rans_or_raw<'a>(
-    payload: &'a [u8],
+fn read_rans_or_raw_owned(
+    payload: &[u8],
     pos: &mut usize,
     expected_len: usize,
     allow_par: bool,
-) -> Result<ByteStream<'a>, &'static str> {
+) -> Result<Vec<u8>, &'static str> {
     let codec = read_u8(payload, pos)?;
     let enc_len = read_u32_le(payload, pos)? as usize;
     let end = pos.checked_add(enc_len).ok_or("idx stream eof")?;
@@ -283,17 +268,41 @@ fn read_rans_or_raw<'a>(
             if slice.len() != expected_len {
                 return Err("idx stream len");
             }
-            Ok(ByteStream::Borrowed(slice))
+            Ok(slice.to_vec())
         }
         1 => {
-            let dec = if allow_par {
-                decode_rans_recoil(slice, expected_len)?
+            if allow_par {
+                decode_rans_recoil(slice, expected_len)
             } else {
-                decode_rans_recoil_serial(slice, expected_len)?
-            };
-            Ok(ByteStream::Owned(dec))
+                decode_rans_recoil_serial(slice, expected_len)
+            }
         }
         _ => Err("idx stream codec"),
+    }
+}
+
+trait TriSink {
+    fn push_tri(&mut self, a: u32, b: u32, c: u32);
+}
+
+struct NoSink;
+impl TriSink for NoSink {
+    #[inline(always)]
+    fn push_tri(&mut self, _a: u32, _b: u32, _c: u32) {}
+}
+
+struct U32SliceSink<'a> {
+    iter: core::slice::ChunksExactMut<'a, u32>,
+}
+
+impl TriSink for U32SliceSink<'_> {
+    #[inline(always)]
+    fn push_tri(&mut self, a: u32, b: u32, c: u32) {
+        if let Some(dst) = self.iter.next() {
+            dst[0] = a;
+            dst[1] = b;
+            dst[2] = c;
+        }
     }
 }
 
@@ -507,14 +516,15 @@ fn encode_fifo_hwm(indices: &[u32], recoil: RecoilConfig) -> Vec<u8> {
     payload
 }
 
-fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
+fn decode_fifo_hwm_loop<F: RawIndexFmt, S: TriSink>(
     cmds: &[u8],
     aux_packed: &[u8],
     aux_count: usize,
     miss_u32s: &[u32],
     max_val: u32,
     count: usize,
-) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    sink: &mut S,
+) -> Result<Vec<u8>, &'static str> {
     let miss_count = miss_u32s.len();
     // Caller guarantees `aux_packed.len() == aux_count.div_ceil(2)`, so clamping
     // lets LLVM elide bounds checks on `aux_packed[idx >> 1]` while preserving `aux_count`.
@@ -529,12 +539,6 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
     let mut miss_idx = 0usize;
 
     let mut raw = vec![0u8; count * F::ELEM_SIZE];
-    let mut indices = if NEED_U32 {
-        vec![0u32; count]
-    } else {
-        Vec::new()
-    };
-    let mut idx_iter = indices.chunks_exact_mut(3);
 
     for (&cmd, rdst) in cmds.iter().zip(raw.chunks_exact_mut(F::TRI_BYTES)) {
         let (a, b, c) = if cmd < 192 {
@@ -633,32 +637,24 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
         };
 
         F::write_tri(rdst, a, b, c);
-        if NEED_U32 {
-            if let Some(idst) = idx_iter.next() {
-                idst[0] = a;
-                idst[1] = b;
-                idst[2] = c;
-            }
-        }
+        sink.push_tri(a, b, c);
     }
 
     if aux_idx != aux_count || miss_idx != miss_count {
         return Err("idx unused");
     }
 
-    Ok((raw, indices))
+    Ok(raw)
 }
 
-fn decode_fifo_hwm(
+fn prepare_fifo_hwm(
     payload: &[u8],
     comp_type: u32,
     count: usize,
-    vertex_bound: Option<u32>,
-    need_u32: bool,
     allow_par: bool,
-) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+) -> Result<PreparedIndicesKind, &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
-    let comp_max = comp_max_val(comp_type)?;
+    let _comp_max = comp_max_val(comp_type)?;
     if count == 0 || !count.is_multiple_of(3) {
         return Err("idx fifo count");
     }
@@ -666,20 +662,18 @@ fn decode_fifo_hwm(
     let ntris = count / 3;
 
     let mut pos = 0usize;
-    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris, allow_par)?;
-    let cmds = cmds_buf.as_slice();
+    let cmds = read_rans_or_raw_owned(payload, &mut pos, ntris, allow_par)?;
 
     let aux_count = read_u32_le(payload, &mut pos)? as usize;
     if aux_count > count {
         return Err("idx aux count");
     }
-    let aux_buf = if aux_count > 0 {
+    let aux_packed = if aux_count > 0 {
         let aux_packed_len = aux_count.div_ceil(2);
-        read_rans_or_raw(payload, &mut pos, aux_packed_len, allow_par)?
+        read_rans_or_raw_owned(payload, &mut pos, aux_packed_len, allow_par)?
     } else {
-        ByteStream::Borrowed(&[])
+        Vec::new()
     };
-    let aux_packed = aux_buf.as_slice();
     if (aux_count & 1) == 1 && (aux_packed[aux_packed.len() - 1] >> 4) != 0 {
         return Err("idx aux pad");
     }
@@ -693,29 +687,12 @@ fn decode_fifo_hwm(
         return Err("idx trailing");
     }
 
-    let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
-
-    match (comp_type, need_u32) {
-        (COMP_U8, false) => {
-            decode_fifo_hwm_loop::<FmtU8, false>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
-        }
-        (COMP_U8, true) => {
-            decode_fifo_hwm_loop::<FmtU8, true>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
-        }
-        (COMP_U16, false) => {
-            decode_fifo_hwm_loop::<FmtU16, false>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
-        }
-        (COMP_U16, true) => {
-            decode_fifo_hwm_loop::<FmtU16, true>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
-        }
-        (COMP_U32, false) => {
-            decode_fifo_hwm_loop::<FmtU32, false>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
-        }
-        (COMP_U32, true) => {
-            decode_fifo_hwm_loop::<FmtU32, true>(cmds, aux_packed, aux_count, &miss_u32s, max_val, count)
-        }
-        _ => Err("idx comp_type"),
-    }
+    Ok(PreparedIndicesKind::FifoHwm {
+        cmds,
+        aux_packed,
+        aux_count,
+        miss_u32s,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -755,31 +732,43 @@ fn decode_delta_loop<F: RawIndexFmt, const NEED_U32: bool>(
     Ok(raw)
 }
 
-fn decode_delta(
+fn decode_delta_tris_loop<F: RawIndexFmt, S: TriSink>(
+    deltas: &[u32],
+    max_val: u32,
+    sink: &mut S,
+) -> Result<Vec<u8>, &'static str> {
+    let mut raw = vec![0u8; deltas.len() * F::ELEM_SIZE];
+    let mut prev = 0u32;
+    for (d_tri, rdst) in deltas
+        .chunks_exact(3)
+        .zip(raw.chunks_exact_mut(F::TRI_BYTES))
+    {
+        prev = prev.wrapping_add(unzigzag_u32(d_tri[0]) as u32);
+        let a = prev;
+        prev = prev.wrapping_add(unzigzag_u32(d_tri[1]) as u32);
+        let b = prev;
+        prev = prev.wrapping_add(unzigzag_u32(d_tri[2]) as u32);
+        let c = prev;
+        if a.max(b).max(c) > max_val {
+            return Err("idx range");
+        }
+        F::write_tri(rdst, a, b, c);
+        sink.push_tri(a, b, c);
+    }
+    Ok(raw)
+}
+
+fn prepare_delta(
     payload: &[u8],
     comp_type: u32,
     count: usize,
-    vertex_bound: Option<u32>,
-    need_u32: bool,
     allow_par: bool,
-) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+) -> Result<PreparedIndicesKind, &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
-    let comp_max = comp_max_val(comp_type)?;
+    let _comp_max = comp_max_val(comp_type)?;
     let _raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
-    let mut deltas = decode_u32s_with_par(payload, count, allow_par)?;
-    let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
-
-    let raw = match (comp_type, need_u32) {
-        (COMP_U8, false) => decode_delta_loop::<FmtU8, false>(&mut deltas, max_val)?,
-        (COMP_U8, true) => decode_delta_loop::<FmtU8, true>(&mut deltas, max_val)?,
-        (COMP_U16, false) => decode_delta_loop::<FmtU16, false>(&mut deltas, max_val)?,
-        (COMP_U16, true) => decode_delta_loop::<FmtU16, true>(&mut deltas, max_val)?,
-        (COMP_U32, false) => decode_delta_loop::<FmtU32, false>(&mut deltas, max_val)?,
-        (COMP_U32, true) => decode_delta_loop::<FmtU32, true>(&mut deltas, max_val)?,
-        _ => return Err("idx comp_type"),
-    };
-    let indices = if need_u32 { deltas } else { Vec::new() };
-    Ok((raw, indices))
+    let deltas = decode_u32s_with_par(payload, count, allow_par)?;
+    Ok(PreparedIndicesKind::Delta { deltas })
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,7 +1678,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
+fn decode_meshlet_strip_loop<F: RawIndexFmt, S: TriSink>(
     vcounts: &[u8],
     tcounts: &[u8],
     bases: &[u32],
@@ -1698,15 +1687,11 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
     local_deltas: &[u8],
     max_val: u32,
     ntris: usize,
-) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    sink: &mut S,
+) -> Result<Vec<u8>, &'static str> {
     let num_meshlets = vcounts.len();
     let count = ntris * 3;
     let mut raw = vec![0u8; count * F::ELEM_SIZE];
-    let mut indices = if NEED_U32 {
-        vec![0u32; count]
-    } else {
-        Vec::new()
-    };
 
     let mut local_verts = [0u32; MAX_MESHLET_VERTS];
     let mut prev_base = 0u32;
@@ -1750,12 +1735,6 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
 
         let m_cmds = &cmds[cmd_idx..cmd_idx + tc];
         let m_raw = &mut raw[cmd_idx * F::TRI_BYTES..(cmd_idx + tc) * F::TRI_BYTES];
-        let m_idx = if NEED_U32 {
-            &mut indices[cmd_idx * 3..(cmd_idx + tc) * 3]
-        } else {
-            &mut []
-        };
-        let mut idx_tris = m_idx.chunks_exact_mut(3);
         cmd_idx += tc;
 
         for (&cmd, rdst) in m_cmds.iter().zip(m_raw.chunks_exact_mut(F::TRI_BYTES)) {
@@ -1839,13 +1818,7 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
             let gb = local_verts[(p1 & 63) as usize];
             let gc = local_verts[(p2 & 63) as usize];
             F::write_tri(rdst, ga, gb, gc);
-            if NEED_U32 {
-                if let Some(idst) = idx_tris.next() {
-                    idst[0] = ga;
-                    idst[1] = gb;
-                    idst[2] = gc;
-                }
-            }
+            sink.push_tri(ga, gb, gc);
         }
     }
 
@@ -1853,19 +1826,17 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
         return Err("idx unused");
     }
 
-    Ok((raw, indices))
+    Ok(raw)
 }
 
-fn decode_meshlet_strip(
+fn prepare_meshlet_strip(
     payload: &[u8],
     comp_type: u32,
     count: usize,
-    vertex_bound: Option<u32>,
-    need_u32: bool,
     allow_par: bool,
-) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+) -> Result<PreparedIndicesKind, &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
-    let comp_max = comp_max_val(comp_type)?;
+    let _comp_max = comp_max_val(comp_type)?;
     if count == 0 || !count.is_multiple_of(3) {
         return Err("idx meshlet count");
     }
@@ -1879,8 +1850,7 @@ fn decode_meshlet_strip(
     }
 
     let hdr_len = num_meshlets.checked_mul(2).ok_or("idx meshlet hdr")?;
-    let hdr_buf = read_rans_or_raw(payload, &mut pos, hdr_len, allow_par)?;
-    let hdr = hdr_buf.as_slice();
+    let hdr = read_rans_or_raw_owned(payload, &mut pos, hdr_len, allow_par)?;
     let vcounts = &hdr[..num_meshlets];
     let tcounts = &hdr[num_meshlets..];
 
@@ -1906,19 +1876,17 @@ fn decode_meshlet_strip(
     let gap_count = total_verts - num_meshlets;
     let gaps = decode_u32s_at_with_par(payload, &mut pos, gap_count, allow_par)?;
 
-    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris, allow_par)?;
-    let cmds = cmds_buf.as_slice();
+    let cmds = read_rans_or_raw_owned(payload, &mut pos, ntris, allow_par)?;
 
     let delta_count = read_u32_le(payload, &mut pos)? as usize;
     if delta_count > count {
         return Err("idx meshlet deltas");
     }
-    let deltas_buf = if delta_count > 0 {
-        read_rans_or_raw(payload, &mut pos, delta_count, allow_par)?
+    let local_deltas = if delta_count > 0 {
+        read_rans_or_raw_owned(payload, &mut pos, delta_count, allow_par)?
     } else {
-        ByteStream::Borrowed(&[])
+        Vec::new()
     };
-    let local_deltas = deltas_buf.as_slice();
 
     if pos != payload.len() {
         return Err("idx trailing");
@@ -1927,71 +1895,14 @@ fn decode_meshlet_strip(
         return Err("idx meshlet delta");
     }
 
-    let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
-
-    match (comp_type, need_u32) {
-        (COMP_U8, false) => decode_meshlet_strip_loop::<FmtU8, false>(
-            vcounts,
-            tcounts,
-            &bases,
-            &gaps,
-            cmds,
-            local_deltas,
-            max_val,
-            ntris,
-        ),
-        (COMP_U8, true) => decode_meshlet_strip_loop::<FmtU8, true>(
-            vcounts,
-            tcounts,
-            &bases,
-            &gaps,
-            cmds,
-            local_deltas,
-            max_val,
-            ntris,
-        ),
-        (COMP_U16, false) => decode_meshlet_strip_loop::<FmtU16, false>(
-            vcounts,
-            tcounts,
-            &bases,
-            &gaps,
-            cmds,
-            local_deltas,
-            max_val,
-            ntris,
-        ),
-        (COMP_U16, true) => decode_meshlet_strip_loop::<FmtU16, true>(
-            vcounts,
-            tcounts,
-            &bases,
-            &gaps,
-            cmds,
-            local_deltas,
-            max_val,
-            ntris,
-        ),
-        (COMP_U32, false) => decode_meshlet_strip_loop::<FmtU32, false>(
-            vcounts,
-            tcounts,
-            &bases,
-            &gaps,
-            cmds,
-            local_deltas,
-            max_val,
-            ntris,
-        ),
-        (COMP_U32, true) => decode_meshlet_strip_loop::<FmtU32, true>(
-            vcounts,
-            tcounts,
-            &bases,
-            &gaps,
-            cmds,
-            local_deltas,
-            max_val,
-            ntris,
-        ),
-        _ => Err("idx comp_type"),
-    }
+    Ok(PreparedIndicesKind::MeshletStrip {
+        hdr,
+        num_meshlets,
+        bases,
+        gaps,
+        cmds,
+        local_deltas,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2076,6 +1987,274 @@ pub fn encode_indices(
     Ok((codec, payload))
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexPlanMode {
+    None,
+    Neighbor,
+    Full,
+}
+
+enum PreparedIndicesKind {
+    Empty,
+    FifoHwm {
+        cmds: Vec<u8>,
+        aux_packed: Vec<u8>,
+        aux_count: usize,
+        miss_u32s: Vec<u32>,
+    },
+    Delta {
+        deltas: Vec<u32>,
+    },
+    MeshletStrip {
+        hdr: Vec<u8>,
+        num_meshlets: usize,
+        bases: Vec<u32>,
+        gaps: Vec<u32>,
+        cmds: Vec<u8>,
+        local_deltas: Vec<u8>,
+    },
+}
+
+pub(crate) struct PreparedIndices {
+    comp_type: u32,
+    count: usize,
+    kind: PreparedIndicesKind,
+}
+
+/// Phase 1 of two-stage index decode: parses headers, validates payload bounds and
+/// trailing bytes, and decodes ONLY the entropy streams so callers can run index
+/// entropy decode in parallel with attribute entropy decodes.
+pub(crate) fn prepare_indices_decode_with_par(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    count: u32,
+    allow_par: bool,
+) -> Result<PreparedIndices, &'static str> {
+    let count_usize = count as usize;
+    if count_usize > MAX_ELEMS {
+        return Err("idx count");
+    }
+    let kind = match codec {
+        IDX_EMPTY => {
+            if comp_type != 0 || count != 0 || !payload.is_empty() {
+                return Err("idx empty");
+            }
+            PreparedIndicesKind::Empty
+        }
+        IDX_FIFO_HWM => prepare_fifo_hwm(payload, comp_type, count_usize, allow_par)?,
+        IDX_DELTA => prepare_delta(payload, comp_type, count_usize, allow_par)?,
+        IDX_MESHLET_STRIP => prepare_meshlet_strip(payload, comp_type, count_usize, allow_par)?,
+        _ => return Err("idx codec"),
+    };
+    Ok(PreparedIndices {
+        comp_type,
+        count: count_usize,
+        kind,
+    })
+}
+
+fn replay_prepared_with_sink<S: TriSink>(
+    prep: PreparedIndices,
+    max_val: u32,
+    sink: &mut S,
+) -> Result<Vec<u8>, &'static str> {
+    let comp_type = prep.comp_type;
+    let count = prep.count;
+    match prep.kind {
+        PreparedIndicesKind::Empty => Ok(Vec::new()),
+        PreparedIndicesKind::FifoHwm {
+            cmds,
+            aux_packed,
+            aux_count,
+            miss_u32s,
+        } => match comp_type {
+            COMP_U8 => decode_fifo_hwm_loop::<FmtU8, S>(
+                &cmds,
+                &aux_packed,
+                aux_count,
+                &miss_u32s,
+                max_val,
+                count,
+                sink,
+            ),
+            COMP_U16 => decode_fifo_hwm_loop::<FmtU16, S>(
+                &cmds,
+                &aux_packed,
+                aux_count,
+                &miss_u32s,
+                max_val,
+                count,
+                sink,
+            ),
+            COMP_U32 => decode_fifo_hwm_loop::<FmtU32, S>(
+                &cmds,
+                &aux_packed,
+                aux_count,
+                &miss_u32s,
+                max_val,
+                count,
+                sink,
+            ),
+            _ => Err("idx comp_type"),
+        },
+        PreparedIndicesKind::Delta { deltas } => {
+            debug_assert!(deltas.len().is_multiple_of(3));
+            match comp_type {
+                COMP_U8 => decode_delta_tris_loop::<FmtU8, S>(&deltas, max_val, sink),
+                COMP_U16 => decode_delta_tris_loop::<FmtU16, S>(&deltas, max_val, sink),
+                COMP_U32 => decode_delta_tris_loop::<FmtU32, S>(&deltas, max_val, sink),
+                _ => Err("idx comp_type"),
+            }
+        }
+        PreparedIndicesKind::MeshletStrip {
+            hdr,
+            num_meshlets,
+            bases,
+            gaps,
+            cmds,
+            local_deltas,
+        } => {
+            let vcounts = &hdr[..num_meshlets];
+            let tcounts = &hdr[num_meshlets..];
+            let ntris = count / 3;
+            match comp_type {
+                COMP_U8 => decode_meshlet_strip_loop::<FmtU8, S>(
+                    vcounts,
+                    tcounts,
+                    &bases,
+                    &gaps,
+                    &cmds,
+                    &local_deltas,
+                    max_val,
+                    ntris,
+                    sink,
+                ),
+                COMP_U16 => decode_meshlet_strip_loop::<FmtU16, S>(
+                    vcounts,
+                    tcounts,
+                    &bases,
+                    &gaps,
+                    &cmds,
+                    &local_deltas,
+                    max_val,
+                    ntris,
+                    sink,
+                ),
+                COMP_U32 => decode_meshlet_strip_loop::<FmtU32, S>(
+                    vcounts,
+                    tcounts,
+                    &bases,
+                    &gaps,
+                    &cmds,
+                    &local_deltas,
+                    max_val,
+                    ntris,
+                    sink,
+                ),
+                _ => Err("idx comp_type"),
+            }
+        }
+    }
+}
+
+fn replay_prepared_no_plan(
+    prep: PreparedIndices,
+    max_val: u32,
+) -> Result<Vec<u8>, &'static str> {
+    match prep.kind {
+        PreparedIndicesKind::Delta { mut deltas } => match prep.comp_type {
+            COMP_U8 => decode_delta_loop::<FmtU8, false>(&mut deltas, max_val),
+            COMP_U16 => decode_delta_loop::<FmtU16, false>(&mut deltas, max_val),
+            COMP_U32 => decode_delta_loop::<FmtU32, false>(&mut deltas, max_val),
+            _ => Err("idx comp_type"),
+        },
+        other => replay_prepared_with_sink(
+            PreparedIndices {
+                comp_type: prep.comp_type,
+                count: prep.count,
+                kind: other,
+            },
+            max_val,
+            &mut NoSink,
+        ),
+    }
+}
+
+/// Phase 2 of two-stage index decode: replays triangles ONCE, writing raw LE index bytes
+/// directly into a pre-sized `Vec<u8>`, validating `idx < vertex_count`, and building
+/// `Option<PredPlan>` inline in the same loop without allocating an intermediate `Vec<u32>`.
+#[allow(dead_code)]
+pub(crate) fn finish_indices_with_plan(
+    prep: PreparedIndices,
+    vertex_count: u32,
+    plan_mode: IndexPlanMode,
+) -> Result<(Vec<u8>, Option<PredPlan>), &'static str> {
+    if matches!(prep.kind, PreparedIndicesKind::Empty) {
+        return Ok((Vec::new(), None));
+    }
+    let comp_max = comp_max_val(prep.comp_type)?;
+    let max_val = resolve_max_val(comp_max, Some(vertex_count), prep.count)?;
+    let v_count = vertex_count as usize;
+    let effective_mode = if plan_mode == IndexPlanMode::None
+        || prep.count == 0
+        || !prep.count.is_multiple_of(3)
+        || v_count == 0
+        || v_count > MAX_ELEMS
+    {
+        IndexPlanMode::None
+    } else {
+        plan_mode
+    };
+
+    match effective_mode {
+        IndexPlanMode::None => {
+            let raw = replay_prepared_no_plan(prep, max_val)?;
+            Ok((raw, None))
+        }
+        IndexPlanMode::Neighbor => {
+            let mut sink = NeighborPlanSink::new(v_count);
+            let raw = replay_prepared_with_sink(prep, max_val, &mut sink)?;
+            Ok((raw, Some(sink.finish())))
+        }
+        IndexPlanMode::Full => {
+            let ntris = prep.count / 3;
+            let (raw, plan) = if ntris <= 5 {
+                let mut buf = [EMPTY_SMALL_EDGE; 32];
+                let cache = SmallEdgeCacheSlice::new(&mut buf);
+                let mut sink = FullPlanSink::new(v_count, cache);
+                let raw = replay_prepared_with_sink(prep, max_val, &mut sink)?;
+                (raw, sink.finish())
+            } else if ntris <= 21 {
+                let mut buf = [EMPTY_SMALL_EDGE; 128];
+                let cache = SmallEdgeCacheSlice::new(&mut buf);
+                let mut sink = FullPlanSink::new(v_count, cache);
+                let raw = replay_prepared_with_sink(prep, max_val, &mut sink)?;
+                (raw, sink.finish())
+            } else if ntris <= 42 {
+                let mut buf = [EMPTY_SMALL_EDGE; 256];
+                let cache = SmallEdgeCacheSlice::new(&mut buf);
+                let mut sink = FullPlanSink::new(v_count, cache);
+                let raw = replay_prepared_with_sink(prep, max_val, &mut sink)?;
+                (raw, sink.finish())
+            } else if ntris <= 170 {
+                let mut buf = vec![EMPTY_SMALL_EDGE; 1024];
+                let cache = SmallEdgeCacheSlice::new(&mut buf);
+                let mut sink = FullPlanSink::new(v_count, cache);
+                let raw = replay_prepared_with_sink(prep, max_val, &mut sink)?;
+                (raw, sink.finish())
+            } else {
+                let cache = FullEdgeCache::new();
+                let mut sink = FullPlanSink::new(v_count, cache);
+                let raw = replay_prepared_with_sink(prep, max_val, &mut sink)?;
+                (raw, sink.finish())
+            };
+            Ok((raw, Some(plan)))
+        }
+    }
+}
+
 fn decode_indices_inner(
     codec: u8,
     payload: &[u8],
@@ -2085,32 +2264,43 @@ fn decode_indices_inner(
     need_u32: bool,
     allow_par: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
-    let count_usize = count as usize;
-    if count_usize > MAX_ELEMS {
-        return Err("idx count");
+    let prep = prepare_indices_decode_with_par(codec, payload, comp_type, count, allow_par)?;
+    if matches!(prep.kind, PreparedIndicesKind::Empty) {
+        return Ok((Vec::new(), Vec::new()));
     }
-    match codec {
-        IDX_EMPTY => {
-            if comp_type != 0 || count != 0 || !payload.is_empty() {
-                return Err("idx empty");
-            }
-            Ok((Vec::new(), Vec::new()))
+    let comp_max = comp_max_val(prep.comp_type)?;
+    let max_val = resolve_max_val(comp_max, vertex_bound, prep.count)?;
+    if !need_u32 {
+        let raw = replay_prepared_no_plan(prep, max_val)?;
+        return Ok((raw, Vec::new()));
+    }
+    match prep.kind {
+        PreparedIndicesKind::Empty => Ok((Vec::new(), Vec::new())),
+        PreparedIndicesKind::Delta { mut deltas } => {
+            let raw = match prep.comp_type {
+                COMP_U8 => decode_delta_loop::<FmtU8, true>(&mut deltas, max_val)?,
+                COMP_U16 => decode_delta_loop::<FmtU16, true>(&mut deltas, max_val)?,
+                COMP_U32 => decode_delta_loop::<FmtU32, true>(&mut deltas, max_val)?,
+                _ => return Err("idx comp_type"),
+            };
+            Ok((raw, deltas))
         }
-        IDX_FIFO_HWM => {
-            decode_fifo_hwm(payload, comp_type, count_usize, vertex_bound, need_u32, allow_par)
+        other => {
+            let mut indices = vec![0u32; prep.count];
+            let mut sink = U32SliceSink {
+                iter: indices.chunks_exact_mut(3),
+            };
+            let raw = replay_prepared_with_sink(
+                PreparedIndices {
+                    comp_type: prep.comp_type,
+                    count: prep.count,
+                    kind: other,
+                },
+                max_val,
+                &mut sink,
+            )?;
+            Ok((raw, indices))
         }
-        IDX_DELTA => {
-            decode_delta(payload, comp_type, count_usize, vertex_bound, need_u32, allow_par)
-        }
-        IDX_MESHLET_STRIP => decode_meshlet_strip(
-            payload,
-            comp_type,
-            count_usize,
-            vertex_bound,
-            need_u32,
-            allow_par,
-        ),
-        _ => Err("idx codec"),
     }
 }
 
@@ -2147,6 +2337,7 @@ pub fn decode_indices_bounded(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn decode_indices_bounded_with_par(
     codec: u8,
     payload: &[u8],
@@ -2253,18 +2444,26 @@ const EMPTY_SMALL_EDGE: SmallEdgeEntry = SmallEdgeEntry {
     _pad: 0,
 };
 
-struct SmallEdgeCache<'a, const N: usize> {
-    table: &'a mut [SmallEdgeEntry; N],
+struct SmallEdgeCacheSlice<'a> {
+    table: &'a mut [SmallEdgeEntry],
+    mask: usize,
 }
 
-impl<const N: usize> SmallEdgeCache<'_, N> {
+impl<'a> SmallEdgeCacheSlice<'a> {
+    #[inline]
+    fn new(table: &'a mut [SmallEdgeEntry]) -> Self {
+        debug_assert!(table.len().is_power_of_two());
+        let mask = table.len() - 1;
+        Self { table, mask }
+    }
+
     #[inline(always)]
     fn insert_ordered(&mut self, p: u32, q: u32, opp: u32) {
         let (lo, hi) = if p < q { (p, q) } else { (q, p) };
         let h = edge_hash(lo, hi);
         let h1 = (h as u16) + 1;
         let key = pack_edge_u64(lo, hi);
-        let mask = N - 1;
+        let mask = self.mask;
         let mut idx = h & mask;
         loop {
             let sh = self.table[idx].slot_h1;
@@ -2282,13 +2481,13 @@ impl<const N: usize> SmallEdgeCache<'_, N> {
     }
 }
 
-impl<const N: usize> EdgeCache for SmallEdgeCache<'_, N> {
+impl EdgeCache for SmallEdgeCacheSlice<'_> {
     #[inline(always)]
     fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
         let h = edge_hash(lo, hi);
         let h1 = (h as u16) + 1;
         let key = pack_edge_u64(lo, hi);
-        let mask = N - 1;
+        let mask = self.mask;
         let mut idx = h & mask;
         loop {
             let e = self.table[idx];
@@ -2370,17 +2569,45 @@ fn para_or_mid<C: EdgeCache>(cache: &C, u: u32, v: u32, w: u32) -> PredOp {
     PredOp::new(w, 2, u, v, 0)
 }
 
-fn build_pred_plan_with_cache<C: EdgeCache>(
-    indices: &[u32],
-    v_count: usize,
-    cache: &mut C,
-) -> PredPlan {
-    let mut seen_buf = vec![false; v_count];
-    let seen = &mut seen_buf[..v_count];
-    let mut ops = Vec::with_capacity(v_count);
+struct FullPlanSink<C: EdgeCache> {
+    seen: Vec<bool>,
+    ops: Vec<PredOp>,
+    cache: C,
+}
 
-    for tri in indices.chunks_exact(3) {
-        let (a, b, c) = (tri[0], tri[1], tri[2]);
+impl<C: EdgeCache> FullPlanSink<C> {
+    fn new(v_count: usize, cache: C) -> Self {
+        Self {
+            seen: vec![false; v_count],
+            ops: Vec::with_capacity(v_count),
+            cache,
+        }
+    }
+
+    #[inline(always)]
+    fn is_complete(&self) -> bool {
+        self.ops.len() == self.seen.len()
+    }
+
+    fn finish(mut self) -> PredPlan {
+        if self.ops.len() < self.seen.len() {
+            for (v, &was_seen) in self.seen.iter().enumerate() {
+                if !was_seen {
+                    self.ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
+                }
+            }
+        }
+        PredPlan { ops: self.ops }
+    }
+}
+
+impl<C: EdgeCache> TriSink for FullPlanSink<C> {
+    #[inline(always)]
+    fn push_tri(&mut self, a: u32, b: u32, c: u32) {
+        if self.ops.len() == self.seen.len() {
+            return;
+        }
+        let seen = self.seen.as_mut_slice();
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
         let mut sa = seen[au];
         let mut sb = seen[bu];
@@ -2390,7 +2617,7 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
             // (u = a, v = b, w = c)
             if !sc {
                 let op = if sa && sb {
-                    para_or_mid(cache, a, b, c)
+                    para_or_mid(&self.cache, a, b, c)
                 } else if sa {
                     PredOp::new(c, 1, a, 0, 0)
                 } else if sb {
@@ -2399,7 +2626,7 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
                     PredOp::new(c, 0, 0, 0, 0)
                 };
                 seen[cu] = true;
-                ops.push(op);
+                self.ops.push(op);
                 sa |= a == c;
                 sb |= b == c;
             }
@@ -2407,54 +2634,76 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
             // (u = b, v = c, w = a): seen[cu] is guaranteed true.
             if !sa {
                 let op = if sb {
-                    para_or_mid(cache, b, c, a)
+                    para_or_mid(&self.cache, b, c, a)
                 } else {
                     PredOp::new(a, 1, c, 0, 0)
                 };
                 seen[au] = true;
-                ops.push(op);
+                self.ops.push(op);
                 sb |= b == a;
             }
 
             // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
             if !sb {
-                let op = para_or_mid(cache, c, a, b);
+                let op = para_or_mid(&self.cache, c, a, b);
                 seen[bu] = true;
-                ops.push(op);
+                self.ops.push(op);
             }
 
-            if ops.len() == v_count {
-                return PredPlan { ops };
+            if self.ops.len() == seen.len() {
+                return;
             }
         }
 
         if (a != b) & (b != c) & (a != c) {
-            cache.insert_tri(a, b, c);
+            self.cache.insert_tri(a, b, c);
         }
     }
-
-    for (v, &was_seen) in seen.iter().enumerate() {
-        if !was_seen {
-            ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
-        }
-    }
-
-    PredPlan { ops }
 }
 
-fn build_pred_plan_neighbor_inner(indices: &[u32], v_count: usize) -> PredPlan {
-    let mut seen_buf = vec![false; v_count];
-    let seen = &mut seen_buf[..v_count];
-    let mut ops = Vec::with_capacity(v_count);
+struct NeighborPlanSink {
+    seen: Vec<bool>,
+    ops: Vec<PredOp>,
+}
 
-    for tri in indices.chunks_exact(3) {
-        let (a, b, c) = (tri[0], tri[1], tri[2]);
+impl NeighborPlanSink {
+    fn new(v_count: usize) -> Self {
+        Self {
+            seen: vec![false; v_count],
+            ops: Vec::with_capacity(v_count),
+        }
+    }
+
+    #[inline(always)]
+    fn is_complete(&self) -> bool {
+        self.ops.len() == self.seen.len()
+    }
+
+    fn finish(mut self) -> PredPlan {
+        if self.ops.len() < self.seen.len() {
+            for (v, &was_seen) in self.seen.iter().enumerate() {
+                if !was_seen {
+                    self.ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
+                }
+            }
+        }
+        PredPlan { ops: self.ops }
+    }
+}
+
+impl TriSink for NeighborPlanSink {
+    #[inline(always)]
+    fn push_tri(&mut self, a: u32, b: u32, c: u32) {
+        if self.ops.len() == self.seen.len() {
+            return;
+        }
+        let seen = self.seen.as_mut_slice();
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
         let mut sa = seen[au];
         let mut sb = seen[bu];
         let sc = seen[cu];
         if sa & sb & sc {
-            continue;
+            return;
         }
 
         // (u = a, v = b, w = c)
@@ -2467,7 +2716,7 @@ fn build_pred_plan_neighbor_inner(indices: &[u32], v_count: usize) -> PredPlan {
                 PredOp::new(c, 0, 0, 0, 0)
             };
             seen[cu] = true;
-            ops.push(op);
+            self.ops.push(op);
             sa |= a == c;
             sb |= b == c;
         }
@@ -2476,31 +2725,46 @@ fn build_pred_plan_neighbor_inner(indices: &[u32], v_count: usize) -> PredPlan {
         if !sa {
             let pred_a = if sb { b } else { c };
             seen[au] = true;
-            ops.push(PredOp::new(a, 1, pred_a, 0, 0));
+            self.ops.push(PredOp::new(a, 1, pred_a, 0, 0));
             sb |= b == a;
         }
 
         // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
         if !sb {
             seen[bu] = true;
-            ops.push(PredOp::new(b, 1, c, 0, 0));
-        }
-
-        if ops.len() == v_count {
-            return PredPlan { ops };
+            self.ops.push(PredOp::new(b, 1, c, 0, 0));
         }
     }
+}
 
-    for (v, &was_seen) in seen.iter().enumerate() {
-        if !was_seen {
-            ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
+fn build_pred_plan_with_cache<C: EdgeCache>(
+    indices: &[u32],
+    v_count: usize,
+    cache: C,
+) -> PredPlan {
+    let mut sink = FullPlanSink::new(v_count, cache);
+    for tri in indices.chunks_exact(3) {
+        sink.push_tri(tri[0], tri[1], tri[2]);
+        if sink.is_complete() {
+            break;
         }
     }
+    sink.finish()
+}
 
-    PredPlan { ops }
+fn build_pred_plan_neighbor_inner(indices: &[u32], v_count: usize) -> PredPlan {
+    let mut sink = NeighborPlanSink::new(v_count);
+    for tri in indices.chunks_exact(3) {
+        sink.push_tri(tri[0], tri[1], tri[2]);
+        if sink.is_complete() {
+            break;
+        }
+    }
+    sink.finish()
 }
 
 /// Build a neighbor-only prediction plan when caller has already validated all indices `< vertex_count`.
+#[allow(dead_code)]
 pub(crate) fn build_pred_plan_neighbor_bounded(
     indices: &[u32],
     vertex_count: u32,
@@ -2533,34 +2797,26 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
 fn build_pred_plan_inner(indices: &[u32], v_count: usize) -> PredPlan {
     let ntris = indices.len() / 3;
     if ntris == 1 {
-        let mut cache = NoEdgeCache;
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(indices, v_count, NoEdgeCache)
     } else if ntris <= 5 {
         let mut buf = [EMPTY_SMALL_EDGE; 32];
-        let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(indices, v_count, SmallEdgeCacheSlice::new(&mut buf))
     } else if ntris <= 21 {
         let mut buf = [EMPTY_SMALL_EDGE; 128];
-        let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(indices, v_count, SmallEdgeCacheSlice::new(&mut buf))
     } else if ntris <= 42 {
         let mut buf = [EMPTY_SMALL_EDGE; 256];
-        let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(indices, v_count, SmallEdgeCacheSlice::new(&mut buf))
     } else if ntris <= 170 {
-        let mut buf: Box<[SmallEdgeEntry; 1024]> = vec![EMPTY_SMALL_EDGE; 1024]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!());
-        let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        let mut buf = vec![EMPTY_SMALL_EDGE; 1024];
+        build_pred_plan_with_cache(indices, v_count, SmallEdgeCacheSlice::new(&mut buf))
     } else {
-        let mut cache = FullEdgeCache::new();
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(indices, v_count, FullEdgeCache::new())
     }
 }
 
 /// Build a full prediction plan when caller has already validated all indices `< vertex_count`.
+#[allow(dead_code)]
 pub(crate) fn build_pred_plan_bounded(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     let v_count = vertex_count as usize;
     if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
@@ -3413,5 +3669,194 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fused_prepare_and_finish_bit_identical_all_codecs_and_modes() {
+        let assert_fused_parity = |codec: u8, payload: &[u8], comp_type: u32, count: u32, vcount: u32| {
+            let (exp_raw, exp_idx) =
+                decode_indices_bounded(codec, payload, comp_type, count, vcount, true).unwrap();
+            let exp_full = build_pred_plan_bounded(&exp_idx, vcount);
+            let exp_nbr = build_pred_plan_neighbor_bounded(&exp_idx, vcount);
+
+            for allow_par in [false, true] {
+                for (mode, exp_plan) in [
+                    (IndexPlanMode::None, &None),
+                    (IndexPlanMode::Neighbor, &exp_nbr),
+                    (IndexPlanMode::Full, &exp_full),
+                ] {
+                    let prep =
+                        prepare_indices_decode_with_par(codec, payload, comp_type, count, allow_par)
+                            .unwrap();
+                    let (got_raw, got_plan) =
+                        finish_indices_with_plan(prep, vcount, mode).unwrap();
+                    assert_eq!(got_raw, exp_raw);
+                    assert_eq!(&got_plan, exp_plan);
+                }
+            }
+        };
+
+        let recoil = RecoilConfig::auto();
+
+        // 1. IDX_EMPTY across all modes and vertex counts (0 and non-zero).
+        for vc in [0u32, 1, 16] {
+            assert_fused_parity(IDX_EMPTY, &[], 0, 0, vc);
+        }
+
+        // 2. u8 / u16 / u32 across IDX_FIFO_HWM, IDX_MESHLET_STRIP, and IDX_DELTA (triangles),
+        //    both exact vertex_count and extra unvisited vertices.
+        let tris_u8 = vec![0u8, 1, 2, 2, 1, 3, 3, 1, 4, 4, 2, 0];
+        let tris_u16: Vec<u16> = make_grid_tris(14, 14).into_iter().map(|v| v as u16).collect();
+        let tris_u32 = make_grid_tris(16, 16);
+
+        let typed_cases: Vec<(u32, Vec<u8>, u32, u32)> = vec![
+            (COMP_U8, tris_u8.clone(), tris_u8.len() as u32, 5),
+            (COMP_U16, pack_u16(&tris_u16), tris_u16.len() as u32, 15 * 15),
+            (COMP_U32, pack_u32(&tris_u32), tris_u32.len() as u32, 17 * 17),
+        ];
+
+        for (comp_type, raw, count, min_vc) in typed_cases {
+            for idx_mode in [IndexMode::FifoOnly, IndexMode::Meshlets] {
+                let (codec, payload, _) =
+                    encode_indices_with_options(&raw, comp_type, DRAW_TRIANGLES, idx_mode, recoil)
+                        .unwrap();
+                // Exact vertex_count (hits early-complete path) and padded vertex_count (hits trailing unvisited sweep).
+                assert_fused_parity(codec, &payload, comp_type, count, min_vc);
+                assert_fused_parity(codec, &payload, comp_type, count, min_vc + 19);
+
+                // Out-of-bounds vertex_count and vertex_count == 0 must fail identically.
+                for mode in [IndexPlanMode::None, IndexPlanMode::Neighbor, IndexPlanMode::Full] {
+                    let prep_oob =
+                        prepare_indices_decode_with_par(codec, &payload, comp_type, count, false)
+                            .unwrap();
+                    assert_eq!(
+                        finish_indices_with_plan(prep_oob, min_vc - 1, mode).unwrap_err(),
+                        "idx range"
+                    );
+                    let prep_zero =
+                        prepare_indices_decode_with_par(codec, &payload, comp_type, count, false)
+                            .unwrap();
+                    assert_eq!(
+                        finish_indices_with_plan(prep_zero, 0, mode).unwrap_err(),
+                        "idx range"
+                    );
+                }
+
+                // Trailing byte rejected in Phase 1.
+                let mut trailing = payload.clone();
+                trailing.push(0);
+                assert!(
+                    prepare_indices_decode_with_par(codec, &trailing, comp_type, count, false)
+                        .is_err()
+                );
+            }
+
+            // IDX_DELTA encoding triangle buffers (draw_mode = 1 forces IDX_DELTA on multiple-of-3 counts).
+            let (codec, payload, _) =
+                encode_indices_with_options(&raw, comp_type, 1, IndexMode::Auto, recoil).unwrap();
+            assert_eq!(codec, IDX_DELTA);
+            assert_fused_parity(codec, &payload, comp_type, count, min_vc);
+            assert_fused_parity(codec, &payload, comp_type, count, min_vc + 13);
+
+            for mode in [IndexPlanMode::None, IndexPlanMode::Neighbor, IndexPlanMode::Full] {
+                let prep_oob =
+                    prepare_indices_decode_with_par(codec, &payload, comp_type, count, false)
+                        .unwrap();
+                assert_eq!(
+                    finish_indices_with_plan(prep_oob, min_vc - 1, mode).unwrap_err(),
+                    "idx range"
+                );
+            }
+        }
+
+        // 3. Non-multiple-of-3 and empty IDX_DELTA must skip PredPlan cleanly (None).
+        let lines = vec![0u16, 1, 1, 2, 2, 7, 7, 3];
+        let raw_lines = pack_u16(&lines);
+        let (c_lines, p_lines, _) =
+            encode_indices_with_options(&raw_lines, COMP_U16, 1, IndexMode::Auto, recoil).unwrap();
+        assert_eq!(c_lines, IDX_DELTA);
+        assert_fused_parity(c_lines, &p_lines, COMP_U16, lines.len() as u32, 10);
+
+        let (c_zero, p_zero, _) =
+            encode_indices_with_options(&[], COMP_U16, 1, IndexMode::Auto, recoil).unwrap();
+        assert_eq!(c_zero, IDX_DELTA);
+        assert_fused_parity(c_zero, &p_zero, COMP_U16, 0, 0);
+        assert_fused_parity(c_zero, &p_zero, COMP_U16, 0, 8);
+
+        // 4. Degenerate triangles (a==b, a==c, b==c, a==b==c), duplicates, non-manifold edges,
+        //    and unvisited vertex gaps across all 3 codecs.
+        let tricky: Vec<u32> = vec![
+            0, 1, 2, 2, 1, 3, 4, 4, 5, 6, 6, 6, 0, 1, 7, 7, 0, 8, 9, 10, 9, 11, 12, 12, 15, 1, 15,
+        ];
+        let raw_tricky = pack_u32(&tricky);
+        for (draw_mode, idx_mode) in [
+            (DRAW_TRIANGLES, IndexMode::FifoOnly),
+            (DRAW_TRIANGLES, IndexMode::Meshlets),
+            (1, IndexMode::Auto),
+        ] {
+            let (codec, payload, _) =
+                encode_indices_with_options(&raw_tricky, COMP_U32, draw_mode, idx_mode, recoil)
+                    .unwrap();
+            // Vertices 13, 14, 16..20 are unvisited.
+            assert_fused_parity(codec, &payload, COMP_U32, tricky.len() as u32, 20);
+        }
+
+        // 5. Tiered edge-cache boundary sweep (1..=300 tris) + explicit 12-bit hash collision.
+        let big_grid = make_grid_tris(20, 20); // 800 tris, 441 verts
+        for ntris in [1usize, 2, 5, 6, 21, 22, 42, 43, 85, 170, 171, 300] {
+            let slice = &big_grid[..ntris * 3];
+            let raw = pack_u32(slice);
+            for (draw_mode, idx_mode) in [
+                (DRAW_TRIANGLES, IndexMode::FifoOnly),
+                (DRAW_TRIANGLES, IndexMode::Meshlets),
+                (1, IndexMode::Auto),
+            ] {
+                let (codec, payload, _) =
+                    encode_indices_with_options(&raw, COMP_U32, draw_mode, idx_mode, recoil)
+                        .unwrap();
+                assert_fused_parity(codec, &payload, COMP_U32, slice.len() as u32, 441);
+            }
+        }
+
+        let target_h = edge_hash(0, 1);
+        let mut coll = None;
+        'outer: for p in 4u32..500 {
+            for q in (p + 1)..500 {
+                if edge_hash(p, q) == target_h {
+                    coll = Some((p, q));
+                    break 'outer;
+                }
+            }
+        }
+        let (cp, cq) = coll.expect("12-bit hash collision exists");
+        let coll_tris = vec![0u32, 1, 2, cp, cq, cq + 1, 1, 0, 3];
+        let raw_coll = pack_u32(&coll_tris);
+        for (draw_mode, idx_mode) in [
+            (DRAW_TRIANGLES, IndexMode::FifoOnly),
+            (DRAW_TRIANGLES, IndexMode::Meshlets),
+            (1, IndexMode::Auto),
+        ] {
+            let (codec, payload, _) =
+                encode_indices_with_options(&raw_coll, COMP_U32, draw_mode, idx_mode, recoil)
+                    .unwrap();
+            assert_fused_parity(codec, &payload, COMP_U32, coll_tris.len() as u32, cq + 3);
+        }
+
+        // 6. vertex_count > MAX_ELEMS skips PredPlan cleanly (returns None, matching build_pred_plan_bounded).
+        let tiny = vec![0u8, 1, 2];
+        let (c_tiny, p_tiny, _) = encode_indices_with_options(
+            &tiny,
+            COMP_U8,
+            DRAW_TRIANGLES,
+            IndexMode::FifoOnly,
+            recoil,
+        )
+        .unwrap();
+        let prep =
+            prepare_indices_decode_with_par(c_tiny, &p_tiny, COMP_U8, 3, false).unwrap();
+        let (got_raw, got_plan) =
+            finish_indices_with_plan(prep, (MAX_ELEMS as u32) + 1, IndexPlanMode::Full).unwrap();
+        assert_eq!(got_raw, tiny);
+        assert!(got_plan.is_none());
     }
 }

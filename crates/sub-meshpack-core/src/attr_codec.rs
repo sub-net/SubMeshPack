@@ -787,7 +787,7 @@ fn encode_quant_channels(
 
 #[inline(always)]
 fn unzigzag_u16_lossy(z: u16) -> u16 {
-    unzigzag_u32(u32::from(z)) as u16
+    (z >> 1) ^ 0u16.wrapping_sub(z & 1)
 }
 
 enum RawU16Iter<'a> {
@@ -833,62 +833,119 @@ fn fill_quant_delta_chunk(
     dst: &mut [u16],
 ) {
     let len = dst.len();
-    let mut p = *prev;
-    match raw {
-        DecodedU16s::Lane1(l0) => {
-            // Every byte is <= 255 <= 4095 <= qmax (MIN_QUANT_BITS == 12), so range check is redundant.
-            let s0 = &l0.as_slice()[offset..offset + len];
-            if full_u16 {
+    #[cfg(feature = "simd")]
+    {
+        match raw {
+            DecodedU16s::Lane1(l0) => {
+                // Every byte is <= 255 <= 4095 <= qmax (MIN_QUANT_BITS == 12), so range check is redundant.
+                let s0 = &l0.as_slice()[offset..offset + len];
                 for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
-                    p = p.wrapping_add(unzigzag_u16_lossy(u16::from(b0)));
-                    *out = p;
+                    *out = unzigzag_u16_lossy(u16::from(b0));
                 }
-            } else {
-                for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
-                    p = p.wrapping_add(unzigzag_u16_lossy(u16::from(b0))) & mask;
-                    *out = p;
+            }
+            DecodedU16s::Lane2(l0, l1) => {
+                let s0 = &l0.as_slice()[offset..offset + len];
+                let s1 = &l1.as_slice()[offset..offset + len];
+                if full_u16 {
+                    for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                        let z = u16::from(b0) | (u16::from(b1) << 8);
+                        *out = unzigzag_u16_lossy(z);
+                    }
+                } else {
+                    let mut or_acc = *z_or;
+                    for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                        let z = u16::from(b0) | (u16::from(b1) << 8);
+                        or_acc |= z;
+                        *out = unzigzag_u16_lossy(z);
+                    }
+                    *z_or = or_acc;
+                }
+            }
+            DecodedU16s::Vec(v) => {
+                let sv = &v[offset..offset + len];
+                if full_u16 {
+                    for (out, &z) in dst.iter_mut().zip(sv.iter()) {
+                        *out = unzigzag_u16_lossy(z);
+                    }
+                } else {
+                    let mut or_acc = *z_or;
+                    for (out, &z) in dst.iter_mut().zip(sv.iter()) {
+                        or_acc |= z;
+                        *out = unzigzag_u16_lossy(z);
+                    }
+                    *z_or = or_acc;
                 }
             }
         }
-        DecodedU16s::Lane2(l0, l1) => {
-            let s0 = &l0.as_slice()[offset..offset + len];
-            let s1 = &l1.as_slice()[offset..offset + len];
-            if full_u16 {
-                for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
-                    let z = u16::from(b0) | (u16::from(b1) << 8);
-                    p = p.wrapping_add(unzigzag_u16_lossy(z));
-                    *out = p;
-                }
-            } else {
-                let mut or_acc = *z_or;
-                for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
-                    let z = u16::from(b0) | (u16::from(b1) << 8);
-                    or_acc |= z;
-                    p = p.wrapping_add(unzigzag_u16_lossy(z)) & mask;
-                    *out = p;
-                }
-                *z_or = or_acc;
+        let mut end_p = crate::simd::prefix_sum_u16_wrapping(dst, *prev);
+        if !full_u16 {
+            for slot in dst.iter_mut() {
+                *slot &= mask;
             }
+            end_p &= mask;
         }
-        DecodedU16s::Vec(v) => {
-            let sv = &v[offset..offset + len];
-            if full_u16 {
-                for (out, &z) in dst.iter_mut().zip(sv.iter()) {
-                    p = p.wrapping_add(unzigzag_u16_lossy(z));
-                    *out = p;
-                }
-            } else {
-                let mut or_acc = *z_or;
-                for (out, &z) in dst.iter_mut().zip(sv.iter()) {
-                    or_acc |= z;
-                    p = p.wrapping_add(unzigzag_u16_lossy(z)) & mask;
-                    *out = p;
-                }
-                *z_or = or_acc;
-            }
-        }
+        *prev = end_p;
     }
-    *prev = p;
+
+    #[cfg(not(feature = "simd"))]
+    {
+        let mut p = *prev;
+        match raw {
+            DecodedU16s::Lane1(l0) => {
+                // Every byte is <= 255 <= 4095 <= qmax (MIN_QUANT_BITS == 12), so range check is redundant.
+                let s0 = &l0.as_slice()[offset..offset + len];
+                if full_u16 {
+                    for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
+                        p = p.wrapping_add(unzigzag_u16_lossy(u16::from(b0)));
+                        *out = p;
+                    }
+                } else {
+                    for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
+                        p = p.wrapping_add(unzigzag_u16_lossy(u16::from(b0))) & mask;
+                        *out = p;
+                    }
+                }
+            }
+            DecodedU16s::Lane2(l0, l1) => {
+                let s0 = &l0.as_slice()[offset..offset + len];
+                let s1 = &l1.as_slice()[offset..offset + len];
+                if full_u16 {
+                    for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                        let z = u16::from(b0) | (u16::from(b1) << 8);
+                        p = p.wrapping_add(unzigzag_u16_lossy(z));
+                        *out = p;
+                    }
+                } else {
+                    let mut or_acc = *z_or;
+                    for (out, (&b0, &b1)) in dst.iter_mut().zip(s0.iter().zip(s1.iter())) {
+                        let z = u16::from(b0) | (u16::from(b1) << 8);
+                        or_acc |= z;
+                        p = p.wrapping_add(unzigzag_u16_lossy(z)) & mask;
+                        *out = p;
+                    }
+                    *z_or = or_acc;
+                }
+            }
+            DecodedU16s::Vec(v) => {
+                let sv = &v[offset..offset + len];
+                if full_u16 {
+                    for (out, &z) in dst.iter_mut().zip(sv.iter()) {
+                        p = p.wrapping_add(unzigzag_u16_lossy(z));
+                        *out = p;
+                    }
+                } else {
+                    let mut or_acc = *z_or;
+                    for (out, &z) in dst.iter_mut().zip(sv.iter()) {
+                        or_acc |= z;
+                        p = p.wrapping_add(unzigzag_u16_lossy(z)) & mask;
+                        *out = p;
+                    }
+                    *z_or = or_acc;
+                }
+            }
+        }
+        *prev = p;
+    }
 }
 
 #[inline(always)]
@@ -1252,25 +1309,52 @@ fn decode_quant_channel_delta_vec(
     let mask = qmax_u32 as u16;
     match raw {
         DecodedU16s::Vec(mut zz) => {
-            let mut prev = 0u16;
-            if full_u16 {
-                for slot in &mut zz {
-                    prev = prev.wrapping_add(unzigzag_u16_lossy(*slot));
-                    *slot = prev;
+            #[cfg(feature = "simd")]
+            {
+                if full_u16 {
+                    for slot in &mut zz {
+                        *slot = unzigzag_u16_lossy(*slot);
+                    }
+                    let _ = crate::simd::prefix_sum_u16_wrapping(&mut zz, 0);
+                } else {
+                    let mut z_or = 0u16;
+                    for slot in &mut zz {
+                        let z = *slot;
+                        z_or |= z;
+                        *slot = unzigzag_u16_lossy(z);
+                    }
+                    if u32::from(z_or) > qmax_u32 {
+                        return Err("quant range");
+                    }
+                    let _ = crate::simd::prefix_sum_u16_wrapping(&mut zz, 0);
+                    for slot in &mut zz {
+                        *slot &= mask;
+                    }
                 }
-            } else {
-                let mut z_or = 0u16;
-                for slot in &mut zz {
-                    let z = *slot;
-                    z_or |= z;
-                    prev = prev.wrapping_add(unzigzag_u16_lossy(z)) & mask;
-                    *slot = prev;
-                }
-                if u32::from(z_or) > qmax_u32 {
-                    return Err("quant range");
-                }
+                Ok(zz)
             }
-            Ok(zz)
+            #[cfg(not(feature = "simd"))]
+            {
+                let mut prev = 0u16;
+                if full_u16 {
+                    for slot in &mut zz {
+                        prev = prev.wrapping_add(unzigzag_u16_lossy(*slot));
+                        *slot = prev;
+                    }
+                } else {
+                    let mut z_or = 0u16;
+                    for slot in &mut zz {
+                        let z = *slot;
+                        z_or |= z;
+                        prev = prev.wrapping_add(unzigzag_u16_lossy(z)) & mask;
+                        *slot = prev;
+                    }
+                    if u32::from(z_or) > qmax_u32 {
+                        return Err("quant range");
+                    }
+                }
+                Ok(zz)
+            }
         }
         other => {
             let mut out = vec![0u16; count];
@@ -1912,13 +1996,13 @@ fn build_padded_palette<const STRIDE: usize>(
     (pal, cap - 1)
 }
 
-fn gather_palette_fixed<const STRIDE: usize>(
-    pal_f32_bytes: &[u8],
+#[inline]
+fn gather_palette_chunk<const STRIDE: usize>(
+    pal: &[[u8; STRIDE]],
+    mask: usize,
     ids: &[u16],
-    pal_len: usize,
-) -> Vec<u8> {
-    let (pal, mask) = build_padded_palette::<STRIDE>(pal_f32_bytes, pal_len);
-    let mut out = vec![0u8; ids.len() * STRIDE];
+    out: &mut [u8],
+) {
     let mut id_chunks = ids.chunks_exact(4);
     let mut out_chunks = out.chunks_exact_mut(STRIDE * 4);
     for (ic, oc) in id_chunks.by_ref().zip(out_chunks.by_ref()) {
@@ -1938,6 +2022,28 @@ fn gather_palette_fixed<const STRIDE: usize>(
     {
         dst.copy_from_slice(&pal[usize::from(id) & mask]);
     }
+}
+
+fn gather_palette_fixed<const STRIDE: usize>(
+    pal_f32_bytes: &[u8],
+    ids: &[u16],
+    pal_len: usize,
+    allow_inner_par: bool,
+) -> Vec<u8> {
+    let (pal, mask) = build_padded_palette::<STRIDE>(pal_f32_bytes, pal_len);
+    let mut out = vec![0u8; ids.len() * STRIDE];
+    #[cfg(feature = "parallel")]
+    if allow_inner_par && ids.len() >= 32_768 {
+        use rayon::prelude::*;
+        const CHUNK_VERTS: usize = 16_384;
+        out.par_chunks_mut(CHUNK_VERTS * STRIDE)
+            .zip(ids.par_chunks(CHUNK_VERTS))
+            .for_each(|(oc, ic)| gather_palette_chunk::<STRIDE>(&pal, mask, ic, oc));
+        return out;
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = allow_inner_par;
+    gather_palette_chunk::<STRIDE>(&pal, mask, ids, &mut out);
     out
 }
 
@@ -2089,6 +2195,7 @@ fn prepare_quant_palette<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_quant_palette(
     ncomp: usize,
     count: usize,
@@ -2097,14 +2204,15 @@ fn finish_quant_palette(
     cmds_slice: &[u8],
     miss_u16s: &[u16],
     pred_plan: Option<&PredPlan>,
+    allow_inner_par: bool,
 ) -> Result<Vec<u8>, &'static str> {
     if let Some(plan) = pred_plan {
         let ids = decode_palette_ids_plan(count, pal_len, cmds_slice, miss_u16s, plan)?;
         Ok(match ncomp {
-            2 => gather_palette_fixed::<8>(pal_f32_bytes, &ids, pal_len),
-            3 => gather_palette_fixed::<12>(pal_f32_bytes, &ids, pal_len),
-            4 => gather_palette_fixed::<16>(pal_f32_bytes, &ids, pal_len),
-            _ => gather_palette_fixed::<4>(pal_f32_bytes, &ids, pal_len),
+            2 => gather_palette_fixed::<8>(pal_f32_bytes, &ids, pal_len, allow_inner_par),
+            3 => gather_palette_fixed::<12>(pal_f32_bytes, &ids, pal_len, allow_inner_par),
+            4 => gather_palette_fixed::<16>(pal_f32_bytes, &ids, pal_len, allow_inner_par),
+            _ => gather_palette_fixed::<4>(pal_f32_bytes, &ids, pal_len, allow_inner_par),
         })
     } else {
         match ncomp {
@@ -2132,6 +2240,7 @@ fn decode_quant_palette(
         p.cmds.as_slice(),
         &p.miss_u16s,
         pred_plan,
+        allow_par,
     )
 }
 
@@ -2590,6 +2699,79 @@ fn fill_oct_delta_chunk(
     let len = dst.len();
     let mut p = *prev;
     let mut mx = *max_seen;
+
+    // Under `simd`, use SIMD wrapping u16 prefix-sum over safe sub-chunks where
+    // `|prev| + sub_len * m <= i16::MAX` (oct8: 129*127 = 16383 <= 32767;
+    // oct10: 33*511 = 16863 <= 32767), then reduce mod `w = 2^B - 1` via bit-shift + add.
+    #[cfg(feature = "simd")]
+    if (m == 127 || m == 511) && len >= 16 {
+        let sub_cap = if m == 127 { 128usize } else { 32usize };
+        let mut tmp = [0u16; 128];
+        let mut pos = 0usize;
+        while pos < len {
+            let n = (len - pos).min(sub_cap);
+            let src_off = offset + pos;
+            match raw {
+                DecodedU16s::Lane1(l0) => {
+                    for (t, &b0) in tmp[..n]
+                        .iter_mut()
+                        .zip(l0.as_slice()[src_off..src_off + n].iter())
+                    {
+                        let z = u16::from(b0);
+                        if z > mx {
+                            mx = z;
+                        }
+                        *t = unzigzag_u16_lossy(z);
+                    }
+                }
+                DecodedU16s::Lane2(l0, l1) => {
+                    let s0 = &l0.as_slice()[src_off..src_off + n];
+                    let s1 = &l1.as_slice()[src_off..src_off + n];
+                    for (t, (&b0, &b1)) in tmp[..n].iter_mut().zip(s0.iter().zip(s1.iter())) {
+                        let z = u16::from(b0) | (u16::from(b1) << 8);
+                        if z > mx {
+                            mx = z;
+                        }
+                        *t = unzigzag_u16_lossy(z);
+                    }
+                }
+                DecodedU16s::Vec(v) => {
+                    for (t, &z) in tmp[..n].iter_mut().zip(v[src_off..src_off + n].iter()) {
+                        if z > mx {
+                            mx = z;
+                        }
+                        *t = unzigzag_u16_lossy(z);
+                    }
+                }
+            }
+            let _ = crate::simd::prefix_sum_u16_wrapping(&mut tmp[..n], p as u16);
+            if m == 127 {
+                // |S_j| <= 16383; bias = 65*255 + 127 = 16702 => u in [319, 33085],
+                // t = (u & 255) + (u >> 8) in [1, 384] < 2*255.
+                for (out, &s) in dst[pos..pos + n].iter_mut().zip(tmp[..n].iter()) {
+                    let u = s.wrapping_add(16_702u16);
+                    let t = (u & 255) + (u >> 8);
+                    let rem = if t >= 255 { t - 255 } else { t };
+                    *out = (rem as i16) - 127;
+                }
+            } else {
+                // |S_j| <= 16863; bias = 17*1023 + 511 = 17902 => u in [1039, 34765],
+                // t = (u & 1023) + (u >> 10) in [1, 1056] < 2*1023.
+                for (out, &s) in dst[pos..pos + n].iter_mut().zip(tmp[..n].iter()) {
+                    let u = s.wrapping_add(17_902u16);
+                    let t = (u & 1023) + (u >> 10);
+                    let rem = if t >= 1023 { t - 1023 } else { t };
+                    *out = (rem as i16) - 511;
+                }
+            }
+            p = dst[pos + n - 1];
+            pos += n;
+        }
+        *prev = p;
+        *max_seen = mx;
+        return;
+    }
+
     match raw {
         DecodedU16s::Lane1(l0) => {
             for (out, &b0) in dst.iter_mut().zip(l0.as_slice()[offset..offset + len].iter()) {
@@ -3514,6 +3696,7 @@ pub(crate) fn finish_attr_decode(
     prepared: PreparedAttr<'_>,
     count: u32,
     pred_plan: Option<&PredPlan>,
+    allow_inner_par: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let count_u = count as usize;
     if let Some(plan) = pred_plan {
@@ -3557,6 +3740,7 @@ pub(crate) fn finish_attr_decode(
             cmds.as_slice(),
             &miss_u16s,
             pred_plan,
+            allow_inner_par,
         ),
         PreparedAttr::IntDeltaU8 { ncomp, raws } => {
             Ok(finish_int_delta_u8(&raws, ncomp, count_u, pred_plan))
@@ -4434,5 +4618,117 @@ mod tests {
             decode_attr(ATTR_QUANT16_PALETTE, &bad_pal, 5126, 2, 1, None).unwrap_err(),
             "pal fifo"
         );
+    }
+
+    #[test]
+    fn quant_and_oct_delta_chunks_match_scalar_across_lengths_and_extreme_wraps() {
+        // 1. Quant delta chunk parity across quant_bits 12..=16 and lengths 0..=260.
+        for quant_bits in 12..=16u8 {
+            let mask = quant_max(quant_bits) as u16;
+            let full_u16 = quant_bits == 16;
+            for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 257, 260] {
+                let zs: Vec<u16> = (0..len)
+                    .map(|k| ((k.wrapping_mul(977).wrapping_add(19)) as u16) & mask)
+                    .collect();
+                let lo: Vec<u8> = zs.iter().map(|&z| z as u8).collect();
+                let hi: Vec<u8> = zs.iter().map(|&z| (z >> 8) as u8).collect();
+                let raw_vec = DecodedU16s::Vec(zs.clone());
+                let raw_l2 = DecodedU16s::Lane2(LaneBuf::Raw(&lo), LaneBuf::Raw(&hi));
+
+                let mut exp = vec![0u16; len];
+                let mut exp_prev = 0x1234u16 & mask;
+                let mut exp_or = 0u16;
+                for (dst, &z) in exp.iter_mut().zip(zs.iter()) {
+                    exp_or |= z;
+                    exp_prev = exp_prev.wrapping_add(unzigzag_u32(u32::from(z)) as u16) & mask;
+                    *dst = exp_prev;
+                }
+
+                for raw in [&raw_vec, &raw_l2] {
+                    let mut got = vec![0u16; len];
+                    let mut prev = 0x1234u16 & mask;
+                    let mut z_or = 0u16;
+                    fill_quant_delta_chunk(raw, 0, &mut prev, mask, full_u16, &mut z_or, &mut got);
+                    assert_eq!(got, exp, "quant_delta bits={quant_bits} len={len}");
+                    assert_eq!(prev, exp_prev, "quant_delta prev bits={quant_bits} len={len}");
+                    if !full_u16 {
+                        assert_eq!(z_or, exp_or);
+                    }
+                }
+            }
+        }
+
+        // 2. Oct delta chunk parity across oct8/oct10/oct12 and extreme +m/-m wrap sequences.
+        for oct_bits in [8u8, 10, 12] {
+            let m = (1i32 << (oct_bits - 1)) - 1;
+            let w = 2 * m + 1;
+            let max_z = (2 * m) as u16;
+            for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 128, 257, 260] {
+                for pat in 0..3usize {
+                    let zs: Vec<u16> = (0..len)
+                        .map(|k| match pat {
+                            0 => max_z,                       // constant -m wrap stress
+                            1 => max_z.saturating_sub(1),     // constant +m wrap stress
+                            _ => ((k.wrapping_mul(313) + 17) as u16) % (max_z + 1),
+                        })
+                        .collect();
+                    let lo: Vec<u8> = zs.iter().map(|&z| z as u8).collect();
+                    let hi: Vec<u8> = zs.iter().map(|&z| (z >> 8) as u8).collect();
+                    let raw_vec = DecodedU16s::Vec(zs.clone());
+                    let raw_l2 = DecodedU16s::Lane2(LaneBuf::Raw(&lo), LaneBuf::Raw(&hi));
+
+                    let init_prev = (m / 2) as i16;
+                    let mut exp = vec![0i16; len];
+                    let mut exp_prev = init_prev;
+                    let mut exp_max = 0u16;
+                    for (dst, &z) in exp.iter_mut().zip(zs.iter()) {
+                        if z > exp_max {
+                            exp_max = z;
+                        }
+                        exp_prev = oct_unwrap_add_unchecked(exp_prev, z, m, w);
+                        *dst = exp_prev;
+                    }
+
+                    for raw in [&raw_vec, &raw_l2] {
+                        let mut got = vec![0i16; len];
+                        let mut prev = init_prev;
+                        let mut max_seen = 0u16;
+                        fill_oct_delta_chunk(raw, 0, &mut prev, m, w, &mut max_seen, &mut got);
+                        assert_eq!(got, exp, "oct_delta bits={oct_bits} len={len} pat={pat}");
+                        assert_eq!(prev, exp_prev);
+                        assert_eq!(max_seen, exp_max);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gather_palette_fixed_parallel_matches_serial() {
+        let pal_len = 137usize;
+        let count = 40_003usize; // > 32_768 and non-multiple of 16_384 and 4
+        let ids: Vec<u16> = (0..count)
+            .map(|k| ((k.wrapping_mul(73).wrapping_add(11)) % pal_len) as u16)
+            .collect();
+        for stride in [8usize, 12, 16] {
+            let pal_bytes: Vec<u8> = (0..pal_len * stride)
+                .map(|b| (b.wrapping_mul(29).wrapping_add(7) & 0xFF) as u8)
+                .collect();
+            let (serial, parallel) = match stride {
+                8 => (
+                    gather_palette_fixed::<8>(&pal_bytes, &ids, pal_len, false),
+                    gather_palette_fixed::<8>(&pal_bytes, &ids, pal_len, true),
+                ),
+                12 => (
+                    gather_palette_fixed::<12>(&pal_bytes, &ids, pal_len, false),
+                    gather_palette_fixed::<12>(&pal_bytes, &ids, pal_len, true),
+                ),
+                _ => (
+                    gather_palette_fixed::<16>(&pal_bytes, &ids, pal_len, false),
+                    gather_palette_fixed::<16>(&pal_bytes, &ids, pal_len, true),
+                ),
+            };
+            assert_eq!(parallel, serial, "gather_palette_fixed stride={stride}");
+        }
     }
 }

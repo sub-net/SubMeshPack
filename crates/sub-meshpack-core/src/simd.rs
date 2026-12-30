@@ -1209,6 +1209,177 @@ unsafe fn stream_vbyte_decode_u32_wasm(
     (g, pos)
 }
 
+// ---------------------------------------------------------------------------
+// 4. prefix_sum_u16_wrapping (AVX2 / NEON / WASM simd128)
+// ---------------------------------------------------------------------------
+
+/// In-place wrapping inclusive prefix sum over `u16` values starting from `init`:
+/// `vals[0] = init.wrapping_add(vals[0])`, `vals[i] = vals[i - 1].wrapping_add(vals[i])`.
+/// Returns the final running sum (`init` if `vals.is_empty()`).
+pub(crate) fn prefix_sum_u16_wrapping(vals: &mut [u16], init: u16) -> u16 {
+    if vals.is_empty() {
+        return init;
+    }
+
+    let mut done = 0usize;
+    let mut acc = init;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(feature = "std")]
+        let has_avx2 = std::is_x86_feature_detected!("avx2");
+        #[cfg(all(not(feature = "std"), target_feature = "avx2"))]
+        let has_avx2 = true;
+        #[cfg(all(not(feature = "std"), not(target_feature = "avx2")))]
+        let has_avx2 = false;
+
+        if has_avx2 && vals.len() >= 16 {
+            // SAFETY: AVX2 availability verified above; slice bounds checked
+            // inside `prefix_sum_u16_wrapping_avx2`.
+            (done, acc) = unsafe { prefix_sum_u16_wrapping_avx2(vals, init) };
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if vals.len() >= 8 {
+        // SAFETY: NEON is enabled via target_feature; slice bounds checked
+        // inside `prefix_sum_u16_wrapping_neon`.
+        (done, acc) = unsafe { prefix_sum_u16_wrapping_neon(vals, init) };
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if vals.len() >= 8 {
+        // SAFETY: simd128 is enabled via target_feature; slice bounds checked
+        // inside `prefix_sum_u16_wrapping_wasm`.
+        (done, acc) = unsafe { prefix_sum_u16_wrapping_wasm(vals, init) };
+    }
+
+    if done < vals.len() {
+        acc = prefix_sum_u16_wrapping_scalar(&mut vals[done..], acc);
+    }
+    acc
+}
+
+pub(crate) fn prefix_sum_u16_wrapping_scalar(vals: &mut [u16], mut acc: u16) -> u16 {
+    for slot in vals {
+        acc = acc.wrapping_add(*slot);
+        *slot = acc;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn prefix_sum_u16_wrapping_avx2(vals: &mut [u16], init: u16) -> (usize, u16) {
+    use core::arch::x86_64::*;
+
+    let vec_end = vals.len() & !15;
+    if vec_end == 0 {
+        return (0, init);
+    }
+
+    let shuf_last_128 = _mm_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
+    let zero = _mm256_setzero_si256();
+    let mut carry = _mm256_set1_epi16(init as i16);
+    let ptr = vals.as_mut_ptr();
+    let mut k = 0usize;
+    while k < vec_end {
+        // SAFETY: `k + 16 <= vec_end <= vals.len()`, so `ptr.add(k)` is valid for
+        // unaligned 32-byte loads and stores within `vals`.
+        unsafe {
+            let mut v = _mm256_loadu_si256(ptr.add(k) as *const __m256i);
+            v = _mm256_add_epi16(v, _mm256_slli_si256::<2>(v));
+            v = _mm256_add_epi16(v, _mm256_slli_si256::<4>(v));
+            v = _mm256_add_epi16(v, _mm256_slli_si256::<8>(v));
+            // Propagate low-128 total (lane 7) into all 8 u16 lanes of high-128.
+            let lo_total = _mm_shuffle_epi8(_mm256_castsi256_si128(v), shuf_last_128);
+            let hi_carry = _mm256_inserti128_si256::<1>(zero, lo_total);
+            let v_full = _mm256_add_epi16(v, hi_carry);
+            // Total of all 16 elements (lane 15 of v_full), independent of `carry`.
+            let total_128 = _mm_shuffle_epi8(_mm256_extracti128_si256::<1>(v_full), shuf_last_128);
+            let total_256 = _mm256_broadcastsi128_si256(total_128);
+            let out_v = _mm256_add_epi16(v_full, carry);
+            _mm256_storeu_si256(ptr.add(k) as *mut __m256i, out_v);
+            carry = _mm256_add_epi16(carry, total_256);
+        }
+        k += 16;
+    }
+    let final_acc = _mm_extract_epi16::<0>(_mm256_castsi256_si128(carry)) as u16;
+    (vec_end, final_acc)
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+unsafe fn prefix_sum_u16_wrapping_neon(vals: &mut [u16], init: u16) -> (usize, u16) {
+    use core::arch::aarch64::*;
+
+    let vec_end = vals.len() & !7;
+    if vec_end == 0 {
+        return (0, init);
+    }
+
+    let zero = vdupq_n_u16(0);
+    let mut carry = vdupq_n_u16(init);
+    let ptr = vals.as_mut_ptr();
+    let mut k = 0usize;
+    while k < vec_end {
+        // SAFETY: `k + 8 <= vec_end <= vals.len()`, so `ptr.add(k)` is valid for
+        // 16-byte loads and stores within `vals`.
+        unsafe {
+            let mut v = vld1q_u16(ptr.add(k));
+            v = vaddq_u16(v, vextq_u16::<7>(zero, v));
+            v = vaddq_u16(v, vextq_u16::<6>(zero, v));
+            v = vaddq_u16(v, vextq_u16::<4>(zero, v));
+            let out_v = vaddq_u16(v, carry);
+            vst1q_u16(ptr.add(k), out_v);
+            let total = vdupq_laneq_u16::<7>(v);
+            carry = vaddq_u16(carry, total);
+        }
+        k += 8;
+    }
+    let final_acc = vgetq_lane_u16::<0>(carry);
+    (vec_end, final_acc)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn prefix_sum_u16_wrapping_wasm(vals: &mut [u16], init: u16) -> (usize, u16) {
+    use core::arch::wasm32::*;
+
+    let vec_end = vals.len() & !7;
+    if vec_end == 0 {
+        return (0, init);
+    }
+
+    let zero = i16x8_splat(0);
+    let mut carry = u16x8_splat(init);
+    let ptr = vals.as_mut_ptr();
+    let mut k = 0usize;
+    while k < vec_end {
+        // SAFETY: `k + 8 <= vec_end <= vals.len()`, so `ptr.add(k)` is valid for
+        // 16-byte unaligned loads and stores within `vals`.
+        unsafe {
+            let mut v = v128_load(ptr.add(k) as *const v128);
+            v = i16x8_add(v, i16x8_shuffle::<8, 0, 1, 2, 3, 4, 5, 6>(v, zero));
+            v = i16x8_add(v, i16x8_shuffle::<8, 8, 0, 1, 2, 3, 4, 5>(v, zero));
+            v = i16x8_add(v, i16x8_shuffle::<8, 8, 8, 8, 0, 1, 2, 3>(v, zero));
+            let out_v = i16x8_add(v, carry);
+            v128_store(ptr.add(k) as *mut v128, out_v);
+            let total = i16x8_shuffle::<7, 7, 7, 7, 7, 7, 7, 7>(v, v);
+            carry = i16x8_add(carry, total);
+        }
+        k += 8;
+    }
+    let final_acc = u16x8_extract_lane::<0>(carry);
+    (vec_end, final_acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,6 +1555,43 @@ mod tests {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
             if count == all_vals.len() && std::is_x86_feature_detected!("ssse3") {
                 assert!(done_groups >= 250);
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_sum_u16_wrapping_simd_matches_scalar_all_lengths() {
+        for init in [0u16, 1, 0x00FF, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF] {
+            for len in 0..=260usize {
+                for pat in 0..4usize {
+                    let input: Vec<u16> = (0..len)
+                        .map(|k| match pat {
+                            0 => ((k.wrapping_mul(1313).wrapping_add(73)) ^ (k << 5)) as u16,
+                            1 => u16::MAX,
+                            2 => {
+                                if (k & 1) == 0 {
+                                    0x7FFF
+                                } else {
+                                    0x8001
+                                }
+                            }
+                            _ => (k as u16).wrapping_mul(257).wrapping_add(init),
+                        })
+                        .collect();
+
+                    let mut got = input.clone();
+                    let mut expected = input;
+                    let got_acc = prefix_sum_u16_wrapping(&mut got, init);
+                    let exp_acc = prefix_sum_u16_wrapping_scalar(&mut expected, init);
+                    assert_eq!(
+                        got, expected,
+                        "prefix_sum_u16_wrapping mismatch init={init:#x} len={len} pat={pat}"
+                    );
+                    assert_eq!(
+                        got_acc, exp_acc,
+                        "prefix_sum_u16_wrapping acc mismatch init={init:#x} len={len} pat={pat}"
+                    );
+                }
             }
         }
     }
