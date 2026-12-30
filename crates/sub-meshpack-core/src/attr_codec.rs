@@ -8,11 +8,13 @@
 use crate::glb::{comp_type_size, f32s, AttrStream};
 use crate::index_codec::PredPlan;
 use crate::int_codec::{
-    decode_u16s_at, decode_u16s_raw_at, decode_u32s_at, encode_u16s_with_recoil,
-    encode_u32s_with_recoil, read_u16_le, read_u32_le, unzigzag_u32, write_u16_le, write_u32_le,
-    zigzag_i32, DecodedU16s, LaneBuf, MAX_ELEMS,
+    decode_u16s_at_with_par, decode_u16s_raw_at_with_par, decode_u32s_at_with_par,
+    encode_u16s_with_recoil, encode_u32s_with_recoil, read_u16_le, read_u32_le, unzigzag_u32,
+    write_u16_le, write_u32_le, zigzag_i32, DecodedU16s, LaneBuf, MAX_ELEMS,
 };
-use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
+use crate::rans::{
+    decode_rans_recoil, decode_rans_recoil_serial, encode_rans_recoil, RecoilConfig,
+};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -230,6 +232,18 @@ pub fn decode_attr(
     count: u32,
     pred_plan: Option<&PredPlan>,
 ) -> Result<Vec<u8>, &'static str> {
+    decode_attr_with_par(codec, payload, comp_type, ncomp, count, pred_plan, true)
+}
+
+pub(crate) fn decode_attr_with_par(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    ncomp: u8,
+    count: u32,
+    pred_plan: Option<&PredPlan>,
+    allow_par: bool,
+) -> Result<Vec<u8>, &'static str> {
     if ncomp == 0 || ncomp > 4 {
         return Err("ncomp");
     }
@@ -257,13 +271,13 @@ pub fn decode_attr(
             if plan.ops.len() != count_u {
                 return Err("pred plan len");
             }
-            decode_quant_channels(payload, ncomp_u, count_u, Some(plan), false)
+            decode_quant_channels(payload, ncomp_u, count_u, Some(plan), false, allow_par)
         }
         ATTR_QUANT16_DELTA => {
             if comp_type != 5126 || count_u == 0 {
                 return Err("attr codec");
             }
-            decode_quant_channels(payload, ncomp_u, count_u, None, false)
+            decode_quant_channels(payload, ncomp_u, count_u, None, false, allow_par)
         }
         ATTR_QUANT16_PARA_DECORR => {
             if comp_type != 5126 || ncomp_u < 3 || count_u == 0 {
@@ -273,13 +287,13 @@ pub fn decode_attr(
             if plan.ops.len() != count_u {
                 return Err("pred plan len");
             }
-            decode_quant_channels(payload, ncomp_u, count_u, Some(plan), true)
+            decode_quant_channels(payload, ncomp_u, count_u, Some(plan), true, allow_par)
         }
         ATTR_QUANT16_DELTA_DECORR => {
             if comp_type != 5126 || ncomp_u < 3 || count_u == 0 {
                 return Err("attr codec");
             }
-            decode_quant_channels(payload, ncomp_u, count_u, None, true)
+            decode_quant_channels(payload, ncomp_u, count_u, None, true, allow_par)
         }
         ATTR_QUANT16_PALETTE => {
             if comp_type != 5126 || ncomp_u < 2 || count_u == 0 {
@@ -290,7 +304,7 @@ pub fn decode_attr(
                     return Err("pred plan len");
                 }
             }
-            decode_quant_palette(payload, ncomp_u, count_u, pred_plan)
+            decode_quant_palette(payload, ncomp_u, count_u, pred_plan, allow_par)
         }
         ATTR_OCT_NORMAL => {
             if comp_type != 5126 || ncomp_u != 3 || count_u == 0 {
@@ -301,7 +315,7 @@ pub fn decode_attr(
                     return Err("pred plan len");
                 }
             }
-            decode_oct_normal(payload, count_u, pred_plan)
+            decode_oct_normal(payload, count_u, pred_plan, allow_par)
         }
         ATTR_INT_DELTA => {
             if comp_type == 5126 || count_u == 0 {
@@ -312,13 +326,13 @@ pub fn decode_attr(
                     return Err("pred plan len");
                 }
             }
-            decode_int_delta(payload, comp_type, ncomp_u, count_u, pred_plan)
+            decode_int_delta(payload, comp_type, ncomp_u, count_u, pred_plan, allow_par)
         }
         ATTR_INT_RAW => {
             if comp_type == 5126 || count_u == 0 {
                 return Err("attr codec");
             }
-            decode_int_raw(payload, total_elems * csize)
+            decode_int_raw(payload, total_elems * csize, allow_par)
         }
         _ => Err("attr codec"),
     }
@@ -551,7 +565,7 @@ fn encode_quant_channel(
     if let Some(plan) = plan {
         let mut last = 0u16;
         for op in &plan.ops {
-            let pred = match op.kind {
+            let pred = match op.kind() {
                 3 => (i32::from(q[op.a as usize]) + i32::from(q[op.b as usize])
                     - i32::from(q[op.c as usize]))
                     .clamp(0, qmax) as u16,
@@ -559,7 +573,7 @@ fn encode_quant_channel(
                 1 => q[op.a as usize],
                 _ => last,
             };
-            let cur = q[op.dst as usize];
+            let cur = q[op.dst() as usize];
             zz.push(wrap_diff_bits(cur, pred, quant_bits));
             last = cur;
         }
@@ -898,7 +912,7 @@ fn unwrap_quant_plan_aos<
 
     for (op, zs) in plan.ops.iter().zip(iter) {
         let mut cur = [0u16; N];
-        match op.kind {
+        match op.kind() {
             3 => {
                 let qa = q[op.a as usize];
                 let qb = q[op.b as usize];
@@ -965,7 +979,7 @@ fn unwrap_quant_plan_aos<
                 }
             }
         }
-        q[op.dst as usize] = cur;
+        q[op.dst() as usize] = cur;
         last = cur;
     }
 
@@ -1230,8 +1244,9 @@ fn decode_quant_channel_delta_vec(
     i: &mut usize,
     count: usize,
     quant_bits: u8,
+    allow_par: bool,
 ) -> Result<Vec<u16>, &'static str> {
-    let raw = decode_u16s_raw_at(payload, i, count)?;
+    let raw = decode_u16s_raw_at_with_par(payload, i, count, allow_par)?;
     let full_u16 = quant_bits == 16;
     let qmax_u32 = quant_max(quant_bits);
     let mask = qmax_u32 as u16;
@@ -1274,12 +1289,13 @@ fn prepare_quant_channels<'a>(
     payload: &'a [u8],
     ncomp: usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<(QuantHeader, [Option<DecodedU16s<'a>>; 4]), &'static str> {
     let hdr = read_quant_header(payload, ncomp)?;
     let mut i = hdr.offset;
     let mut raws: [Option<DecodedU16s<'a>>; 4] = [None, None, None, None];
     for slot in raws.iter_mut().take(ncomp) {
-        *slot = Some(decode_u16s_raw_at(payload, &mut i, count)?);
+        *slot = Some(decode_u16s_raw_at_with_par(payload, &mut i, count, allow_par)?);
     }
     if i != payload.len() {
         return Err("attr trailing");
@@ -1543,8 +1559,9 @@ fn decode_quant_channels(
     count: usize,
     plan: Option<&PredPlan>,
     decorr: bool,
+    allow_par: bool,
 ) -> Result<Vec<u8>, &'static str> {
-    let (hdr, raws) = prepare_quant_channels(payload, ncomp, count)?;
+    let (hdr, raws) = prepare_quant_channels(payload, ncomp, count, allow_par)?;
     if let Some(plan) = plan {
         finish_quant_plan(&hdr, &raws, ncomp, count, plan, decorr)
     } else {
@@ -1733,12 +1750,12 @@ fn encode_quant_palette(
 
     if let Some(plan) = pred_plan {
         for op in &plan.ops {
-            let pred_id = if op.kind >= 1 {
+            let pred_id = if op.has_neighbor() {
                 ids[op.a as usize]
             } else {
                 last_id
             };
-            let id = ids[op.dst as usize];
+            let id = ids[op.dst() as usize];
             step(id, pred_id);
             last_id = id;
         }
@@ -1792,52 +1809,107 @@ fn encode_quant_palette(
     Some(out)
 }
 
-#[inline(always)]
-fn pal_fifo_step(
-    cmd: u8,
-    pred_id: u16,
-    fifo: &mut [u16; 16],
-    miss_u16s: &[u16],
-    miss_i: &mut usize,
-    pal_len_u16: u16,
-) -> Result<u16, &'static str> {
-    if cmd == 0 {
-        return Ok(pred_id);
+const PAL_LO_SHIFT: [u128; 8] = {
+    let mut a = [0u128; 8];
+    let mut s = 1usize;
+    while s < 8 {
+        a[s] = (1u128 << (s * 16)) - 1;
+        s += 1;
     }
-    if cmd == 16 {
-        if *miss_i >= miss_u16s.len() {
-            return Err("pal miss eof");
-        }
-        let z = miss_u16s[*miss_i];
-        *miss_i += 1;
-        let d = unzigzag_u32(u32::from(z)) as i16;
-        let id = pred_id.wrapping_add(d as u16);
-        if id >= pal_len_u16 {
-            return Err("pal id");
-        }
-        fifo.copy_within(0..14, 1);
-        fifo[0] = id;
-        return Ok(id);
+    a
+};
+
+const PAL_HI_KEEP: [u128; 8] = {
+    let mut a = [0u128; 8];
+    let mut s = 0usize;
+    while s < 7 {
+        a[s] = !((1u128 << ((s + 1) * 16)) - 1);
+        s += 1;
     }
-    if cmd <= 15 {
-        let s = usize::from(cmd - 1);
-        let id = fifo[s];
-        if id == u16::MAX {
-            return Err("pal fifo");
+    a[7] = 0;
+    a
+};
+
+/// Branchless register-resident 15-entry MTF FIFO backed by two `u128` words
+/// (`lo` holds slots `0..8`, `hi` holds slots `8..15`, each 16 bits, `0xFFFF` = empty).
+struct PalFifo {
+    lo: u128,
+    hi: u128,
+}
+
+impl PalFifo {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            lo: u128::MAX,
+            hi: u128::MAX,
         }
-        if s == 1 {
-            fifo.swap(0, 1);
-        } else if s > 1 {
-            let mut k = s;
-            while k > 0 {
-                fifo[k] = fifo[k - 1];
-                k -= 1;
+    }
+
+    #[inline(always)]
+    fn step_nonzero(
+        &mut self,
+        cmd: u8,
+        pred_id: u16,
+        miss_u16s: &[u16],
+        miss_i: &mut usize,
+        pal_len_u16: u16,
+    ) -> Result<u16, &'static str> {
+        if cmd == 16 {
+            let Some(&z) = miss_u16s.get(*miss_i) else {
+                return Err("pal miss eof");
+            };
+            *miss_i += 1;
+            let d = unzigzag_u32(u32::from(z)) as i16;
+            let id = pred_id.wrapping_add(d as u16);
+            if id >= pal_len_u16 {
+                return Err("pal id");
             }
-            fifo[0] = id;
+            self.hi = (self.hi << 16) | (self.lo >> 112);
+            self.lo = (self.lo << 16) | u128::from(id);
+            return Ok(id);
         }
-        return Ok(id);
+        if cmd <= 8 {
+            let s = usize::from(cmd - 1);
+            let id = (self.lo >> (s * 16)) as u16;
+            if id == u16::MAX {
+                return Err("pal fifo");
+            }
+            self.lo = (self.lo & PAL_HI_KEEP[s])
+                | ((self.lo & PAL_LO_SHIFT[s]) << 16)
+                | u128::from(id);
+            return Ok(id);
+        }
+        if cmd <= 15 {
+            let hs = usize::from(cmd - 9);
+            let id = (self.hi >> (hs * 16)) as u16;
+            if id == u16::MAX {
+                return Err("pal fifo");
+            }
+            self.hi = (self.hi & PAL_HI_KEEP[hs])
+                | ((self.hi & PAL_LO_SHIFT[hs]) << 16)
+                | (self.lo >> 112);
+            self.lo = (self.lo << 16) | u128::from(id);
+            return Ok(id);
+        }
+        Err("pal cmd")
     }
-    Err("pal cmd")
+}
+
+#[inline]
+fn build_padded_palette<const STRIDE: usize>(
+    pal_f32_bytes: &[u8],
+    pal_len: usize,
+) -> (Vec<[u8; STRIDE]>, usize) {
+    let cap = pal_len.next_power_of_two();
+    let mut pal = vec![[0u8; STRIDE]; cap];
+    for (dst, src) in pal[..pal_len]
+        .iter_mut()
+        .zip(pal_f32_bytes.chunks_exact(STRIDE))
+    {
+        dst.copy_from_slice(src);
+    }
+    (pal, cap - 1)
 }
 
 fn gather_palette_fixed<const STRIDE: usize>(
@@ -1845,13 +1917,26 @@ fn gather_palette_fixed<const STRIDE: usize>(
     ids: &[u16],
     pal_len: usize,
 ) -> Vec<u8> {
-    let mut pal = vec![[0u8; STRIDE]; pal_len];
-    for (dst, src) in pal.iter_mut().zip(pal_f32_bytes.chunks_exact(STRIDE)) {
-        dst.copy_from_slice(src);
-    }
+    let (pal, mask) = build_padded_palette::<STRIDE>(pal_f32_bytes, pal_len);
     let mut out = vec![0u8; ids.len() * STRIDE];
-    for (&id, dst) in ids.iter().zip(out.chunks_exact_mut(STRIDE)) {
-        dst.copy_from_slice(&pal[usize::from(id)]);
+    let mut id_chunks = ids.chunks_exact(4);
+    let mut out_chunks = out.chunks_exact_mut(STRIDE * 4);
+    for (ic, oc) in id_chunks.by_ref().zip(out_chunks.by_ref()) {
+        let e0 = &pal[usize::from(ic[0]) & mask];
+        let e1 = &pal[usize::from(ic[1]) & mask];
+        let e2 = &pal[usize::from(ic[2]) & mask];
+        let e3 = &pal[usize::from(ic[3]) & mask];
+        oc[..STRIDE].copy_from_slice(e0);
+        oc[STRIDE..STRIDE * 2].copy_from_slice(e1);
+        oc[STRIDE * 2..STRIDE * 3].copy_from_slice(e2);
+        oc[STRIDE * 3..STRIDE * 4].copy_from_slice(e3);
+    }
+    for (&id, dst) in id_chunks
+        .remainder()
+        .iter()
+        .zip(out_chunks.into_remainder().chunks_exact_mut(STRIDE))
+    {
+        dst.copy_from_slice(&pal[usize::from(id) & mask]);
     }
     out
 }
@@ -1862,18 +1947,19 @@ fn decode_palette_seq_fused<const STRIDE: usize>(
     cmds: &[u8],
     miss_u16s: &[u16],
 ) -> Result<Vec<u8>, &'static str> {
-    let mut pal = vec![[0u8; STRIDE]; pal_len];
-    for (dst, src) in pal.iter_mut().zip(pal_f32_bytes.chunks_exact(STRIDE)) {
-        dst.copy_from_slice(src);
-    }
+    let (pal, mask) = build_padded_palette::<STRIDE>(pal_f32_bytes, pal_len);
     let mut out = vec![0u8; cmds.len() * STRIDE];
-    let mut fifo = [u16::MAX; 16];
+    let mut fifo = PalFifo::new();
     let mut last_id = 0u16;
     let mut miss_i = 0usize;
     let pal_len_u16 = pal_len as u16;
     for (&cmd, dst) in cmds.iter().zip(out.chunks_exact_mut(STRIDE)) {
-        let id = pal_fifo_step(cmd, last_id, &mut fifo, miss_u16s, &mut miss_i, pal_len_u16)?;
-        dst.copy_from_slice(&pal[usize::from(id)]);
+        let id = if cmd == 0 {
+            last_id
+        } else {
+            fifo.step_nonzero(cmd, last_id, miss_u16s, &mut miss_i, pal_len_u16)?
+        };
+        dst.copy_from_slice(&pal[usize::from(id) & mask]);
         last_id = id;
     }
     if miss_i != miss_u16s.len() {
@@ -1882,12 +1968,51 @@ fn decode_palette_seq_fused<const STRIDE: usize>(
     Ok(out)
 }
 
-fn decode_quant_palette(
-    payload: &[u8],
+fn decode_palette_ids_plan(
+    count: usize,
+    pal_len: usize,
+    cmds: &[u8],
+    miss_u16s: &[u16],
+    plan: &PredPlan,
+) -> Result<Vec<u16>, &'static str> {
+    let mut ids = vec![0u16; count];
+    let mut fifo = PalFifo::new();
+    let mut last_id = 0u16;
+    let mut miss_i = 0usize;
+    let pal_len_u16 = pal_len as u16;
+    for (op, &cmd) in plan.ops.iter().zip(cmds.iter()) {
+        let pred_id = if op.has_neighbor() {
+            ids[op.a as usize]
+        } else {
+            last_id
+        };
+        let id = if cmd == 0 {
+            pred_id
+        } else {
+            fifo.step_nonzero(cmd, pred_id, miss_u16s, &mut miss_i, pal_len_u16)?
+        };
+        ids[op.dst() as usize] = id;
+        last_id = id;
+    }
+    if miss_i != miss_u16s.len() {
+        return Err("pal miss trailing");
+    }
+    Ok(ids)
+}
+
+struct PreparedPalette<'a> {
+    pal_len: usize,
+    pal_f32_bytes: Vec<u8>,
+    cmds: LaneBuf<'a>,
+    miss_u16s: Vec<u16>,
+}
+
+fn prepare_quant_palette<'a>(
+    payload: &'a [u8],
     ncomp: usize,
     count: usize,
-    pred_plan: Option<&PredPlan>,
-) -> Result<Vec<u8>, &'static str> {
+    allow_par: bool,
+) -> Result<PreparedPalette<'a>, &'static str> {
     let hdr = read_quant_header(payload, ncomp)?;
     let quant_bits = hdr.quant_bits;
     let mut i = hdr.offset;
@@ -1906,7 +2031,7 @@ fn decode_quant_palette(
 
     let mut pal_chans: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for ch in pal_chans.iter_mut().take(ncomp) {
-        *ch = decode_quant_channel_delta_vec(payload, &mut i, pal_len, quant_bits)?;
+        *ch = decode_quant_channel_delta_vec(payload, &mut i, pal_len, quant_bits, allow_par)?;
     }
 
     if i >= payload.len() {
@@ -1926,7 +2051,14 @@ fn decode_quant_palette(
             }
             LaneBuf::Raw(&payload[i..cmd_end])
         }
-        1 => LaneBuf::Owned(decode_rans_recoil(&payload[i..cmd_end], count)?),
+        1 => {
+            let dec = if allow_par {
+                decode_rans_recoil(&payload[i..cmd_end], count)?
+            } else {
+                decode_rans_recoil_serial(&payload[i..cmd_end], count)?
+            };
+            LaneBuf::Owned(dec)
+        }
         _ => return Err("pal cmd codec"),
     };
     i = cmd_end;
@@ -1935,12 +2067,11 @@ fn decode_quant_palette(
     if miss_count > count {
         return Err("pal miss count");
     }
-    let miss_u16s = decode_u16s_at(payload, &mut i, miss_count)?;
+    let miss_u16s = decode_u16s_at_with_par(payload, &mut i, miss_count, allow_par)?;
     if i != payload.len() {
         return Err("pal trailing");
     }
 
-    // Pre-dequantize the palette once (fusing decorr), then decode + gather.
     let pal_f32_bytes = dequantize_interleave(
         &pal_chans,
         &hdr.mins,
@@ -1950,49 +2081,58 @@ fn decode_quant_palette(
         quant_bits,
         decorr_flag == 1,
     );
-    let cmds_slice = cmds.as_slice();
+    Ok(PreparedPalette {
+        pal_len,
+        pal_f32_bytes,
+        cmds,
+        miss_u16s,
+    })
+}
 
+fn finish_quant_palette(
+    ncomp: usize,
+    count: usize,
+    pal_len: usize,
+    pal_f32_bytes: &[u8],
+    cmds_slice: &[u8],
+    miss_u16s: &[u16],
+    pred_plan: Option<&PredPlan>,
+) -> Result<Vec<u8>, &'static str> {
     if let Some(plan) = pred_plan {
-        let mut ids = vec![0u16; count];
-        let mut fifo = [u16::MAX; 16];
-        let mut last_id = 0u16;
-        let mut miss_i = 0usize;
-        let pal_len_u16 = pal_len as u16;
-        for (op, &cmd) in plan.ops.iter().zip(cmds_slice.iter()) {
-            let pred_id = if op.kind >= 1 {
-                ids[op.a as usize]
-            } else {
-                last_id
-            };
-            let id = pal_fifo_step(
-                cmd,
-                pred_id,
-                &mut fifo,
-                &miss_u16s,
-                &mut miss_i,
-                pal_len_u16,
-            )?;
-            ids[op.dst as usize] = id;
-            last_id = id;
-        }
-        if miss_i != miss_u16s.len() {
-            return Err("pal miss trailing");
-        }
-        let out = match ncomp {
-            2 => gather_palette_fixed::<8>(&pal_f32_bytes, &ids, pal_len),
-            3 => gather_palette_fixed::<12>(&pal_f32_bytes, &ids, pal_len),
-            4 => gather_palette_fixed::<16>(&pal_f32_bytes, &ids, pal_len),
-            _ => gather_palette_fixed::<4>(&pal_f32_bytes, &ids, pal_len),
-        };
-        Ok(out)
+        let ids = decode_palette_ids_plan(count, pal_len, cmds_slice, miss_u16s, plan)?;
+        Ok(match ncomp {
+            2 => gather_palette_fixed::<8>(pal_f32_bytes, &ids, pal_len),
+            3 => gather_palette_fixed::<12>(pal_f32_bytes, &ids, pal_len),
+            4 => gather_palette_fixed::<16>(pal_f32_bytes, &ids, pal_len),
+            _ => gather_palette_fixed::<4>(pal_f32_bytes, &ids, pal_len),
+        })
     } else {
         match ncomp {
-            2 => decode_palette_seq_fused::<8>(&pal_f32_bytes, pal_len, cmds_slice, &miss_u16s),
-            3 => decode_palette_seq_fused::<12>(&pal_f32_bytes, pal_len, cmds_slice, &miss_u16s),
-            4 => decode_palette_seq_fused::<16>(&pal_f32_bytes, pal_len, cmds_slice, &miss_u16s),
-            _ => decode_palette_seq_fused::<4>(&pal_f32_bytes, pal_len, cmds_slice, &miss_u16s),
+            2 => decode_palette_seq_fused::<8>(pal_f32_bytes, pal_len, cmds_slice, miss_u16s),
+            3 => decode_palette_seq_fused::<12>(pal_f32_bytes, pal_len, cmds_slice, miss_u16s),
+            4 => decode_palette_seq_fused::<16>(pal_f32_bytes, pal_len, cmds_slice, miss_u16s),
+            _ => decode_palette_seq_fused::<4>(pal_f32_bytes, pal_len, cmds_slice, miss_u16s),
         }
     }
+}
+
+fn decode_quant_palette(
+    payload: &[u8],
+    ncomp: usize,
+    count: usize,
+    pred_plan: Option<&PredPlan>,
+    allow_par: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let p = prepare_quant_palette(payload, ncomp, count, allow_par)?;
+    finish_quant_palette(
+        ncomp,
+        count,
+        p.pal_len,
+        &p.pal_f32_bytes,
+        p.cmds.as_slice(),
+        &p.miss_u16s,
+        pred_plan,
+    )
 }
 
 pub(crate) struct QuantHeader {
@@ -2340,7 +2480,7 @@ fn encode_oct_channels(
                 let plan = pred_plan.expect("pred_plan required for non-delta oct mode");
                 let mut last = 0i16;
                 for op in &plan.ops {
-                    let pred = match op.kind {
+                    let pred = match op.kind() {
                         3 => (i32::from(q[op.a as usize]) + i32::from(q[op.b as usize])
                             - i32::from(q[op.c as usize]))
                             .clamp(-m, m) as i16,
@@ -2349,7 +2489,7 @@ fn encode_oct_channels(
                         1 => q[op.a as usize],
                         _ => last,
                     };
-                    let cur = q[op.dst as usize];
+                    let cur = q[op.dst() as usize];
                     zz.push(oct_wrap_diff(cur, pred, m));
                     last = cur;
                 }
@@ -2358,12 +2498,12 @@ fn encode_oct_channels(
                 let plan = pred_plan.expect("pred_plan required for non-delta oct mode");
                 let mut last = 0i16;
                 for op in &plan.ops {
-                    let pred = if op.kind >= 1 {
+                    let pred = if op.has_neighbor() {
                         q[op.a as usize]
                     } else {
                         last
                     };
-                    let cur = q[op.dst as usize];
+                    let cur = q[op.dst() as usize];
                     zz.push(oct_wrap_diff(cur, pred, m));
                     last = cur;
                 }
@@ -2509,7 +2649,7 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
                     max_seen = zmax;
                 }
             }
-            let (px, py) = match op.kind {
+            let (px, py) = match op.kind() {
                 3 => {
                     let qa = q[op.a as usize];
                     let qb = q[op.b as usize];
@@ -2537,7 +2677,7 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
             };
             let cx = oct_unwrap_add_unchecked(px, zx, m, w);
             let cy = oct_unwrap_add_unchecked(py, zy, m, w);
-            q[op.dst as usize] = [cx, cy];
+            q[op.dst() as usize] = [cx, cy];
             last = [cx, cy];
         }
     } else {
@@ -2549,7 +2689,7 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
                     max_seen = zmax;
                 }
             }
-            let (px, py) = if op.kind >= 1 {
+            let (px, py) = if op.has_neighbor() {
                 let qa = q[op.a as usize];
                 (qa[0], qa[1])
             } else {
@@ -2557,7 +2697,7 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
             };
             let cx = oct_unwrap_add_unchecked(px, zx, m, w);
             let cy = oct_unwrap_add_unchecked(py, zy, m, w);
-            q[op.dst as usize] = [cx, cy];
+            q[op.dst() as usize] = [cx, cy];
             last = [cx, cy];
         }
     }
@@ -2588,6 +2728,7 @@ fn oct_decode_unit_batch(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]) {
 fn prepare_oct_normal<'a>(
     payload: &'a [u8],
     count: usize,
+    allow_par: bool,
 ) -> Result<(u8, u8, DecodedU16s<'a>, DecodedU16s<'a>), &'static str> {
     if payload.len() < 2 {
         return Err("oct empty");
@@ -2601,8 +2742,8 @@ fn prepare_oct_normal<'a>(
         return Err("oct pred mode");
     }
     let mut i = 2usize;
-    let raw_x = decode_u16s_raw_at(payload, &mut i, count)?;
-    let raw_y = decode_u16s_raw_at(payload, &mut i, count)?;
+    let raw_x = decode_u16s_raw_at_with_par(payload, &mut i, count, allow_par)?;
+    let raw_y = decode_u16s_raw_at_with_par(payload, &mut i, count, allow_par)?;
     if i != payload.len() {
         return Err("oct trailing");
     }
@@ -2769,11 +2910,12 @@ fn decode_oct_normal(
     payload: &[u8],
     count: usize,
     pred_plan: Option<&PredPlan>,
+    allow_par: bool,
 ) -> Result<Vec<u8>, &'static str> {
     if payload.len() >= 2 && payload[1] != OCT_PRED_DELTA && payload[1] <= OCT_PRED_PARALLELOGRAM && pred_plan.is_none() {
         return Err("no pred plan");
     }
-    let (oct_bits, pred_mode, raw_x, raw_y) = prepare_oct_normal(payload, count)?;
+    let (oct_bits, pred_mode, raw_x, raw_y) = prepare_oct_normal(payload, count, allow_par)?;
     finish_oct_normal(oct_bits, pred_mode, &raw_x, &raw_y, count, pred_plan)
 }
 
@@ -2798,12 +2940,12 @@ fn encode_int_delta(
                 if let Some(plan) = pred_plan {
                     let mut last = 0u8;
                     for op in &plan.ops {
-                        let pred = if op.kind >= 1 {
+                        let pred = if op.has_neighbor() {
                             vals[op.a as usize]
                         } else {
                             last
                         };
-                        let cur = vals[op.dst as usize];
+                        let cur = vals[op.dst() as usize];
                         let d = cur.wrapping_sub(pred) as i8;
                         zz.push(zigzag_i32(d as i32) as u16);
                         last = cur;
@@ -2831,12 +2973,12 @@ fn encode_int_delta(
                 if let Some(plan) = pred_plan {
                     let mut last = 0u16;
                     for op in &plan.ops {
-                        let pred = if op.kind >= 1 {
+                        let pred = if op.has_neighbor() {
                             vals[op.a as usize]
                         } else {
                             last
                         };
-                        let cur = vals[op.dst as usize];
+                        let cur = vals[op.dst() as usize];
                         let d = cur.wrapping_sub(pred) as i16;
                         zz.push(zigzag_i32(d as i32) as u16);
                         last = cur;
@@ -2864,12 +3006,12 @@ fn encode_int_delta(
                 if let Some(plan) = pred_plan {
                     let mut last = 0u32;
                     for op in &plan.ops {
-                        let pred = if op.kind >= 1 {
+                        let pred = if op.has_neighbor() {
                             vals[op.a as usize]
                         } else {
                             last
                         };
-                        let cur = vals[op.dst as usize];
+                        let cur = vals[op.dst() as usize];
                         let d = cur.wrapping_sub(pred) as i32;
                         zz.push(zigzag_i32(d));
                         last = cur;
@@ -2905,7 +3047,7 @@ fn finish_int_delta_u8_n<const N: usize>(
         let mut last = [0u8; N];
         for op in &plan.ops {
             let mut pred = last;
-            if op.kind >= 1 {
+            if op.has_neighbor() {
                 let a_off = (op.a as usize) * N;
                 pred.copy_from_slice(&out[a_off..a_off + N]);
             }
@@ -2915,7 +3057,7 @@ fn finish_int_delta_u8_n<const N: usize>(
                 let d = unzigzag_u32(u32::from(z)) as i8;
                 cur[c] = pred[c].wrapping_add(d as u8);
             }
-            let d_off = (op.dst as usize) * N;
+            let d_off = (op.dst() as usize) * N;
             out[d_off..d_off + N].copy_from_slice(&cur);
             last = cur;
         }
@@ -2956,7 +3098,7 @@ fn finish_int_delta_u8(
                     for (op, (((&z0, &z1), &z2), &z3)) in plan.ops.iter().zip(
                         s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter()),
                     ) {
-                        let pred = if op.kind >= 1 {
+                        let pred = if op.has_neighbor() {
                             let a = (op.a as usize) * 4;
                             [out[a], out[a + 1], out[a + 2], out[a + 3]]
                         } else {
@@ -2968,7 +3110,7 @@ fn finish_int_delta_u8(
                             pred[2].wrapping_add((unzigzag_u32(u32::from(z2)) as i8) as u8),
                             pred[3].wrapping_add((unzigzag_u32(u32::from(z3)) as i8) as u8),
                         ];
-                        let d = (op.dst as usize) * 4;
+                        let d = (op.dst() as usize) * 4;
                         out[d..d + 4].copy_from_slice(&cur);
                         last = cur;
                     }
@@ -3008,13 +3150,13 @@ fn finish_int_delta_u16_n<const N: usize>(
         let mut last = [0u16; N];
         for op in &plan.ops {
             let mut pred = last;
-            if op.kind >= 1 {
+            if op.has_neighbor() {
                 let a_off = (op.a as usize) * (N * 2);
                 for c in 0..N {
                     pred[c] = u16::from_le_bytes([out[a_off + c * 2], out[a_off + c * 2 + 1]]);
                 }
             }
-            let d_off = (op.dst as usize) * (N * 2);
+            let d_off = (op.dst() as usize) * (N * 2);
             let mut cur = [0u16; N];
             for c in 0..N {
                 let z = iters[c].as_mut().unwrap().next().unwrap();
@@ -3062,7 +3204,7 @@ fn finish_int_delta_u32_n<const N: usize>(
         let mut last = [0u32; N];
         for (k, op) in plan.ops.iter().enumerate() {
             let mut pred = last;
-            if op.kind >= 1 {
+            if op.has_neighbor() {
                 let a_off = (op.a as usize) * (N * 4);
                 for c in 0..N {
                     pred[c] = u32::from_le_bytes(
@@ -3070,7 +3212,7 @@ fn finish_int_delta_u32_n<const N: usize>(
                     );
                 }
             }
-            let d_off = (op.dst as usize) * (N * 4);
+            let d_off = (op.dst() as usize) * (N * 4);
             let mut cur = [0u32; N];
             for c in 0..N {
                 let z = raws[c].as_ref().unwrap()[k];
@@ -3114,13 +3256,14 @@ fn decode_int_delta(
     ncomp: usize,
     count: usize,
     pred_plan: Option<&PredPlan>,
+    allow_par: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let mut i = 0usize;
     match comp_type {
         5120 | 5121 => {
             let mut raws: [Option<DecodedU16s<'_>>; 4] = [None, None, None, None];
             for slot in raws.iter_mut().take(ncomp) {
-                *slot = Some(decode_u16s_raw_at(payload, &mut i, count)?);
+                *slot = Some(decode_u16s_raw_at_with_par(payload, &mut i, count, allow_par)?);
             }
             if i != payload.len() {
                 return Err("int attr trailing");
@@ -3130,7 +3273,7 @@ fn decode_int_delta(
         5122 | 5123 => {
             let mut raws: [Option<DecodedU16s<'_>>; 4] = [None, None, None, None];
             for slot in raws.iter_mut().take(ncomp) {
-                *slot = Some(decode_u16s_raw_at(payload, &mut i, count)?);
+                *slot = Some(decode_u16s_raw_at_with_par(payload, &mut i, count, allow_par)?);
             }
             if i != payload.len() {
                 return Err("int attr trailing");
@@ -3140,7 +3283,7 @@ fn decode_int_delta(
         5125 => {
             let mut raws: [Option<Vec<u32>>; 4] = [None, None, None, None];
             for slot in raws.iter_mut().take(ncomp) {
-                *slot = Some(decode_u32s_at(payload, &mut i, count)?);
+                *slot = Some(decode_u32s_at_with_par(payload, &mut i, count, allow_par)?);
             }
             if i != payload.len() {
                 return Err("int attr trailing");
@@ -3167,7 +3310,7 @@ pub(crate) enum PreparedAttr<'a> {
         raw_y: DecodedU16s<'a>,
     },
     Palette {
-        #[cfg(feature = "parallel")]
+        #[cfg(any(feature = "parallel", feature = "std"))]
         ncomp: usize,
         pal_len: usize,
         pal_f32_bytes: Vec<u8>,
@@ -3192,12 +3335,13 @@ pub(crate) enum PreparedAttr<'a> {
 /// Phase-1 attribute decode: validates headers and runs entropy decode only
 /// (deferring all prediction unwrap, dequantization, octahedral decode, and
 /// palette gather to Phase 2).
-pub(crate) fn prepare_attr_decode<'a>(
+pub(crate) fn prepare_attr_decode_with_par<'a>(
     codec: u8,
     payload: &'a [u8],
     comp_type: u32,
     ncomp: u8,
     count: u32,
+    allow_par: bool,
 ) -> Result<PreparedAttr<'a>, &'static str> {
     if ncomp == 0 || ncomp > 4 {
         return Err("ncomp");
@@ -3222,7 +3366,7 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type != 5126 || count_u == 0 {
                 return Err("attr codec");
             }
-            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u, allow_par)?;
             Ok(PreparedAttr::Quant {
                 hdr,
                 raws,
@@ -3235,7 +3379,7 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type != 5126 || count_u == 0 {
                 return Err("attr codec");
             }
-            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u, allow_par)?;
             Ok(PreparedAttr::Quant {
                 hdr,
                 raws,
@@ -3248,7 +3392,7 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type != 5126 || ncomp_u < 3 || count_u == 0 {
                 return Err("attr codec");
             }
-            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u, allow_par)?;
             Ok(PreparedAttr::Quant {
                 hdr,
                 raws,
@@ -3261,7 +3405,7 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type != 5126 || ncomp_u < 3 || count_u == 0 {
                 return Err("attr codec");
             }
-            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u)?;
+            let (hdr, raws) = prepare_quant_channels(payload, ncomp_u, count_u, allow_par)?;
             Ok(PreparedAttr::Quant {
                 hdr,
                 raws,
@@ -3274,7 +3418,8 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type != 5126 || ncomp_u != 3 || count_u == 0 {
                 return Err("attr codec");
             }
-            let (oct_bits, pred_mode, raw_x, raw_y) = prepare_oct_normal(payload, count_u)?;
+            let (oct_bits, pred_mode, raw_x, raw_y) =
+                prepare_oct_normal(payload, count_u, allow_par)?;
             Ok(PreparedAttr::Oct {
                 oct_bits,
                 pred_mode,
@@ -3286,70 +3431,14 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type != 5126 || ncomp_u < 2 || count_u == 0 {
                 return Err("attr codec");
             }
-            let hdr = read_quant_header(payload, ncomp_u)?;
-            let quant_bits = hdr.quant_bits;
-            let mut i = hdr.offset;
-            let pal_len = read_u16_le(payload, &mut i)? as usize;
-            if pal_len == 0 || pal_len > MAX_PALETTE {
-                return Err("pal len");
-            }
-            if i >= payload.len() {
-                return Err("pal hdr");
-            }
-            let decorr_flag = payload[i];
-            i += 1;
-            if decorr_flag > 1 || (decorr_flag == 1 && ncomp_u < 3) {
-                return Err("pal decorr");
-            }
-            let mut pal_chans: [Vec<u16>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-            for ch in pal_chans.iter_mut().take(ncomp_u) {
-                *ch = decode_quant_channel_delta_vec(payload, &mut i, pal_len, quant_bits)?;
-            }
-            if i >= payload.len() {
-                return Err("pal cmd");
-            }
-            let cmd_codec = payload[i];
-            i += 1;
-            let cmd_len = read_u32_le(payload, &mut i)? as usize;
-            let cmd_end = i.checked_add(cmd_len).ok_or("pal cmd")?;
-            if cmd_end > payload.len() {
-                return Err("pal cmd");
-            }
-            let cmds = match cmd_codec {
-                0 => {
-                    if cmd_len != count_u {
-                        return Err("pal cmd len");
-                    }
-                    LaneBuf::Raw(&payload[i..cmd_end])
-                }
-                1 => LaneBuf::Owned(decode_rans_recoil(&payload[i..cmd_end], count_u)?),
-                _ => return Err("pal cmd codec"),
-            };
-            i = cmd_end;
-            let miss_count = read_u32_le(payload, &mut i)? as usize;
-            if miss_count > count_u {
-                return Err("pal miss count");
-            }
-            let miss_u16s = decode_u16s_at(payload, &mut i, miss_count)?;
-            if i != payload.len() {
-                return Err("pal trailing");
-            }
-            let pal_f32_bytes = dequantize_interleave(
-                &pal_chans,
-                &hdr.mins,
-                &hdr.maxs,
-                ncomp_u,
-                pal_len,
-                quant_bits,
-                decorr_flag == 1,
-            );
+            let p = prepare_quant_palette(payload, ncomp_u, count_u, allow_par)?;
             Ok(PreparedAttr::Palette {
-                #[cfg(feature = "parallel")]
+                #[cfg(any(feature = "parallel", feature = "std"))]
                 ncomp: ncomp_u,
-                pal_len,
-                pal_f32_bytes,
-                cmds,
-                miss_u16s,
+                pal_len: p.pal_len,
+                pal_f32_bytes: p.pal_f32_bytes,
+                cmds: p.cmds,
+                miss_u16s: p.miss_u16s,
             })
         }
         ATTR_INT_DELTA => {
@@ -3361,7 +3450,9 @@ pub(crate) fn prepare_attr_decode<'a>(
                 5120 | 5121 => {
                     let mut raws: [Option<DecodedU16s<'a>>; 4] = [None, None, None, None];
                     for slot in raws.iter_mut().take(ncomp_u) {
-                        *slot = Some(decode_u16s_raw_at(payload, &mut i, count_u)?);
+                        *slot = Some(decode_u16s_raw_at_with_par(
+                            payload, &mut i, count_u, allow_par,
+                        )?);
                     }
                     if i != payload.len() {
                         return Err("int attr trailing");
@@ -3374,7 +3465,9 @@ pub(crate) fn prepare_attr_decode<'a>(
                 5122 | 5123 => {
                     let mut raws: [Option<DecodedU16s<'a>>; 4] = [None, None, None, None];
                     for slot in raws.iter_mut().take(ncomp_u) {
-                        *slot = Some(decode_u16s_raw_at(payload, &mut i, count_u)?);
+                        *slot = Some(decode_u16s_raw_at_with_par(
+                            payload, &mut i, count_u, allow_par,
+                        )?);
                     }
                     if i != payload.len() {
                         return Err("int attr trailing");
@@ -3387,7 +3480,9 @@ pub(crate) fn prepare_attr_decode<'a>(
                 5125 => {
                     let mut raws: [Option<Vec<u32>>; 4] = [None, None, None, None];
                     for slot in raws.iter_mut().take(ncomp_u) {
-                        *slot = Some(decode_u32s_at(payload, &mut i, count_u)?);
+                        *slot = Some(decode_u32s_at_with_par(
+                            payload, &mut i, count_u, allow_par,
+                        )?);
                     }
                     if i != payload.len() {
                         return Err("int attr trailing");
@@ -3404,13 +3499,17 @@ pub(crate) fn prepare_attr_decode<'a>(
             if comp_type == 5126 || count_u == 0 {
                 return Err("attr codec");
             }
-            Ok(PreparedAttr::IntRaw(decode_int_raw(payload, expect_bytes)?))
+            Ok(PreparedAttr::IntRaw(decode_int_raw(
+                payload,
+                expect_bytes,
+                allow_par,
+            )?))
         }
         _ => Err("attr codec"),
     }
 }
 
-#[cfg(feature = "parallel")]
+#[cfg(any(feature = "parallel", feature = "std"))]
 pub(crate) fn finish_attr_decode(
     prepared: PreparedAttr<'_>,
     count: u32,
@@ -3450,69 +3549,15 @@ pub(crate) fn finish_attr_decode(
             pal_f32_bytes,
             cmds,
             miss_u16s,
-        } => {
-            let cmds_slice = cmds.as_slice();
-            if let Some(plan) = pred_plan {
-                let mut ids = vec![0u16; count_u];
-                let mut fifo = [u16::MAX; 16];
-                let mut last_id = 0u16;
-                let mut miss_i = 0usize;
-                let pal_len_u16 = pal_len as u16;
-                for (op, &cmd) in plan.ops.iter().zip(cmds_slice.iter()) {
-                    let pred_id = if op.kind >= 1 {
-                        ids[op.a as usize]
-                    } else {
-                        last_id
-                    };
-                    let id = pal_fifo_step(
-                        cmd,
-                        pred_id,
-                        &mut fifo,
-                        &miss_u16s,
-                        &mut miss_i,
-                        pal_len_u16,
-                    )?;
-                    ids[op.dst as usize] = id;
-                    last_id = id;
-                }
-                if miss_i != miss_u16s.len() {
-                    return Err("pal miss trailing");
-                }
-                Ok(match ncomp {
-                    2 => gather_palette_fixed::<8>(&pal_f32_bytes, &ids, pal_len),
-                    3 => gather_palette_fixed::<12>(&pal_f32_bytes, &ids, pal_len),
-                    4 => gather_palette_fixed::<16>(&pal_f32_bytes, &ids, pal_len),
-                    _ => gather_palette_fixed::<4>(&pal_f32_bytes, &ids, pal_len),
-                })
-            } else {
-                match ncomp {
-                    2 => decode_palette_seq_fused::<8>(
-                        &pal_f32_bytes,
-                        pal_len,
-                        cmds_slice,
-                        &miss_u16s,
-                    ),
-                    3 => decode_palette_seq_fused::<12>(
-                        &pal_f32_bytes,
-                        pal_len,
-                        cmds_slice,
-                        &miss_u16s,
-                    ),
-                    4 => decode_palette_seq_fused::<16>(
-                        &pal_f32_bytes,
-                        pal_len,
-                        cmds_slice,
-                        &miss_u16s,
-                    ),
-                    _ => decode_palette_seq_fused::<4>(
-                        &pal_f32_bytes,
-                        pal_len,
-                        cmds_slice,
-                        &miss_u16s,
-                    ),
-                }
-            }
-        }
+        } => finish_quant_palette(
+            ncomp,
+            count_u,
+            pal_len,
+            &pal_f32_bytes,
+            cmds.as_slice(),
+            &miss_u16s,
+            pred_plan,
+        ),
         PreparedAttr::IntDeltaU8 { ncomp, raws } => {
             Ok(finish_int_delta_u8(&raws, ncomp, count_u, pred_plan))
         }
@@ -3560,7 +3605,7 @@ pub(crate) fn finish_attr_decode_quantized(
             raw_y,
         } => finish_oct_normal_quantized(oct_bits, pred_mode, &raw_x, &raw_y, count_u, pred_plan),
         PreparedAttr::Palette {
-            #[cfg(feature = "parallel")]
+            #[cfg(any(feature = "parallel", feature = "std"))]
             ncomp: _,
             pal_len,
             pal_f32_bytes,
@@ -3568,46 +3613,28 @@ pub(crate) fn finish_attr_decode_quantized(
             miss_u16s,
         } => {
             let cmds_slice = cmds.as_slice();
-            let mut ids = vec![0u16; count_u];
-            let mut fifo = [u16::MAX; 16];
-            let mut last_id = 0u16;
-            let mut miss_i = 0usize;
-            let pal_len_u16 = pal_len as u16;
-            if let Some(plan) = pred_plan {
-                for (op, &cmd) in plan.ops.iter().zip(cmds_slice.iter()) {
-                    let pred_id = if op.kind >= 1 {
-                        ids[op.a as usize]
-                    } else {
-                        last_id
-                    };
-                    let id = pal_fifo_step(
-                        cmd,
-                        pred_id,
-                        &mut fifo,
-                        &miss_u16s,
-                        &mut miss_i,
-                        pal_len_u16,
-                    )?;
-                    ids[op.dst as usize] = id;
-                    last_id = id;
-                }
+            let ids = if let Some(plan) = pred_plan {
+                decode_palette_ids_plan(count_u, pal_len, cmds_slice, &miss_u16s, plan)?
             } else {
+                let mut ids = vec![0u16; count_u];
+                let mut fifo = PalFifo::new();
+                let mut last_id = 0u16;
+                let mut miss_i = 0usize;
+                let pal_len_u16 = pal_len as u16;
                 for (dst, &cmd) in ids.iter_mut().zip(cmds_slice.iter()) {
-                    let id = pal_fifo_step(
-                        cmd,
-                        last_id,
-                        &mut fifo,
-                        &miss_u16s,
-                        &mut miss_i,
-                        pal_len_u16,
-                    )?;
+                    let id = if cmd == 0 {
+                        last_id
+                    } else {
+                        fifo.step_nonzero(cmd, last_id, &miss_u16s, &mut miss_i, pal_len_u16)?
+                    };
                     *dst = id;
                     last_id = id;
                 }
-            }
-            if miss_i != miss_u16s.len() {
-                return Err("pal miss trailing");
-            }
+                if miss_i != miss_u16s.len() {
+                    return Err("pal miss trailing");
+                }
+                ids
+            };
             let palette = f32s(&pal_f32_bytes)?;
             Ok(QuantizedAttrData::PaletteF32 { ids, palette })
         }
@@ -3624,13 +3651,14 @@ pub(crate) fn finish_attr_decode_quantized(
     }
 }
 
-pub(crate) fn decode_attr_quantized(
+pub(crate) fn decode_attr_quantized_with_par(
     codec: u8,
     payload: &[u8],
     comp_type: u32,
     ncomp: u8,
     count: u32,
     pred_plan: Option<&PredPlan>,
+    allow_par: bool,
 ) -> Result<QuantizedAttrData, &'static str> {
     if codec == ATTR_OCT_NORMAL
         && payload.len() >= 2
@@ -3640,7 +3668,7 @@ pub(crate) fn decode_attr_quantized(
     {
         return Err("no pred plan");
     }
-    let prep = prepare_attr_decode(codec, payload, comp_type, ncomp, count)?;
+    let prep = prepare_attr_decode_with_par(codec, payload, comp_type, ncomp, count, allow_par)?;
     finish_attr_decode_quantized(prep, count, pred_plan)
 }
 
@@ -3660,7 +3688,11 @@ fn encode_int_raw(bytes: &[u8], recoil: RecoilConfig) -> Vec<u8> {
     out
 }
 
-fn decode_int_raw(payload: &[u8], raw_len: usize) -> Result<Vec<u8>, &'static str> {
+fn decode_int_raw(
+    payload: &[u8],
+    raw_len: usize,
+    allow_par: bool,
+) -> Result<Vec<u8>, &'static str> {
     if payload.is_empty() {
         return Err("int raw empty");
     }
@@ -3671,7 +3703,13 @@ fn decode_int_raw(payload: &[u8], raw_len: usize) -> Result<Vec<u8>, &'static st
             }
             Ok(payload[1..].to_vec())
         }
-        1 => decode_rans_recoil(&payload[1..], raw_len),
+        1 => {
+            if allow_par {
+                decode_rans_recoil(&payload[1..], raw_len)
+            } else {
+                decode_rans_recoil_serial(&payload[1..], raw_len)
+            }
+        }
         _ => Err("int raw codec"),
     }
 }

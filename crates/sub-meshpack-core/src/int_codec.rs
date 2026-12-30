@@ -1,7 +1,9 @@
 //! Unified integer stream codec: BP128, StreamVByte, and byte-lane Recoil rANS.
 //! `#![no_std]` + `alloc`, zero `unsafe`, `wasm32`-safe checked arithmetic.
 
-use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
+use crate::rans::{
+    decode_rans_recoil, decode_rans_recoil_serial, encode_rans_recoil, RecoilConfig,
+};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -994,6 +996,7 @@ fn read_lane<'a>(
     data: &'a [u8],
     i: &mut usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<LaneBuf<'a>, &'static str> {
     let codec = read_u8(data, i)?;
     let len = read_u32_le(data, i)? as usize;
@@ -1010,7 +1013,14 @@ fn read_lane<'a>(
             }
             Ok(LaneBuf::Raw(slice))
         }
-        1 => Ok(LaneBuf::Owned(decode_rans_recoil(slice, count)?)),
+        1 => {
+            let dec = if allow_par {
+                decode_rans_recoil(slice, count)?
+            } else {
+                decode_rans_recoil_serial(slice, count)?
+            };
+            Ok(LaneBuf::Owned(dec))
+        }
         _ => Err("lane codec"),
     }
 }
@@ -1041,16 +1051,17 @@ fn decode_lane_rans4_u16(
     data: &[u8],
     i: &mut usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<Vec<u16>, &'static str> {
     let nlanes = read_u8(data, i)?;
     match nlanes {
         1 => {
-            let l0 = read_lane(data, i, count)?;
+            let l0 = read_lane(data, i, count, allow_par)?;
             Ok(l0.as_slice().iter().map(|&b| u16::from(b)).collect())
         }
         2 => {
-            let l0 = read_lane(data, i, count)?;
-            let l1 = read_lane(data, i, count)?;
+            let l0 = read_lane(data, i, count, allow_par)?;
+            let l1 = read_lane(data, i, count, allow_par)?;
             Ok(l0
                 .as_slice()
                 .iter()
@@ -1096,16 +1107,17 @@ fn decode_lane_rans4_u32(
     data: &[u8],
     i: &mut usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<Vec<u32>, &'static str> {
     let nlanes = read_u8(data, i)?;
     match nlanes {
         1 => {
-            let l0 = read_lane(data, i, count)?;
+            let l0 = read_lane(data, i, count, allow_par)?;
             Ok(l0.as_slice().iter().map(|&b| u32::from(b)).collect())
         }
         2 => {
-            let l0 = read_lane(data, i, count)?;
-            let l1 = read_lane(data, i, count)?;
+            let l0 = read_lane(data, i, count, allow_par)?;
+            let l1 = read_lane(data, i, count, allow_par)?;
             Ok(l0
                 .as_slice()
                 .iter()
@@ -1114,9 +1126,9 @@ fn decode_lane_rans4_u32(
                 .collect())
         }
         3 => {
-            let l0 = read_lane(data, i, count)?;
-            let l1 = read_lane(data, i, count)?;
-            let l2 = read_lane(data, i, count)?;
+            let l0 = read_lane(data, i, count, allow_par)?;
+            let l1 = read_lane(data, i, count, allow_par)?;
+            let l2 = read_lane(data, i, count, allow_par)?;
             Ok(l0
                 .as_slice()
                 .iter()
@@ -1128,10 +1140,10 @@ fn decode_lane_rans4_u32(
                 .collect())
         }
         4 => {
-            let l0 = read_lane(data, i, count)?;
-            let l1 = read_lane(data, i, count)?;
-            let l2 = read_lane(data, i, count)?;
-            let l3 = read_lane(data, i, count)?;
+            let l0 = read_lane(data, i, count, allow_par)?;
+            let l1 = read_lane(data, i, count, allow_par)?;
+            let l2 = read_lane(data, i, count, allow_par)?;
+            let l3 = read_lane(data, i, count, allow_par)?;
             Ok(l0
                 .as_slice()
                 .iter()
@@ -1185,10 +1197,11 @@ pub fn encode_u16s(vals: &[u16], out: &mut Vec<u8>) {
 
 /// Decode a `u16` stream starting at `data[*i]`, returning raw byte lanes
 /// without merging when encoded with `INT_LANE_RANS4`.
-pub(crate) fn decode_u16s_raw_at<'a>(
+pub(crate) fn decode_u16s_raw_at_with_par<'a>(
     data: &'a [u8],
     i: &mut usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<DecodedU16s<'a>, &'static str> {
     if count > MAX_ELEMS {
         return Err("int count");
@@ -1203,10 +1216,10 @@ pub(crate) fn decode_u16s_raw_at<'a>(
         INT_LANE_RANS4 => {
             let nlanes = read_u8(data, i)?;
             match nlanes {
-                1 => Ok(DecodedU16s::Lane1(read_lane(data, i, count)?)),
+                1 => Ok(DecodedU16s::Lane1(read_lane(data, i, count, allow_par)?)),
                 2 => {
-                    let l0 = read_lane(data, i, count)?;
-                    let l1 = read_lane(data, i, count)?;
+                    let l0 = read_lane(data, i, count, allow_par)?;
+                    let l1 = read_lane(data, i, count, allow_par)?;
                     Ok(DecodedU16s::Lane2(l0, l1))
                 }
                 _ => Err("lane count"),
@@ -1216,11 +1229,11 @@ pub(crate) fn decode_u16s_raw_at<'a>(
     }
 }
 
-/// Decode a `u16` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
-pub fn decode_u16s_at(
+pub(crate) fn decode_u16s_at_with_par(
     data: &[u8],
     i: &mut usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<Vec<u16>, &'static str> {
     if count > MAX_ELEMS {
         return Err("int count");
@@ -1232,9 +1245,18 @@ pub fn decode_u16s_at(
     match tag {
         INT_BP128 => decode_bp128_u16(data, i, count),
         INT_STREAM_VBYTE => decode_svb_u16(data, i, count),
-        INT_LANE_RANS4 => decode_lane_rans4_u16(data, i, count),
+        INT_LANE_RANS4 => decode_lane_rans4_u16(data, i, count, allow_par),
         _ => Err("int codec"),
     }
+}
+
+/// Decode a `u16` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
+pub fn decode_u16s_at(
+    data: &[u8],
+    i: &mut usize,
+    count: usize,
+) -> Result<Vec<u16>, &'static str> {
+    decode_u16s_at_with_par(data, i, count, true)
 }
 
 /// Decode one complete `u16` stream from `data`, rejecting any trailing bytes.
@@ -1277,11 +1299,11 @@ pub fn encode_u32s(vals: &[u32], out: &mut Vec<u8>) {
     encode_u32s_with_recoil(vals, out, RecoilConfig::auto());
 }
 
-/// Decode a `u32` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
-pub fn decode_u32s_at(
+pub(crate) fn decode_u32s_at_with_par(
     data: &[u8],
     i: &mut usize,
     count: usize,
+    allow_par: bool,
 ) -> Result<Vec<u32>, &'static str> {
     if count > MAX_ELEMS {
         return Err("int count");
@@ -1293,19 +1315,36 @@ pub fn decode_u32s_at(
     match tag {
         INT_BP128 => decode_bp128_u32(data, i, count),
         INT_STREAM_VBYTE => decode_svb_u32(data, i, count),
-        INT_LANE_RANS4 => decode_lane_rans4_u32(data, i, count),
+        INT_LANE_RANS4 => decode_lane_rans4_u32(data, i, count, allow_par),
         _ => Err("int codec"),
     }
 }
 
-/// Decode one complete `u32` stream from `data`, rejecting any trailing bytes.
-pub fn decode_u32s(data: &[u8], count: usize) -> Result<Vec<u32>, &'static str> {
+/// Decode a `u32` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
+pub fn decode_u32s_at(
+    data: &[u8],
+    i: &mut usize,
+    count: usize,
+) -> Result<Vec<u32>, &'static str> {
+    decode_u32s_at_with_par(data, i, count, true)
+}
+
+pub(crate) fn decode_u32s_with_par(
+    data: &[u8],
+    count: usize,
+    allow_par: bool,
+) -> Result<Vec<u32>, &'static str> {
     let mut i = 0usize;
-    let out = decode_u32s_at(data, &mut i, count)?;
+    let out = decode_u32s_at_with_par(data, &mut i, count, allow_par)?;
     if i != data.len() {
         return Err("int trailing");
     }
     Ok(out)
+}
+
+/// Decode one complete `u32` stream from `data`, rejecting any trailing bytes.
+pub fn decode_u32s(data: &[u8], count: usize) -> Result<Vec<u32>, &'static str> {
+    decode_u32s_with_par(data, count, true)
 }
 
 #[cfg(test)]

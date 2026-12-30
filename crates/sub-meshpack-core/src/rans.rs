@@ -1136,67 +1136,217 @@ fn refill_bounded(
 }
 
 #[inline(always)]
-fn read_u16_bounded(src: &[u8; 256], pos: usize) -> u32 {
-    let p = pos & 0xFE;
-    u32::from(u16::from_le_bytes([src[p], src[p + 1]]))
+fn read_u64_136_words(src: &[u8; 136], wpos: usize) -> u64 {
+    let p = (wpos & 63) << 1;
+    u64::from_le_bytes(src[p..p + 8].try_into().unwrap())
+}
+
+#[inline(always)]
+fn refill_4way_u64(
+    word: u64,
+    s0: &mut u32,
+    s1: &mut u32,
+    s2: &mut u32,
+    s3: &mut u32,
+) -> usize {
+    let f0 = *s0 < RANS_L;
+    let f1 = *s1 < RANS_L;
+    let f2 = *s2 < RANS_L;
+    let f3 = *s3 < RANS_L;
+    let c1 = u32::from(f0);
+    let c2 = c1 + u32::from(f1);
+    let c3 = c2 + u32::from(f2);
+    let w0 = (word as u32) & 0xFFFF;
+    let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
+    let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
+    let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
+    *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
+    *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
+    *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
+    *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
+    (c3 + u32::from(f3)) as usize
+}
+
+#[inline(always)]
+fn step_u64_refill(lut: &[u32; PROB_SCALE as usize], s: &mut u32, w: &mut u64) -> (u8, usize) {
+    let e = lut[(*s & PROB_MASK) as usize];
+    let st = (e >> 20) * (*s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
+    let f = st < RANS_L;
+    *s = if f {
+        (st << 16) | ((*w as u32) & 0xFFFF)
+    } else {
+        st
+    };
+    let next_w = *w >> 16;
+    *w = if f { next_w } else { *w };
+    (e as u8, usize::from(f))
+}
+
+#[inline(always)]
+fn step_u64_refill_last(lut: &[u32; PROB_SCALE as usize], s: &mut u32, w: u64) -> (u8, usize) {
+    let e = lut[(*s & PROB_MASK) as usize];
+    let st = (e >> 20) * (*s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
+    let f = st < RANS_L;
+    *s = if f {
+        (st << 16) | ((w as u32) & 0xFFFF)
+    } else {
+        st
+    };
+    (e as u8, usize::from(f))
+}
+
+#[inline(always)]
+fn decode_1way_4step(
+    lut: &[u32; PROB_SCALE as usize],
+    s: &mut u32,
+    mut w: u64,
+) -> ([u8; 4], usize) {
+    let (y0, f0) = step_u64_refill(lut, s, &mut w);
+    let (y1, f1) = step_u64_refill(lut, s, &mut w);
+    let (y2, f2) = step_u64_refill(lut, s, &mut w);
+    let (y3, f3) = step_u64_refill_last(lut, s, w);
+    ([y0, y1, y2, y3], f0 + f1 + f2 + f3)
+}
+
+struct Batch2Out {
+    out: [[u8; 4]; 2],
+    words: [usize; 2],
+}
+
+#[inline(always)]
+fn decode_2way_4step(
+    lut: &[u32; PROB_SCALE as usize],
+    s0: &mut u32,
+    s1: &mut u32,
+    mut w0: u64,
+    mut w1: u64,
+) -> Batch2Out {
+    let (y00, f00) = step_u64_refill(lut, s0, &mut w0);
+    let (y10, f10) = step_u64_refill(lut, s1, &mut w1);
+    let mut c0 = f00;
+    let mut c1 = f10;
+    let mut p0 = u32::from(y00);
+    let mut p1 = u32::from(y10);
+
+    let (y01, f01) = step_u64_refill(lut, s0, &mut w0);
+    let (y11, f11) = step_u64_refill(lut, s1, &mut w1);
+    c0 += f01;
+    c1 += f11;
+    p0 |= u32::from(y01) << 8;
+    p1 |= u32::from(y11) << 8;
+
+    let (y02, f02) = step_u64_refill(lut, s0, &mut w0);
+    let (y12, f12) = step_u64_refill(lut, s1, &mut w1);
+    c0 += f02;
+    c1 += f12;
+    p0 |= u32::from(y02) << 16;
+    p1 |= u32::from(y12) << 16;
+
+    let (y03, f03) = step_u64_refill_last(lut, s0, w0);
+    let (y13, f13) = step_u64_refill_last(lut, s1, w1);
+    c0 += f03;
+    c1 += f13;
+    p0 |= u32::from(y03) << 24;
+    p1 |= u32::from(y13) << 24;
+
+    Batch2Out {
+        out: [p0.to_le_bytes(), p1.to_le_bytes()],
+        words: [c0, c1],
+    }
+}
+
+struct Batch4Out {
+    out: [[u8; 4]; 4],
+    words: [usize; 4],
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_4way_4step(
+    lut: &[u32; PROB_SCALE as usize],
+    s0: &mut u32,
+    s1: &mut u32,
+    s2: &mut u32,
+    s3: &mut u32,
+    mut w0: u64,
+    mut w1: u64,
+    mut w2: u64,
+    mut w3: u64,
+) -> Batch4Out {
+    let (y00, f00) = step_u64_refill(lut, s0, &mut w0);
+    let (y10, f10) = step_u64_refill(lut, s1, &mut w1);
+    let (y20, f20) = step_u64_refill(lut, s2, &mut w2);
+    let (y30, f30) = step_u64_refill(lut, s3, &mut w3);
+    let mut c0 = f00;
+    let mut c1 = f10;
+    let mut c2 = f20;
+    let mut c3 = f30;
+    let mut p0 = u32::from(y00);
+    let mut p1 = u32::from(y10);
+    let mut p2 = u32::from(y20);
+    let mut p3 = u32::from(y30);
+
+    let (y01, f01) = step_u64_refill(lut, s0, &mut w0);
+    let (y11, f11) = step_u64_refill(lut, s1, &mut w1);
+    let (y21, f21) = step_u64_refill(lut, s2, &mut w2);
+    let (y31, f31) = step_u64_refill(lut, s3, &mut w3);
+    c0 += f01;
+    c1 += f11;
+    c2 += f21;
+    c3 += f31;
+    p0 |= u32::from(y01) << 8;
+    p1 |= u32::from(y11) << 8;
+    p2 |= u32::from(y21) << 8;
+    p3 |= u32::from(y31) << 8;
+
+    let (y02, f02) = step_u64_refill(lut, s0, &mut w0);
+    let (y12, f12) = step_u64_refill(lut, s1, &mut w1);
+    let (y22, f22) = step_u64_refill(lut, s2, &mut w2);
+    let (y32, f32) = step_u64_refill(lut, s3, &mut w3);
+    c0 += f02;
+    c1 += f12;
+    c2 += f22;
+    c3 += f32;
+    p0 |= u32::from(y02) << 16;
+    p1 |= u32::from(y12) << 16;
+    p2 |= u32::from(y22) << 16;
+    p3 |= u32::from(y32) << 16;
+
+    let (y03, f03) = step_u64_refill_last(lut, s0, w0);
+    let (y13, f13) = step_u64_refill_last(lut, s1, w1);
+    let (y23, f23) = step_u64_refill_last(lut, s2, w2);
+    let (y33, f33) = step_u64_refill_last(lut, s3, w3);
+    c0 += f03;
+    c1 += f13;
+    c2 += f23;
+    c3 += f33;
+    p0 |= u32::from(y03) << 24;
+    p1 |= u32::from(y13) << 24;
+    p2 |= u32::from(y23) << 24;
+    p3 |= u32::from(y33) << 24;
+
+    Batch4Out {
+        out: [
+            p0.to_le_bytes(),
+            p1.to_le_bytes(),
+            p2.to_le_bytes(),
+            p3.to_le_bytes(),
+        ],
+        words: [c0, c1, c2, c3],
+    }
 }
 
 #[inline(always)]
 fn refill_4way_136(
     src: &[u8; 136],
-    ipos: &mut usize,
+    wpos: &mut usize,
     s0: &mut u32,
     s1: &mut u32,
     s2: &mut u32,
     s3: &mut u32,
 ) {
-    let p0 = *ipos & 0x7E;
-    let f0 = *s0 < RANS_L;
-    let f1 = *s1 < RANS_L;
-    let f2 = *s2 < RANS_L;
-    let f3 = *s3 < RANS_L;
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        let word = u64::from_le_bytes([
-            src[p0],
-            src[p0 + 1],
-            src[p0 + 2],
-            src[p0 + 3],
-            src[p0 + 4],
-            src[p0 + 5],
-            src[p0 + 6],
-            src[p0 + 7],
-        ]);
-        let c1 = u32::from(f0);
-        let c2 = c1 + u32::from(f1);
-        let c3 = c2 + u32::from(f2);
-        let w0 = (word as u32) & 0xFFFF;
-        let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
-        let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
-        let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
-        *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
-        *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
-        *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
-        *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
-        *ipos = p0 + (((c3 + u32::from(f3)) as usize) << 1);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let p1 = p0 + (usize::from(f0) << 1);
-        let p2 = p1 + (usize::from(f1) << 1);
-        let p3 = p2 + (usize::from(f2) << 1);
-        let w0 = u32::from(u16::from_le_bytes([src[p0], src[p0 + 1]]));
-        let w1 = u32::from(u16::from_le_bytes([src[p1], src[p1 + 1]]));
-        let w2 = u32::from(u16::from_le_bytes([src[p2], src[p2 + 1]]));
-        let w3 = u32::from(u16::from_le_bytes([src[p3], src[p3 + 1]]));
-        *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
-        *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
-        *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
-        *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
-        *ipos = p3 + (usize::from(f3) << 1);
-    }
+    let word = read_u64_136_words(src, *wpos);
+    *wpos += refill_4way_u64(word, s0, s1, s2, s3);
 }
 
 /// Decode Mode 0 (4-way interleaved single-chunk rANS) using the compact 4 KiB + 1 KiB LUT.
@@ -1235,7 +1385,7 @@ fn decode_mode_rans4_compact(
     while opos + 64 <= out_len && bpos + 136 <= stream.len() {
         let src: &[u8; 136] = stream[bpos..bpos + 136].try_into().unwrap();
         let dst: &mut [u8; 64] = (&mut out[opos..opos + 64]).try_into().unwrap();
-        let mut ipos = 0usize;
+        let mut wpos = 0usize;
         for chunk in dst.chunks_exact_mut(4) {
             let r0 = s0 & PROB_MASK;
             let r1 = s1 & PROB_MASK;
@@ -1258,9 +1408,9 @@ fn decode_mode_rans4_compact(
             s2 = (e2 >> 16) * (s2 >> PROB_BITS) + (r2 - (e2 & 0xFFFF));
             s3 = (e3 >> 16) * (s3 >> PROB_BITS) + (r3 - (e3 & 0xFFFF));
 
-            refill_4way_136(src, &mut ipos, &mut s0, &mut s1, &mut s2, &mut s3);
+            refill_4way_136(src, &mut wpos, &mut s0, &mut s1, &mut s2, &mut s3);
         }
-        bpos += ipos;
+        bpos += wpos << 1;
         opos += 64;
     }
 
@@ -1372,7 +1522,7 @@ fn decode_mode_rans4(
     while opos + 64 <= out_len && bpos + 136 <= stream.len() {
         let src: &[u8; 136] = stream[bpos..bpos + 136].try_into().unwrap();
         let dst: &mut [u8; 64] = (&mut out[opos..opos + 64]).try_into().unwrap();
-        let mut ipos = 0usize;
+        let mut wpos = 0usize;
         for chunk in dst.chunks_exact_mut(4) {
             let e0 = lut[(s0 & PROB_MASK) as usize];
             let e1 = lut[(s1 & PROB_MASK) as usize];
@@ -1387,9 +1537,9 @@ fn decode_mode_rans4(
             s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
             s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
 
-            refill_4way_136(src, &mut ipos, &mut s0, &mut s1, &mut s2, &mut s3);
+            refill_4way_136(src, &mut wpos, &mut s0, &mut s1, &mut s2, &mut s3);
         }
-        bpos += ipos;
+        bpos += wpos << 1;
         opos += 64;
     }
 
@@ -1496,50 +1646,54 @@ impl LaneState {
         let mut rem = self.rem_syms;
         let mut opos = self.out_pos;
 
-        while rem > 0 {
-            let safe = rem.min((end_bpos.saturating_sub(bpos)) >> 1);
-            if safe >= 128 {
-                let mut left = safe;
-                while left >= 128 {
-                    let src: &[u8; 256] = stream[bpos..bpos + 256].try_into().unwrap();
-                    let dst: &mut [u8; 128] = (&mut out[opos..opos + 128]).try_into().unwrap();
-                    let mut ipos = 0usize;
-                    for d in dst.iter_mut() {
-                        let e = lut[(s & PROB_MASK) as usize];
-                        *d = e as u8;
-                        s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
-                        let f = s < RANS_L;
-                        let w = read_u16_bounded(src, ipos);
-                        s = if f { (s << 16) | w } else { s };
-                        ipos += usize::from(f) << 1;
-                    }
-                    bpos += ipos;
-                    opos += 128;
-                    rem -= 128;
-                    left -= 128;
-                }
-            } else if safe > 0 {
-                for dst in &mut out[opos..opos + safe] {
-                    let e = lut[(s & PROB_MASK) as usize];
-                    *dst = e as u8;
-                    s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
-                    let f = s < RANS_L;
-                    let w = u32::from(u16::from_le_bytes([stream[bpos], stream[bpos + 1]]));
-                    s = if f { (s << 16) | w } else { s };
-                    bpos += usize::from(f) << 1;
-                }
-                opos += safe;
-                rem -= safe;
-            } else {
-                for dst in &mut out[opos..opos + rem] {
-                    let e = lut[(s & PROB_MASK) as usize];
-                    *dst = e as u8;
-                    s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
-                    refill_bounded(stream, end_bpos, &mut bpos, &mut s)?;
-                }
-                opos += rem;
-                rem = 0;
+        // Tier 1: zero-bounds-check 64-symbol blocks (16 x 4-step u64 batches).
+        while rem >= 64 && end_bpos - bpos >= 136 {
+            let src: &[u8; 136] = stream[bpos..bpos + 136].try_into().unwrap();
+            let dst: &mut [u8; 64] = (&mut out[opos..opos + 64]).try_into().unwrap();
+            let mut wpos = 0usize;
+            for k in 0..16usize {
+                let (bytes, words) = decode_1way_4step(lut, &mut s, read_u64_136_words(src, wpos));
+                let off = k << 2;
+                dst[off..off + 4].copy_from_slice(&bytes);
+                wpos += words;
             }
+            bpos += wpos << 1;
+            opos += 64;
+            rem -= 64;
+        }
+
+        // Tier 2: 4-step u64 batches while >= 4 syms and >= 8 bytes remain.
+        while rem >= 4 && end_bpos - bpos >= 8 {
+            let w = u64::from_le_bytes(stream[bpos..bpos + 8].try_into().unwrap());
+            let (bytes, words) = decode_1way_4step(lut, &mut s, w);
+            out[opos..opos + 4].copy_from_slice(&bytes);
+            bpos += words << 1;
+            opos += 4;
+            rem -= 4;
+        }
+
+        // Tier 3: 1-symbol branchless loop while >= 2 bytes remain.
+        while rem > 0 && end_bpos - bpos >= 2 {
+            let e = lut[(s & PROB_MASK) as usize];
+            out[opos] = e as u8;
+            s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
+            let f = s < RANS_L;
+            let w = u32::from(u16::from_le_bytes([stream[bpos], stream[bpos + 1]]));
+            s = if f { (s << 16) | w } else { s };
+            bpos += usize::from(f) << 1;
+            opos += 1;
+            rem -= 1;
+        }
+
+        // Tier 4: bounded tail when < 2 bytes remain in split.
+        if rem > 0 {
+            for dst in &mut out[opos..opos + rem] {
+                let e = lut[(s & PROB_MASK) as usize];
+                *dst = e as u8;
+                s = (e >> 20) * (s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
+                refill_bounded(stream, end_bpos, &mut bpos, &mut s)?;
+            }
+            opos += rem;
         }
 
         self.state = s;
@@ -1607,86 +1761,96 @@ fn decode_2way_groups(
     let mut l1 = LaneState::new(splits, ranges[1].0, ranges[1].1);
 
     while l0.cur_split < l0.end_split && l1.cur_split < l1.end_split {
-        let mut safe = l0
-            .rem_syms
-            .min(l1.rem_syms)
-            .min((l0.end_bpos.saturating_sub(l0.bpos)) >> 1)
-            .min((l1.end_bpos.saturating_sub(l1.bpos)) >> 1);
+        let mut rem = l0.rem_syms.min(l1.rem_syms);
+        let start_rem = rem;
+        let (mut s0, mut b0, mut o0) = (l0.state, l0.bpos, l0.out_pos);
+        let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
+        let (end_b0, end_b1) = (l0.end_bpos, l1.end_bpos);
 
-        if safe > 0 {
-            let (mut s0, mut b0, mut o0) = (l0.state, l0.bpos, l0.out_pos);
-            let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
-            let total_safe = safe;
-
-            while safe >= 128 {
-                let src0: &[u8; 256] = stream[b0..b0 + 256].try_into().unwrap();
-                let src1: &[u8; 256] = stream[b1..b1 + 256].try_into().unwrap();
-                let dst0: &mut [u8; 128] = (&mut out0[o0..o0 + 128]).try_into().unwrap();
-                let dst1: &mut [u8; 128] = (&mut out1[o1..o1 + 128]).try_into().unwrap();
-                let (mut i0, mut i1) = (0usize, 0usize);
-                for k in 0..128usize {
-                    let e0 = lut[(s0 & PROB_MASK) as usize];
-                    let e1 = lut[(s1 & PROB_MASK) as usize];
-                    dst0[k] = e0 as u8;
-                    dst1[k] = e1 as u8;
-                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
-                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
-
-                    let f0 = s0 < RANS_L;
-                    let f1 = s1 < RANS_L;
-                    let w0 = read_u16_bounded(src0, i0);
-                    let w1 = read_u16_bounded(src1, i1);
-                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                    i0 += usize::from(f0) << 1;
-                    i1 += usize::from(f1) << 1;
-                }
-                b0 += i0;
-                b1 += i1;
-                o0 += 128;
-                o1 += 128;
-                safe -= 128;
+        // Tier 1: zero-bounds-check 64-symbol blocks (16 x 4-step u64 batches) with stack staging.
+        let mut obuf = [[0u8; 64]; 2];
+        while rem >= 64 && end_b0 - b0 >= 136 && end_b1 - b1 >= 136 {
+            let src0: &[u8; 136] = stream[b0..b0 + 136].try_into().unwrap();
+            let src1: &[u8; 136] = stream[b1..b1 + 136].try_into().unwrap();
+            let (mut w0, mut w1) = (0usize, 0usize);
+            for k in 0..16usize {
+                let batch = decode_2way_4step(
+                    lut,
+                    &mut s0,
+                    &mut s1,
+                    read_u64_136_words(src0, w0),
+                    read_u64_136_words(src1, w1),
+                );
+                let off = k << 2;
+                obuf[0][off..off + 4].copy_from_slice(&batch.out[0]);
+                obuf[1][off..off + 4].copy_from_slice(&batch.out[1]);
+                w0 += batch.words[0];
+                w1 += batch.words[1];
             }
+            out0[o0..o0 + 64].copy_from_slice(&obuf[0]);
+            out1[o1..o1 + 64].copy_from_slice(&obuf[1]);
+            b0 += w0 << 1;
+            b1 += w1 << 1;
+            o0 += 64;
+            o1 += 64;
+            rem -= 64;
+        }
 
-            if safe > 0 {
-                let dst0 = &mut out0[o0..o0 + safe];
-                let dst1 = &mut out1[o1..o1 + safe];
-                for (d0, d1) in dst0.iter_mut().zip(dst1.iter_mut()) {
-                    let e0 = lut[(s0 & PROB_MASK) as usize];
-                    let e1 = lut[(s1 & PROB_MASK) as usize];
-                    *d0 = e0 as u8;
-                    *d1 = e1 as u8;
-                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
-                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+        // Tier 2: 4-step u64 batches while >= 4 syms and >= 8 bytes remain.
+        while rem >= 4 && end_b0 - b0 >= 8 && end_b1 - b1 >= 8 {
+            let batch = decode_2way_4step(
+                lut,
+                &mut s0,
+                &mut s1,
+                u64::from_le_bytes(stream[b0..b0 + 8].try_into().unwrap()),
+                u64::from_le_bytes(stream[b1..b1 + 8].try_into().unwrap()),
+            );
+            out0[o0..o0 + 4].copy_from_slice(&batch.out[0]);
+            out1[o1..o1 + 4].copy_from_slice(&batch.out[1]);
+            b0 += batch.words[0] << 1;
+            b1 += batch.words[1] << 1;
+            o0 += 4;
+            o1 += 4;
+            rem -= 4;
+        }
 
-                    let f0 = s0 < RANS_L;
-                    let f1 = s1 < RANS_L;
-                    let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
-                    let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
-                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                    b0 += usize::from(f0) << 1;
-                    b1 += usize::from(f1) << 1;
-                }
-                o0 += safe;
-                o1 += safe;
-            }
+        // Tier 3: 1-symbol 2-way loop while >= 1 sym and >= 2 bytes remain per lane.
+        while rem > 0 && end_b0 - b0 >= 2 && end_b1 - b1 >= 2 {
+            let e0 = lut[(s0 & PROB_MASK) as usize];
+            let e1 = lut[(s1 & PROB_MASK) as usize];
+            out0[o0] = e0 as u8;
+            out1[o1] = e1 as u8;
+            s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+            s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
 
-            l0.state = s0;
-            l0.bpos = b0;
-            l0.rem_syms -= total_safe;
-            l0.out_pos = o0;
-            l1.state = s1;
-            l1.bpos = b1;
-            l1.rem_syms -= total_safe;
-            l1.out_pos = o1;
-        } else {
-            if l0.rem_syms > 0 && l0.bpos + 2 > l0.end_bpos {
-                l0.drain_current_split(stream, lut, out0)?;
-            }
-            if l1.rem_syms > 0 && l1.bpos + 2 > l1.end_bpos {
-                l1.drain_current_split(stream, lut, out1)?;
-            }
+            let f0 = s0 < RANS_L;
+            let f1 = s1 < RANS_L;
+            let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
+            let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
+            s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+            s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+            b0 += usize::from(f0) << 1;
+            b1 += usize::from(f1) << 1;
+            o0 += 1;
+            o1 += 1;
+            rem -= 1;
+        }
+
+        let done = start_rem - rem;
+        l0.state = s0;
+        l0.bpos = b0;
+        l0.rem_syms -= done;
+        l0.out_pos = o0;
+        l1.state = s1;
+        l1.bpos = b1;
+        l1.rem_syms -= done;
+        l1.out_pos = o1;
+
+        if l0.rem_syms > 0 && l0.end_bpos - l0.bpos < 2 {
+            l0.drain_current_split(stream, lut, out0)?;
+        }
+        if l1.rem_syms > 0 && l1.end_bpos - l1.bpos < 2 {
+            l1.drain_current_split(stream, lut, out1)?;
         }
 
         if l0.rem_syms == 0 {
@@ -1724,154 +1888,177 @@ fn decode_4way_groups(
         && l2.cur_split < l2.end_split
         && l3.cur_split < l3.end_split
     {
-        let mut safe = l0
+        let mut rem = l0
             .rem_syms
             .min(l1.rem_syms)
             .min(l2.rem_syms)
-            .min(l3.rem_syms)
-            .min((l0.end_bpos.saturating_sub(l0.bpos)) >> 1)
-            .min((l1.end_bpos.saturating_sub(l1.bpos)) >> 1)
-            .min((l2.end_bpos.saturating_sub(l2.bpos)) >> 1)
-            .min((l3.end_bpos.saturating_sub(l3.bpos)) >> 1);
+            .min(l3.rem_syms);
+        let start_rem = rem;
+        let (mut s0, mut b0, mut o0) = (l0.state, l0.bpos, l0.out_pos);
+        let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
+        let (mut s2, mut b2, mut o2) = (l2.state, l2.bpos, l2.out_pos);
+        let (mut s3, mut b3, mut o3) = (l3.state, l3.bpos, l3.out_pos);
+        let (end_b0, end_b1, end_b2, end_b3) =
+            (l0.end_bpos, l1.end_bpos, l2.end_bpos, l3.end_bpos);
 
-        if safe > 0 {
-            let (mut s0, mut b0, mut o0) = (l0.state, l0.bpos, l0.out_pos);
-            let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
-            let (mut s2, mut b2, mut o2) = (l2.state, l2.bpos, l2.out_pos);
-            let (mut s3, mut b3, mut o3) = (l3.state, l3.bpos, l3.out_pos);
-            let total_safe = safe;
+        // Tier 1: zero-bounds-check 64-symbol blocks (16 x 4-step u64 batches = 256 syms/block)
+        // staged through a 256-byte stack buffer to avoid 4K aliasing and GPR spills.
+        let mut obuf = [[0u8; 64]; 4];
+        while rem >= 64
+            && end_b0 - b0 >= 136
+            && end_b1 - b1 >= 136
+            && end_b2 - b2 >= 136
+            && end_b3 - b3 >= 136
+        {
+            let src0: &[u8; 136] = stream[b0..b0 + 136].try_into().unwrap();
+            let src1: &[u8; 136] = stream[b1..b1 + 136].try_into().unwrap();
+            let src2: &[u8; 136] = stream[b2..b2 + 136].try_into().unwrap();
+            let src3: &[u8; 136] = stream[b3..b3 + 136].try_into().unwrap();
 
-            while safe >= 128 {
-                let src0: &[u8; 256] = stream[b0..b0 + 256].try_into().unwrap();
-                let src1: &[u8; 256] = stream[b1..b1 + 256].try_into().unwrap();
-                let src2: &[u8; 256] = stream[b2..b2 + 256].try_into().unwrap();
-                let src3: &[u8; 256] = stream[b3..b3 + 256].try_into().unwrap();
-                let dst0: &mut [u8; 128] = (&mut out0[o0..o0 + 128]).try_into().unwrap();
-                let dst1: &mut [u8; 128] = (&mut out1[o1..o1 + 128]).try_into().unwrap();
-                let dst2: &mut [u8; 128] = (&mut out2[o2..o2 + 128]).try_into().unwrap();
-                let dst3: &mut [u8; 128] = (&mut out3[o3..o3 + 128]).try_into().unwrap();
-
-                let (mut i0, mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize, 0usize);
-                for k in 0..128usize {
-                    let e0 = lut[(s0 & PROB_MASK) as usize];
-                    let e1 = lut[(s1 & PROB_MASK) as usize];
-                    let e2 = lut[(s2 & PROB_MASK) as usize];
-                    let e3 = lut[(s3 & PROB_MASK) as usize];
-                    dst0[k] = e0 as u8;
-                    dst1[k] = e1 as u8;
-                    dst2[k] = e2 as u8;
-                    dst3[k] = e3 as u8;
-                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
-                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
-                    s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
-                    s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
-
-                    let f0 = s0 < RANS_L;
-                    let f1 = s1 < RANS_L;
-                    let f2 = s2 < RANS_L;
-                    let f3 = s3 < RANS_L;
-                    let w0 = read_u16_bounded(src0, i0);
-                    let w1 = read_u16_bounded(src1, i1);
-                    let w2 = read_u16_bounded(src2, i2);
-                    let w3 = read_u16_bounded(src3, i3);
-                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                    s2 = if f2 { (s2 << 16) | w2 } else { s2 };
-                    s3 = if f3 { (s3 << 16) | w3 } else { s3 };
-                    i0 += usize::from(f0) << 1;
-                    i1 += usize::from(f1) << 1;
-                    i2 += usize::from(f2) << 1;
-                    i3 += usize::from(f3) << 1;
-                }
-
-                b0 += i0;
-                b1 += i1;
-                b2 += i2;
-                b3 += i3;
-                o0 += 128;
-                o1 += 128;
-                o2 += 128;
-                o3 += 128;
-                safe -= 128;
+            let (mut w0, mut w1, mut w2, mut w3) = (0usize, 0usize, 0usize, 0usize);
+            for k in 0..16usize {
+                let batch = decode_4way_4step(
+                    lut,
+                    &mut s0,
+                    &mut s1,
+                    &mut s2,
+                    &mut s3,
+                    read_u64_136_words(src0, w0),
+                    read_u64_136_words(src1, w1),
+                    read_u64_136_words(src2, w2),
+                    read_u64_136_words(src3, w3),
+                );
+                let off = k << 2;
+                obuf[0][off..off + 4].copy_from_slice(&batch.out[0]);
+                obuf[1][off..off + 4].copy_from_slice(&batch.out[1]);
+                obuf[2][off..off + 4].copy_from_slice(&batch.out[2]);
+                obuf[3][off..off + 4].copy_from_slice(&batch.out[3]);
+                w0 += batch.words[0];
+                w1 += batch.words[1];
+                w2 += batch.words[2];
+                w3 += batch.words[3];
             }
 
-            if safe > 0 {
-                let dst0 = &mut out0[o0..o0 + safe];
-                let dst1 = &mut out1[o1..o1 + safe];
-                let dst2 = &mut out2[o2..o2 + safe];
-                let dst3 = &mut out3[o3..o3 + safe];
+            out0[o0..o0 + 64].copy_from_slice(&obuf[0]);
+            out1[o1..o1 + 64].copy_from_slice(&obuf[1]);
+            out2[o2..o2 + 64].copy_from_slice(&obuf[2]);
+            out3[o3..o3 + 64].copy_from_slice(&obuf[3]);
+            b0 += w0 << 1;
+            b1 += w1 << 1;
+            b2 += w2 << 1;
+            b3 += w3 << 1;
+            o0 += 64;
+            o1 += 64;
+            o2 += 64;
+            o3 += 64;
+            rem -= 64;
+        }
 
-                for (((d0, d1), d2), d3) in dst0
-                    .iter_mut()
-                    .zip(dst1.iter_mut())
-                    .zip(dst2.iter_mut())
-                    .zip(dst3.iter_mut())
-                {
-                    let e0 = lut[(s0 & PROB_MASK) as usize];
-                    let e1 = lut[(s1 & PROB_MASK) as usize];
-                    let e2 = lut[(s2 & PROB_MASK) as usize];
-                    let e3 = lut[(s3 & PROB_MASK) as usize];
-                    *d0 = e0 as u8;
-                    *d1 = e1 as u8;
-                    *d2 = e2 as u8;
-                    *d3 = e3 as u8;
-                    s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
-                    s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
-                    s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
-                    s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
+        // Tier 2: 4-step u64 batches while >= 4 syms and >= 8 bytes remain per lane.
+        while rem >= 4
+            && end_b0 - b0 >= 8
+            && end_b1 - b1 >= 8
+            && end_b2 - b2 >= 8
+            && end_b3 - b3 >= 8
+        {
+            let batch = decode_4way_4step(
+                lut,
+                &mut s0,
+                &mut s1,
+                &mut s2,
+                &mut s3,
+                u64::from_le_bytes(stream[b0..b0 + 8].try_into().unwrap()),
+                u64::from_le_bytes(stream[b1..b1 + 8].try_into().unwrap()),
+                u64::from_le_bytes(stream[b2..b2 + 8].try_into().unwrap()),
+                u64::from_le_bytes(stream[b3..b3 + 8].try_into().unwrap()),
+            );
+            out0[o0..o0 + 4].copy_from_slice(&batch.out[0]);
+            out1[o1..o1 + 4].copy_from_slice(&batch.out[1]);
+            out2[o2..o2 + 4].copy_from_slice(&batch.out[2]);
+            out3[o3..o3 + 4].copy_from_slice(&batch.out[3]);
+            b0 += batch.words[0] << 1;
+            b1 += batch.words[1] << 1;
+            b2 += batch.words[2] << 1;
+            b3 += batch.words[3] << 1;
+            o0 += 4;
+            o1 += 4;
+            o2 += 4;
+            o3 += 4;
+            rem -= 4;
+        }
 
-                    let f0 = s0 < RANS_L;
-                    let f1 = s1 < RANS_L;
-                    let f2 = s2 < RANS_L;
-                    let f3 = s3 < RANS_L;
-                    let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
-                    let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
-                    let w2 = u32::from(u16::from_le_bytes([stream[b2], stream[b2 + 1]]));
-                    let w3 = u32::from(u16::from_le_bytes([stream[b3], stream[b3 + 1]]));
-                    s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-                    s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-                    s2 = if f2 { (s2 << 16) | w2 } else { s2 };
-                    s3 = if f3 { (s3 << 16) | w3 } else { s3 };
-                    b0 += usize::from(f0) << 1;
-                    b1 += usize::from(f1) << 1;
-                    b2 += usize::from(f2) << 1;
-                    b3 += usize::from(f3) << 1;
-                }
-                o0 += safe;
-                o1 += safe;
-                o2 += safe;
-                o3 += safe;
-            }
+        // Tier 3: 1-symbol 4-way loop while >= 1 sym and >= 2 bytes remain per lane.
+        while rem > 0
+            && end_b0 - b0 >= 2
+            && end_b1 - b1 >= 2
+            && end_b2 - b2 >= 2
+            && end_b3 - b3 >= 2
+        {
+            let e0 = lut[(s0 & PROB_MASK) as usize];
+            let e1 = lut[(s1 & PROB_MASK) as usize];
+            let e2 = lut[(s2 & PROB_MASK) as usize];
+            let e3 = lut[(s3 & PROB_MASK) as usize];
+            out0[o0] = e0 as u8;
+            out1[o1] = e1 as u8;
+            out2[o2] = e2 as u8;
+            out3[o3] = e3 as u8;
+            s0 = (e0 >> 20) * (s0 >> PROB_BITS) + ((e0 >> 8) & PROB_MASK);
+            s1 = (e1 >> 20) * (s1 >> PROB_BITS) + ((e1 >> 8) & PROB_MASK);
+            s2 = (e2 >> 20) * (s2 >> PROB_BITS) + ((e2 >> 8) & PROB_MASK);
+            s3 = (e3 >> 20) * (s3 >> PROB_BITS) + ((e3 >> 8) & PROB_MASK);
 
-            l0.state = s0;
-            l0.bpos = b0;
-            l0.rem_syms -= total_safe;
-            l0.out_pos = o0;
-            l1.state = s1;
-            l1.bpos = b1;
-            l1.rem_syms -= total_safe;
-            l1.out_pos = o1;
-            l2.state = s2;
-            l2.bpos = b2;
-            l2.rem_syms -= total_safe;
-            l2.out_pos = o2;
-            l3.state = s3;
-            l3.bpos = b3;
-            l3.rem_syms -= total_safe;
-            l3.out_pos = o3;
-        } else {
-            if l0.rem_syms > 0 && l0.bpos + 2 > l0.end_bpos {
-                l0.drain_current_split(stream, lut, out0)?;
-            }
-            if l1.rem_syms > 0 && l1.bpos + 2 > l1.end_bpos {
-                l1.drain_current_split(stream, lut, out1)?;
-            }
-            if l2.rem_syms > 0 && l2.bpos + 2 > l2.end_bpos {
-                l2.drain_current_split(stream, lut, out2)?;
-            }
-            if l3.rem_syms > 0 && l3.bpos + 2 > l3.end_bpos {
-                l3.drain_current_split(stream, lut, out3)?;
-            }
+            let f0 = s0 < RANS_L;
+            let f1 = s1 < RANS_L;
+            let f2 = s2 < RANS_L;
+            let f3 = s3 < RANS_L;
+            let w0 = u32::from(u16::from_le_bytes([stream[b0], stream[b0 + 1]]));
+            let w1 = u32::from(u16::from_le_bytes([stream[b1], stream[b1 + 1]]));
+            let w2 = u32::from(u16::from_le_bytes([stream[b2], stream[b2 + 1]]));
+            let w3 = u32::from(u16::from_le_bytes([stream[b3], stream[b3 + 1]]));
+            s0 = if f0 { (s0 << 16) | w0 } else { s0 };
+            s1 = if f1 { (s1 << 16) | w1 } else { s1 };
+            s2 = if f2 { (s2 << 16) | w2 } else { s2 };
+            s3 = if f3 { (s3 << 16) | w3 } else { s3 };
+            b0 += usize::from(f0) << 1;
+            b1 += usize::from(f1) << 1;
+            b2 += usize::from(f2) << 1;
+            b3 += usize::from(f3) << 1;
+            o0 += 1;
+            o1 += 1;
+            o2 += 1;
+            o3 += 1;
+            rem -= 1;
+        }
+
+        let done = start_rem - rem;
+        l0.state = s0;
+        l0.bpos = b0;
+        l0.rem_syms -= done;
+        l0.out_pos = o0;
+        l1.state = s1;
+        l1.bpos = b1;
+        l1.rem_syms -= done;
+        l1.out_pos = o1;
+        l2.state = s2;
+        l2.bpos = b2;
+        l2.rem_syms -= done;
+        l2.out_pos = o2;
+        l3.state = s3;
+        l3.bpos = b3;
+        l3.rem_syms -= done;
+        l3.out_pos = o3;
+
+        if l0.rem_syms > 0 && l0.end_bpos - l0.bpos < 2 {
+            l0.drain_current_split(stream, lut, out0)?;
+        }
+        if l1.rem_syms > 0 && l1.end_bpos - l1.bpos < 2 {
+            l1.drain_current_split(stream, lut, out1)?;
+        }
+        if l2.rem_syms > 0 && l2.end_bpos - l2.bpos < 2 {
+            l2.drain_current_split(stream, lut, out2)?;
+        }
+        if l3.rem_syms > 0 && l3.end_bpos - l3.bpos < 2 {
+            l3.drain_current_split(stream, lut, out3)?;
         }
 
         if l0.rem_syms == 0 {
@@ -2581,6 +2768,7 @@ fn decode_recoil_internal(
     src: &[u8],
     out_len: usize,
     explicit_max_splits: Option<usize>,
+    #[allow(unused_variables)] allow_parallel: bool,
 ) -> Result<Vec<u8>, &'static str> {
     if out_len > MAX_ELEMS {
         return Err("rans out_len");
@@ -2633,27 +2821,33 @@ fn decode_recoil_internal(
     check_entropy_len_bound(out_len, parsed.stream.len() >> 1, 4, hdr.max_freq)?;
 
     let num_splits = parsed.num_splits;
+    #[cfg(feature = "parallel")]
+    let par_threads = if allow_parallel && out_len >= PARALLEL_DECODE_THRESHOLD {
+        rayon::current_num_threads().max(1)
+    } else {
+        1
+    };
+    #[cfg(not(feature = "parallel"))]
+    let par_threads = 1usize;
+
     let active_groups = match explicit_max_splits {
         Some(m) => m.min(MAX_SPLITS).min(num_splits),
         None => {
-            #[cfg(feature = "parallel")]
-            {
+            if par_threads >= 2 {
                 num_splits
-            }
-            #[cfg(all(not(feature = "parallel"), feature = "simd", target_arch = "x86_64"))]
-            {
-                if has_avx2() {
-                    num_splits
-                } else {
+            } else {
+                #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+                {
+                    if has_avx2() {
+                        num_splits
+                    } else {
+                        4usize.min(num_splits)
+                    }
+                }
+                #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+                {
                     4usize.min(num_splits)
                 }
-            }
-            #[cfg(all(
-                not(feature = "parallel"),
-                not(all(feature = "simd", target_arch = "x86_64"))
-            ))]
-            {
-                4usize.min(num_splits)
             }
         }
     };
@@ -2661,11 +2855,11 @@ fn decode_recoil_internal(
     let mut out = vec![0u8; out_len];
 
     #[cfg(feature = "parallel")]
-    {
-        let n_threads = rayon::current_num_threads().max(1);
-        if n_threads >= 2 && active_groups >= 2 && out_len >= PARALLEL_DECODE_THRESHOLD {
+    if par_threads >= 2 && active_groups >= 2 {
+        let max_tasks_by_size = (out_len / PARALLEL_DECODE_THRESHOLD).max(1);
+        let num_tasks = par_threads.min(active_groups).min(max_tasks_by_size);
+        if num_tasks >= 2 {
             use rayon::prelude::*;
-            let num_tasks = n_threads.min(active_groups);
             let mut tasks: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(num_tasks);
             let mut rest = out.as_mut_slice();
             let mut prev_sym = 0usize;
@@ -2712,13 +2906,21 @@ fn decode_recoil_internal(
     Ok(out)
 }
 
+/// Decode a Recoil rANS stream of exact output length `out_len` strictly on the calling thread
+/// (no internal Rayon fan-out), using AVX2 8/16-way SIMD or 4-way u64-batched scalar ILP.
+/// Used by outer parallel decoders (per-attribute / per-primitive fan-out) to eliminate nested
+/// Rayon oversubscription and keep each thread's 16 KiB rANS LUT hot in L1d.
+pub(crate) fn decode_rans_recoil_serial(src: &[u8], out_len: usize) -> Result<Vec<u8>, &'static str> {
+    decode_recoil_internal(src, out_len, None, false)
+}
+
 /// Decode a Recoil rANS stream of exact output length `out_len`.
 ///
 /// Automatically uses Rayon multi-threaded decoding across splits when compiled with
 /// `#[cfg(feature = "parallel")]` on multi-split streams `>= 16 KiB`, and falls back to
 /// branchless 4-way scalar ILP on single-core / `wasm32` / default `no_std` builds.
 pub fn decode_rans_recoil(src: &[u8], out_len: usize) -> Result<Vec<u8>, &'static str> {
-    decode_recoil_internal(src, out_len, None)
+    decode_recoil_internal(src, out_len, None, true)
 }
 
 /// Decode a Recoil rANS stream using an explicit active split/lane group count (`1..=16`).
@@ -2730,7 +2932,7 @@ pub fn decode_rans_recoil_with_splits(
     out_len: usize,
     max_splits: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    decode_recoil_internal(src, out_len, Some(max_splits))
+    decode_recoil_internal(src, out_len, Some(max_splits), true)
 }
 
 /// Decode using default Recoil decoder strategy.

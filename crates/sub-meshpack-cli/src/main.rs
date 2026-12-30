@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sub_meshpack_core::{
-    compare_quant, decode, encode_with_options, index_codec::encode_indices_with_options,
-    pack_glb_with_options, parse_glb, rans, read_header, unpack_glb, DecodedMesh, EncodeOptions,
-    GlbMesh, IndexMode, NormalPrecision, RecoilConfig, SceneStats, MAGIC,
+    compare_quant, decode, decode_phase_stats, encode_with_options,
+    index_codec::encode_indices_with_options, pack_glb_with_options, parse_glb, rans, read_header,
+    unpack_glb, DecodedMesh, EncodeOptions, GlbMesh, IndexMode, NormalPrecision, RecoilConfig,
+    SceneStats, MAGIC,
 };
 
 const WARMUP: usize = 5;
@@ -407,6 +408,20 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
     }
     println!("decode_mesh_ms {decode_mesh_ms:.4}");
     println!("unpack_glb_ms {unpack_glb_ms:.4}");
+    if let Ok(st) = decode_phase_stats(&packed) {
+        println!(
+            "decode_phases_ms idx={:.4} plan={:.4} entropy={:.4} finish={:.4} par_stage1={:.4} par_finish={:.4}",
+            st.serial_idx_ms,
+            st.serial_plan_ms,
+            st.serial_entropy_ms,
+            st.serial_finish_ms,
+            st.par_stage1_ms,
+            st.par_finish_ms,
+        );
+        if !st.prim0_codecs.is_empty() {
+            println!("prim0_codecs {}", st.prim0_codecs);
+        }
+    }
     println!("raw_read_median_ms {raw_read_ms:.4}");
 
     // Report Recoil 1-split vs 16-split decode scaling on extracted stream when >= 64 KiB.

@@ -3,10 +3,12 @@
 //! `#![no_std]` + `alloc`, zero `unsafe`, `wasm32`-safe checked arithmetic.
 
 use crate::int_codec::{
-    decode_u32s, decode_u32s_at, encode_u32s_with_recoil, read_u32_le, unzigzag_u32, write_u32_le,
-    zigzag_i32, MAX_ELEMS,
+    decode_u32s_at_with_par, decode_u32s_with_par, encode_u32s_with_recoil, read_u32_le,
+    unzigzag_u32, write_u32_le, zigzag_i32, MAX_ELEMS,
 };
-use crate::rans::{decode_rans_recoil, encode_rans_recoil, RecoilConfig};
+use crate::rans::{
+    decode_rans_recoil, decode_rans_recoil_serial, encode_rans_recoil, RecoilConfig,
+};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -44,7 +46,12 @@ pub enum IndexMode {
     FifoOnly,
 }
 
+const PRED_DST_MASK: u32 = 0x3FFF_FFFF;
+
 /// Single deterministic vertex prediction operation produced by [`build_pred_plan`].
+///
+/// Packed to 16 bytes (4 ops per 64-byte cache line): `kind` occupies the top 2 bits
+/// of `dst_and_kind`, and `dst` occupies the low 30 bits (`MAX_ELEMS < 2^30`).
 ///
 /// - `kind == 0`: copy previous vertex (`last`, or `0` for the first vertex)
 /// - `kind == 1`: copy neighbor `a`
@@ -52,11 +59,39 @@ pub enum IndexMode {
 /// - `kind == 3`: parallelogram `a + b - c`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PredOp {
-    pub dst: u32,
-    pub kind: u8,
+    dst_and_kind: u32,
     pub a: u32,
     pub b: u32,
     pub c: u32,
+}
+
+impl PredOp {
+    #[inline(always)]
+    pub const fn new(dst: u32, kind: u8, a: u32, b: u32, c: u32) -> Self {
+        debug_assert!(dst <= PRED_DST_MASK);
+        debug_assert!(kind <= 3);
+        Self {
+            dst_and_kind: (dst & PRED_DST_MASK) | ((kind as u32) << 30),
+            a,
+            b,
+            c,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn dst(self) -> u32 {
+        self.dst_and_kind & PRED_DST_MASK
+    }
+
+    #[inline(always)]
+    pub const fn kind(self) -> u8 {
+        (self.dst_and_kind >> 30) as u8
+    }
+
+    #[inline(always)]
+    pub const fn has_neighbor(self) -> bool {
+        self.dst_and_kind >= (1u32 << 30)
+    }
 }
 
 /// Deterministic causal prediction order over all `0..vertex_count` vertices.
@@ -233,6 +268,7 @@ fn read_rans_or_raw<'a>(
     payload: &'a [u8],
     pos: &mut usize,
     expected_len: usize,
+    allow_par: bool,
 ) -> Result<ByteStream<'a>, &'static str> {
     let codec = read_u8(payload, pos)?;
     let enc_len = read_u32_le(payload, pos)? as usize;
@@ -249,7 +285,14 @@ fn read_rans_or_raw<'a>(
             }
             Ok(ByteStream::Borrowed(slice))
         }
-        1 => Ok(ByteStream::Owned(decode_rans_recoil(slice, expected_len)?)),
+        1 => {
+            let dec = if allow_par {
+                decode_rans_recoil(slice, expected_len)?
+            } else {
+                decode_rans_recoil_serial(slice, expected_len)?
+            };
+            Ok(ByteStream::Owned(dec))
+        }
         _ => Err("idx stream codec"),
     }
 }
@@ -612,6 +655,7 @@ fn decode_fifo_hwm(
     count: usize,
     vertex_bound: Option<u32>,
     need_u32: bool,
+    allow_par: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
     let comp_max = comp_max_val(comp_type)?;
@@ -622,7 +666,7 @@ fn decode_fifo_hwm(
     let ntris = count / 3;
 
     let mut pos = 0usize;
-    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris)?;
+    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris, allow_par)?;
     let cmds = cmds_buf.as_slice();
 
     let aux_count = read_u32_le(payload, &mut pos)? as usize;
@@ -631,7 +675,7 @@ fn decode_fifo_hwm(
     }
     let aux_buf = if aux_count > 0 {
         let aux_packed_len = aux_count.div_ceil(2);
-        read_rans_or_raw(payload, &mut pos, aux_packed_len)?
+        read_rans_or_raw(payload, &mut pos, aux_packed_len, allow_par)?
     } else {
         ByteStream::Borrowed(&[])
     };
@@ -644,7 +688,7 @@ fn decode_fifo_hwm(
     if miss_count > count {
         return Err("idx miss count");
     }
-    let miss_u32s = decode_u32s_at(payload, &mut pos, miss_count)?;
+    let miss_u32s = decode_u32s_at_with_par(payload, &mut pos, miss_count, allow_par)?;
     if pos != payload.len() {
         return Err("idx trailing");
     }
@@ -717,11 +761,12 @@ fn decode_delta(
     count: usize,
     vertex_bound: Option<u32>,
     need_u32: bool,
+    allow_par: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
     let comp_max = comp_max_val(comp_type)?;
     let _raw_bytes_len = count.checked_mul(elem_size).ok_or("idx overflow")?;
-    let mut deltas = decode_u32s(payload, count)?;
+    let mut deltas = decode_u32s_with_par(payload, count, allow_par)?;
     let max_val = resolve_max_val(comp_max, vertex_bound, count)?;
 
     let raw = match (comp_type, need_u32) {
@@ -1817,6 +1862,7 @@ fn decode_meshlet_strip(
     count: usize,
     vertex_bound: Option<u32>,
     need_u32: bool,
+    allow_par: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let elem_size = comp_elem_size(comp_type)?;
     let comp_max = comp_max_val(comp_type)?;
@@ -1833,7 +1879,7 @@ fn decode_meshlet_strip(
     }
 
     let hdr_len = num_meshlets.checked_mul(2).ok_or("idx meshlet hdr")?;
-    let hdr_buf = read_rans_or_raw(payload, &mut pos, hdr_len)?;
+    let hdr_buf = read_rans_or_raw(payload, &mut pos, hdr_len, allow_par)?;
     let hdr = hdr_buf.as_slice();
     let vcounts = &hdr[..num_meshlets];
     let tcounts = &hdr[num_meshlets..];
@@ -1856,11 +1902,11 @@ fn decode_meshlet_strip(
         return Err("idx meshlet tris");
     }
 
-    let bases = decode_u32s_at(payload, &mut pos, num_meshlets)?;
+    let bases = decode_u32s_at_with_par(payload, &mut pos, num_meshlets, allow_par)?;
     let gap_count = total_verts - num_meshlets;
-    let gaps = decode_u32s_at(payload, &mut pos, gap_count)?;
+    let gaps = decode_u32s_at_with_par(payload, &mut pos, gap_count, allow_par)?;
 
-    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris)?;
+    let cmds_buf = read_rans_or_raw(payload, &mut pos, ntris, allow_par)?;
     let cmds = cmds_buf.as_slice();
 
     let delta_count = read_u32_le(payload, &mut pos)? as usize;
@@ -1868,7 +1914,7 @@ fn decode_meshlet_strip(
         return Err("idx meshlet deltas");
     }
     let deltas_buf = if delta_count > 0 {
-        read_rans_or_raw(payload, &mut pos, delta_count)?
+        read_rans_or_raw(payload, &mut pos, delta_count, allow_par)?
     } else {
         ByteStream::Borrowed(&[])
     };
@@ -2037,6 +2083,7 @@ fn decode_indices_inner(
     count: u32,
     vertex_bound: Option<u32>,
     need_u32: bool,
+    allow_par: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
     let count_usize = count as usize;
     if count_usize > MAX_ELEMS {
@@ -2049,11 +2096,20 @@ fn decode_indices_inner(
             }
             Ok((Vec::new(), Vec::new()))
         }
-        IDX_FIFO_HWM => decode_fifo_hwm(payload, comp_type, count_usize, vertex_bound, need_u32),
-        IDX_DELTA => decode_delta(payload, comp_type, count_usize, vertex_bound, need_u32),
-        IDX_MESHLET_STRIP => {
-            decode_meshlet_strip(payload, comp_type, count_usize, vertex_bound, need_u32)
+        IDX_FIFO_HWM => {
+            decode_fifo_hwm(payload, comp_type, count_usize, vertex_bound, need_u32, allow_par)
         }
+        IDX_DELTA => {
+            decode_delta(payload, comp_type, count_usize, vertex_bound, need_u32, allow_par)
+        }
+        IDX_MESHLET_STRIP => decode_meshlet_strip(
+            payload,
+            comp_type,
+            count_usize,
+            vertex_bound,
+            need_u32,
+            allow_par,
+        ),
         _ => Err("idx codec"),
     }
 }
@@ -2067,7 +2123,7 @@ pub fn decode_indices_with_u32(
     count: u32,
     need_u32: bool,
 ) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
-    decode_indices_inner(codec, payload, comp_type, count, None, need_u32)
+    decode_indices_inner(codec, payload, comp_type, count, None, need_u32, true)
 }
 
 /// Decode an encoded index payload while validating every index `< vertex_count`
@@ -2087,6 +2143,27 @@ pub fn decode_indices_bounded(
         count,
         Some(vertex_count),
         need_u32,
+        true,
+    )
+}
+
+pub(crate) fn decode_indices_bounded_with_par(
+    codec: u8,
+    payload: &[u8],
+    comp_type: u32,
+    count: u32,
+    vertex_count: u32,
+    need_u32: bool,
+    allow_par: bool,
+) -> Result<(Vec<u8>, Vec<u32>), &'static str> {
+    decode_indices_inner(
+        codec,
+        payload,
+        comp_type,
+        count,
+        Some(vertex_count),
+        need_u32,
+        allow_par,
     )
 }
 
@@ -2287,22 +2364,10 @@ fn para_or_mid<C: EdgeCache>(cache: &C, u: u32, v: u32, w: u32) -> PredOp {
     if u != v {
         let (lo, hi) = if u < v { (u, v) } else { (v, u) };
         if let Some(opp) = cache.lookup(lo, hi) {
-            return PredOp {
-                dst: w,
-                kind: 3,
-                a: u,
-                b: v,
-                c: opp,
-            };
+            return PredOp::new(w, 3, u, v, opp);
         }
     }
-    PredOp {
-        dst: w,
-        kind: 2,
-        a: u,
-        b: v,
-        c: 0,
-    }
+    PredOp::new(w, 2, u, v, 0)
 }
 
 fn build_pred_plan_with_cache<C: EdgeCache>(
@@ -2327,29 +2392,11 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
                 let op = if sa && sb {
                     para_or_mid(cache, a, b, c)
                 } else if sa {
-                    PredOp {
-                        dst: c,
-                        kind: 1,
-                        a,
-                        b: 0,
-                        c: 0,
-                    }
+                    PredOp::new(c, 1, a, 0, 0)
                 } else if sb {
-                    PredOp {
-                        dst: c,
-                        kind: 1,
-                        a: b,
-                        b: 0,
-                        c: 0,
-                    }
+                    PredOp::new(c, 1, b, 0, 0)
                 } else {
-                    PredOp {
-                        dst: c,
-                        kind: 0,
-                        a: 0,
-                        b: 0,
-                        c: 0,
-                    }
+                    PredOp::new(c, 0, 0, 0, 0)
                 };
                 seen[cu] = true;
                 ops.push(op);
@@ -2362,13 +2409,7 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
                 let op = if sb {
                     para_or_mid(cache, b, c, a)
                 } else {
-                    PredOp {
-                        dst: a,
-                        kind: 1,
-                        a: c,
-                        b: 0,
-                        c: 0,
-                    }
+                    PredOp::new(a, 1, c, 0, 0)
                 };
                 seen[au] = true;
                 ops.push(op);
@@ -2394,34 +2435,14 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
 
     for (v, &was_seen) in seen.iter().enumerate() {
         if !was_seen {
-            ops.push(PredOp {
-                dst: v as u32,
-                kind: 0,
-                a: 0,
-                b: 0,
-                c: 0,
-            });
+            ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
         }
     }
 
     PredPlan { ops }
 }
 
-/// Build a fast neighbor-only spatial prediction plan over indexed triangles (`mode == 4`).
-///
-/// Produces bit-exact `(dst, kind >= 1, a)` matching [`build_pred_plan`] without allocating
-/// or hashing the parallelogram edge cache, suitable for `OCT_PRED_NEIGHBOR`,
-/// `ATTR_QUANT16_PALETTE`, and `ATTR_INT_DELTA`.
-pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
-    let v_count = vertex_count as usize;
-    if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
-    {
-        return None;
-    }
-    if indices.iter().copied().fold(0u32, u32::max) >= vertex_count {
-        return None;
-    }
-
+fn build_pred_plan_neighbor_inner(indices: &[u32], v_count: usize) -> PredPlan {
     let mut seen_buf = vec![false; v_count];
     let seen = &mut seen_buf[..v_count];
     let mut ops = Vec::with_capacity(v_count);
@@ -2439,29 +2460,11 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
         // (u = a, v = b, w = c)
         if !sc {
             let op = if sa {
-                PredOp {
-                    dst: c,
-                    kind: 1,
-                    a,
-                    b: 0,
-                    c: 0,
-                }
+                PredOp::new(c, 1, a, 0, 0)
             } else if sb {
-                PredOp {
-                    dst: c,
-                    kind: 1,
-                    a: b,
-                    b: 0,
-                    c: 0,
-                }
+                PredOp::new(c, 1, b, 0, 0)
             } else {
-                PredOp {
-                    dst: c,
-                    kind: 0,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                }
+                PredOp::new(c, 0, 0, 0, 0)
             };
             seen[cu] = true;
             ops.push(op);
@@ -2473,53 +2476,49 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
         if !sa {
             let pred_a = if sb { b } else { c };
             seen[au] = true;
-            ops.push(PredOp {
-                dst: a,
-                kind: 1,
-                a: pred_a,
-                b: 0,
-                c: 0,
-            });
+            ops.push(PredOp::new(a, 1, pred_a, 0, 0));
             sb |= b == a;
         }
 
         // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
         if !sb {
             seen[bu] = true;
-            ops.push(PredOp {
-                dst: b,
-                kind: 1,
-                a: c,
-                b: 0,
-                c: 0,
-            });
+            ops.push(PredOp::new(b, 1, c, 0, 0));
         }
 
         if ops.len() == v_count {
-            return Some(PredPlan { ops });
+            return PredPlan { ops };
         }
     }
 
     for (v, &was_seen) in seen.iter().enumerate() {
         if !was_seen {
-            ops.push(PredOp {
-                dst: v as u32,
-                kind: 0,
-                a: 0,
-                b: 0,
-                c: 0,
-            });
+            ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
         }
     }
 
-    Some(PredPlan { ops })
+    PredPlan { ops }
 }
 
-/// Build a deterministic $O(T + V)$ spatial prediction plan over indexed triangles (`mode == 4`).
+/// Build a neighbor-only prediction plan when caller has already validated all indices `< vertex_count`.
+pub(crate) fn build_pred_plan_neighbor_bounded(
+    indices: &[u32],
+    vertex_count: u32,
+) -> Option<PredPlan> {
+    let v_count = vertex_count as usize;
+    if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
+    {
+        return None;
+    }
+    Some(build_pred_plan_neighbor_inner(indices, v_count))
+}
+
+/// Build a fast neighbor-only spatial prediction plan over indexed triangles (`mode == 4`).
 ///
-/// Returns `None` if `vertex_count == 0`, `indices` is empty or not a multiple of 3,
-/// `vertex_count > MAX_ELEMS`, or any index is `>= vertex_count`.
-pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
+/// Produces bit-exact `(dst, kind >= 1, a)` matching [`build_pred_plan`] without allocating
+/// or hashing the parallelogram edge cache, suitable for `OCT_PRED_NEIGHBOR`,
+/// `ATTR_QUANT16_PALETTE`, and `ATTR_INT_DELTA`.
+pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     let v_count = vertex_count as usize;
     if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
     {
@@ -2528,9 +2527,12 @@ pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     if indices.iter().copied().fold(0u32, u32::max) >= vertex_count {
         return None;
     }
+    Some(build_pred_plan_neighbor_inner(indices, v_count))
+}
 
+fn build_pred_plan_inner(indices: &[u32], v_count: usize) -> PredPlan {
     let ntris = indices.len() / 3;
-    let plan = if ntris == 1 {
+    if ntris == 1 {
         let mut cache = NoEdgeCache;
         build_pred_plan_with_cache(indices, v_count, &mut cache)
     } else if ntris <= 5 {
@@ -2555,9 +2557,33 @@ pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
     } else {
         let mut cache = FullEdgeCache::new();
         build_pred_plan_with_cache(indices, v_count, &mut cache)
-    };
+    }
+}
 
-    Some(plan)
+/// Build a full prediction plan when caller has already validated all indices `< vertex_count`.
+pub(crate) fn build_pred_plan_bounded(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
+    let v_count = vertex_count as usize;
+    if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
+    {
+        return None;
+    }
+    Some(build_pred_plan_inner(indices, v_count))
+}
+
+/// Build a deterministic $O(T + V)$ spatial prediction plan over indexed triangles (`mode == 4`).
+///
+/// Returns `None` if `vertex_count == 0`, `indices` is empty or not a multiple of 3,
+/// `vertex_count > MAX_ELEMS`, or any index is `>= vertex_count`.
+pub fn build_pred_plan(indices: &[u32], vertex_count: u32) -> Option<PredPlan> {
+    let v_count = vertex_count as usize;
+    if v_count == 0 || v_count > MAX_ELEMS || indices.is_empty() || !indices.len().is_multiple_of(3)
+    {
+        return None;
+    }
+    if indices.iter().copied().fold(0u32, u32::max) >= vertex_count {
+        return None;
+    }
+    Some(build_pred_plan_inner(indices, v_count))
 }
 
 #[cfg(test)]
@@ -2759,9 +2785,9 @@ mod tests {
         assert_eq!(plan_dec.ops.len(), vcount as usize);
         let mut seen = vec![false; vcount as usize];
         for op in &plan_dec.ops {
-            let d = op.dst as usize;
+            let d = op.dst() as usize;
             assert!(!seen[d]);
-            match op.kind {
+            match op.kind() {
                 0 => {}
                 1 => assert!(seen[op.a as usize]),
                 2 => {
@@ -3126,6 +3152,7 @@ mod tests {
 
     #[test]
     fn pred_plan_covers_all_kinds_and_causality() {
+        assert_eq!(core::mem::size_of::<PredOp>(), 16);
         let indices = vec![0u32, 1, 2, 2, 1, 3, 5, 6, 7];
         let plan = build_pred_plan(&indices, 8).unwrap();
         assert_eq!(plan.ops.len(), 8);
@@ -3133,9 +3160,9 @@ mod tests {
         let mut seen = [false; 8];
         let mut kinds = [0u32; 4];
         for op in &plan.ops {
-            let d = op.dst as usize;
+            let d = op.dst() as usize;
             assert!(!seen[d], "vertex {d} emitted twice");
-            match op.kind {
+            match op.kind() {
                 0 => {}
                 1 => assert!(seen[op.a as usize]),
                 2 => {
@@ -3149,7 +3176,7 @@ mod tests {
                 }
                 _ => panic!("invalid kind"),
             }
-            kinds[op.kind as usize] += 1;
+            kinds[op.kind() as usize] += 1;
             seen[d] = true;
         }
         assert!(seen.iter().all(|&s| s));
@@ -3192,16 +3219,16 @@ mod tests {
                                 }
                             }
                             if let Some(opp) = para {
-                                PredOp { dst: w, kind: 3, a: u, b: v, c: opp }
+                                PredOp::new(w, 3, u, v, opp)
                             } else {
-                                PredOp { dst: w, kind: 2, a: u, b: v, c: 0 }
+                                PredOp::new(w, 2, u, v, 0)
                             }
                         } else if su {
-                            PredOp { dst: w, kind: 1, a: u, b: 0, c: 0 }
+                            PredOp::new(w, 1, u, 0, 0)
                         } else if sv {
-                            PredOp { dst: w, kind: 1, a: v, b: 0, c: 0 }
+                            PredOp::new(w, 1, v, 0, 0)
                         } else {
-                            PredOp { dst: w, kind: 0, a: 0, b: 0, c: 0 }
+                            PredOp::new(w, 0, 0, 0, 0)
                         };
                         seen[w as usize] = true;
                         ops.push(op);
@@ -3216,7 +3243,7 @@ mod tests {
             }
             for (v, &was_seen) in seen.iter().enumerate() {
                 if !was_seen {
-                    ops.push(PredOp { dst: v as u32, kind: 0, a: 0, b: 0, c: 0 });
+                    ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
                 }
             }
             PredPlan { ops }
@@ -3230,9 +3257,9 @@ mod tests {
             let nbr = build_pred_plan_neighbor(indices, vcount).unwrap();
             assert_eq!(nbr.ops.len(), expected.ops.len());
             for (n, e) in nbr.ops.iter().zip(expected.ops.iter()) {
-                assert_eq!(n.dst, e.dst);
-                assert_eq!(n.kind >= 1, e.kind >= 1);
-                if e.kind >= 1 {
+                assert_eq!(n.dst(), e.dst());
+                assert_eq!(n.has_neighbor(), e.has_neighbor());
+                if e.has_neighbor() {
                     assert_eq!(n.a, e.a);
                 }
             }

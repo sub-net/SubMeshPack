@@ -25,6 +25,8 @@ pub mod rans;
 pub mod simd;
 
 pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
+#[cfg(feature = "std")]
+pub use codec::{decode_phase_stats, DecodePhaseStats};
 pub use codec::{
     compare_quant, crc32c, decode, decode_quantized, decode_smp_header, decode_smp_prim_buffers,
     decode_smp_prim_buffers_at, decode_with_scene, encode, encode_with_options,

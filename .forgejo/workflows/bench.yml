@@ -25,6 +25,9 @@ jobs:
           rm -rf "${CARGO_TARGET_DIR}"
           mkdir -p "${CARGO_TARGET_DIR}"
           cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack
+          cp "${CARGO_TARGET_DIR}/release/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-simd"
+          cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack --no-default-features
+          cp "${CARGO_TARGET_DIR}/release/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-scalar"
       - name: Generate synthetic GLBs
         run: |
           set -euo pipefail
@@ -338,16 +341,20 @@ jobs:
       - name: Verify and measure release benchmarks
         run: |
           set -euo pipefail
-          bin="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target/release/sub-meshpack"
+          bin_simd="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target/sub-meshpack-simd"
+          bin_scalar="${RUNNER_TEMP:-/tmp}/submeshpack-bench-target/sub-meshpack-scalar"
           work="${RUNNER_TEMP:-/tmp}/submeshpack-bench"
           if command -v zstd >/dev/null 2>&1; then
             zstd --version
           else
             echo "note: zstd not found; zstd-19 baseline skipped"
           fi
-          "${bin}" verify "${work}/organic_skinned.glb"
-          "${bin}" verify "${work}/voxel_palette.glb"
-          "${bin}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb"
+          "${bin_simd}" verify "${work}/organic_skinned.glb"
+          "${bin_simd}" verify "${work}/voxel_palette.glb"
+          "${bin_simd}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb"
+          echo "=== scalar (--no-default-features) comparison ==="
+          "${bin_scalar}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb" \
+            | grep -E '^(=== measure|decode_mesh_ms|unpack_glb_ms|decode_phases_ms|recoil_1split_ms|recoil_16split_ms|recoil_speedup)'
       - name: Clean up temporary directories
         if: always()
         run: |
