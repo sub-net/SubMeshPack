@@ -3,6 +3,7 @@
 SubMeshPack (`SMP4`) is a `#![no_std]` + `alloc` Rust codec for GLB meshes and full glTF 2.0 scenes.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubMeshPack>
+- **GitHub mirror:** <https://github.com/sub-net/SubMeshPack> · **All Sub-Net OSS:** <https://github.com/sub-net>
 
 ## Crates
 
