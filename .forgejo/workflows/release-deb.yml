@@ -74,10 +74,10 @@ jobs:
           base="${RUNNER_TEMP:-/tmp}"
           mkdir -p "${base}"
           work_root="$(mktemp -d "${base}/submeshpack-release.XXXXXXXXXX")"
-          mkdir -p "${work_root}/target" "${work_root}/target-pgo-gen" "${work_root}/target-pgo-use" "${work_root}/pgo" "${work_root}/dist"
+          mkdir -p "${work_root}/target" "${work_root}/target-pgo-gen" "${work_root}/target-pgo-use" "${work_root}/pgo" "${work_root}/work" "${work_root}/dist"
 
-          # Generate a small synthetic GLB corpus for PGO training
-          python3 - "${work_root}/pgo/train.glb" <<'PY'
+          # Generate a small synthetic GLB corpus for PGO training (kept outside `${work_root}/pgo`)
+          python3 - "${work_root}/work/train.glb" <<'PY'
           import array, json, math, struct, sys
           nu, nv = 95, 63
           cols, rows = nu + 1, nv + 1
@@ -134,16 +134,20 @@ jobs:
               fp.write(struct.pack("<I", len(bin_buf)) + b"BIN\0" + bin_buf)
           PY
 
-          # Stage 1: instrumented CLI build (x86-64-v3 + fat LTO + panic=abort)
-          CARGO_TARGET_DIR="${work_root}/target-pgo-gen" \
+          # Stage 1: instrumented CLI build (x86-64-v3 + fat LTO + panic=abort; bypass zccache for PGO)
+          RUSTC_WRAPPER="" \
+            CARGO_TARGET_DIR="${work_root}/target-pgo-gen" \
             RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${work_root}/pgo" \
             cargo build --locked --profile release-pgo -p sub-meshpack-cli --bin sub-meshpack
-          "${work_root}/target-pgo-gen/release-pgo/sub-meshpack" verify "${work_root}/pgo/train.glb" >/dev/null
-          "${work_root}/target-pgo-gen/release-pgo/sub-meshpack" measure "${work_root}/pgo/train.glb" >/dev/null
-          "${llvm_profdata}" merge -o "${work_root}/pgo/merged.profdata" "${work_root}/pgo"
+          LLVM_PROFILE_FILE="${work_root}/pgo/default_%m_%p.profraw" \
+            "${work_root}/target-pgo-gen/release-pgo/sub-meshpack" verify "${work_root}/work/train.glb" >/dev/null
+          LLVM_PROFILE_FILE="${work_root}/pgo/default_%m_%p.profraw" \
+            "${work_root}/target-pgo-gen/release-pgo/sub-meshpack" measure "${work_root}/work/train.glb" >/dev/null
+          "${llvm_profdata}" merge -o "${work_root}/pgo/merged.profdata" "${work_root}/pgo"/*.profraw
 
           # Stage 2: PGO-optimized CLI build
-          CARGO_TARGET_DIR="${work_root}/target-pgo-use" \
+          RUSTC_WRAPPER="" \
+            CARGO_TARGET_DIR="${work_root}/target-pgo-use" \
             RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${work_root}/pgo/merged.profdata" \
             cargo build --locked --profile release-pgo -p sub-meshpack-cli --bin sub-meshpack
 

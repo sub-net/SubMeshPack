@@ -46,8 +46,9 @@ jobs:
           mkdir -p "${BENCH_ROOT}/pgo"
           echo "LLVM_PROFDATA=${llvm_profdata}" >> "${GITHUB_ENV}"
 
-          # Instrumented x86-64-v3 + fat LTO + panic=abort CLI for PGO training
-          CARGO_TARGET_DIR="${BENCH_ROOT}/target/pgo-gen" \
+          # Instrumented x86-64-v3 + fat LTO + panic=abort CLI for PGO training (bypass zccache)
+          RUSTC_WRAPPER="" \
+            CARGO_TARGET_DIR="${BENCH_ROOT}/target/pgo-gen" \
             RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${BENCH_ROOT}/pgo" \
             cargo build --locked --profile release-pgo -p sub-meshpack-cli --bin sub-meshpack
           cp "${BENCH_ROOT}/target/pgo-gen/release-pgo/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-pgo-gen"
@@ -373,11 +374,15 @@ jobs:
           work="${BENCH_WORK_DIR}"
 
           # Train PGO on both synthetic GLBs and build the PGO-optimized x86-64-v3 CLI
-          "${bin_gen}" verify "${work}/organic_skinned.glb" >/dev/null
-          "${bin_gen}" verify "${work}/voxel_palette.glb" >/dev/null
-          "${bin_gen}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb" >/dev/null
-          "${LLVM_PROFDATA}" merge -o "${BENCH_ROOT}/pgo/merged.profdata" "${BENCH_ROOT}/pgo"
-          CARGO_TARGET_DIR="${BENCH_ROOT}/target/pgo-use" \
+          LLVM_PROFILE_FILE="${BENCH_ROOT}/pgo/default_%m_%p.profraw" \
+            "${bin_gen}" verify "${work}/organic_skinned.glb" >/dev/null
+          LLVM_PROFILE_FILE="${BENCH_ROOT}/pgo/default_%m_%p.profraw" \
+            "${bin_gen}" verify "${work}/voxel_palette.glb" >/dev/null
+          LLVM_PROFILE_FILE="${BENCH_ROOT}/pgo/default_%m_%p.profraw" \
+            "${bin_gen}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb" >/dev/null
+          "${LLVM_PROFDATA}" merge -o "${BENCH_ROOT}/pgo/merged.profdata" "${BENCH_ROOT}/pgo"/*.profraw
+          RUSTC_WRAPPER="" \
+            CARGO_TARGET_DIR="${BENCH_ROOT}/target/pgo-use" \
             RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${BENCH_ROOT}/pgo/merged.profdata" \
             cargo build --locked --profile release-pgo -p sub-meshpack-cli --bin sub-meshpack
           cp "${BENCH_ROOT}/target/pgo-use/release-pgo/sub-meshpack" "${bin_simd}"
