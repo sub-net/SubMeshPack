@@ -591,6 +591,15 @@ pub fn encode_rans_recoil(data: &[u8], cfg: RecoilConfig) -> Vec<u8> {
         return Vec::new();
     }
 
+    // Constant byte planes need neither a histogram nor an encoder table.
+    // Reject nonconstant prefixes before comparing the full shifted slices.
+    if data.len() >= 256 && data[1..65] == [data[0]; 64] && data[1..] == data[..data.len() - 1] {
+        let sym = usize::from(data[0]);
+        let mut single = vec![0; 34];
+        single[sym >> 3] = 1 << (sym & 7);
+        single[32..].copy_from_slice(&[0x80, 0x20]);
+        return single;
+    }
     let tables = match build_enc_tables(data) {
         Ok(t) => t,
         Err(single_sym_out) => return single_sym_out,
@@ -2173,7 +2182,7 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn step_8way_avx2_u64<const SHIFT_WORDS: bool>(
+    unsafe fn step_8way_avx2_u64<const SHIFT_WORDS: bool, const BINARY: bool>(
         s: &mut __m256i,
         w_lo: &mut __m256i,
         w_hi: &mut __m256i,
@@ -2185,8 +2194,25 @@ mod avx2 {
         v_16_lo: __m256i,
     ) -> __m256i {
         let r = _mm256_and_si256(*s, v_mask);
-        // SAFETY: `r` lanes are masked to `0..4096` and `lut_ptr` points to `[u32; 4096]`.
-        let e = unsafe { _mm256_i32gather_epi32::<4>(lut_ptr, r) };
+        // A two-symbol CDF is a single threshold. Reconstruct the same
+        // packed entry in registers without a data-dependent gather.
+        let e = if BINARY {
+            // SAFETY: first and last entries of the validated 4096-slot LUT.
+            let (lo, hi) = unsafe { (*lut_ptr as u32, *lut_ptr.add(PROB_MASK as usize) as u32) };
+            let split = lo >> 20;
+            let first = _mm256_cmpgt_epi32(_mm256_set1_epi32(split as i32), r);
+            // Last entry minus 4095 slot increments is the affine intercept
+            // of the second symbol (wrapping modulo 2^32).
+            let bias = _mm256_blendv_epi8(
+                _mm256_set1_epi32(hi.wrapping_sub(PROB_MASK << 8) as i32),
+                _mm256_set1_epi32(lo as i32),
+                first,
+            );
+            _mm256_add_epi32(bias, _mm256_slli_epi32::<8>(r))
+        } else {
+            // SAFETY: all indices are masked to 0..4096.
+            unsafe { _mm256_i32gather_epi32::<4>(lut_ptr, r) }
+        };
 
         // Pure-integer extraction of the current low `u16` per lane in `[0, 4, 1, 5, 2, 6, 3, 7]`
         // order from `w_lo = [L0, L1 | L2, L3]` and `w_hi = [L4, L5 | L6, L7]`.
@@ -2271,7 +2297,7 @@ mod avx2 {
         off: usize,
         q_base: usize,
     ) {
-        debug_assert!(off + 8 <= N && q_base + 4 <= 16);
+        assert!(N >= 8 && off <= N - 8 && q_base <= 12);
         let t0 = _mm256_unpacklo_epi32(p0, p1);
         let t1 = _mm256_unpackhi_epi32(p0, p1);
         let t2 = _mm256_unpacklo_epi32(p2, p3);
@@ -2332,7 +2358,7 @@ mod avx2 {
     /// - `stream_ptr` is valid for `stream_len` readable bytes; `lut_ptr` points to `[u32; 4096]`.
     /// - Every `out_ptrs[i]` is valid for `max_steps` non-aliasing byte writes.
     #[target_feature(enable = "avx2")]
-    unsafe fn run_8way_chunk(
+    unsafe fn run_8way_chunk<const BINARY: bool>(
         stream_ptr: *const u8,
         stream_len: usize,
         lut_ptr: *const i32,
@@ -2384,7 +2410,7 @@ mod avx2 {
                             let (mut w_lo, mut w_hi) = load_8way_u64(stream_ptr, bpos);
                             let (mut acc_lo, mut acc_hi) = (0u32, 0u32);
 
-                            let e0 = step_8way_avx2_u64::<true>(
+                            let e0 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s,
                                 &mut w_lo,
                                 &mut w_hi,
@@ -2397,7 +2423,7 @@ mod avx2 {
                             );
                             let mut p = _mm256_and_si256(e0, v_ff);
 
-                            let e1 = step_8way_avx2_u64::<true>(
+                            let e1 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s,
                                 &mut w_lo,
                                 &mut w_hi,
@@ -2413,7 +2439,7 @@ mod avx2 {
                                 _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)),
                             );
 
-                            let e2 = step_8way_avx2_u64::<true>(
+                            let e2 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s,
                                 &mut w_lo,
                                 &mut w_hi,
@@ -2429,7 +2455,7 @@ mod avx2 {
                                 _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)),
                             );
 
-                            let e3 = step_8way_avx2_u64::<false>(
+                            let e3 = step_8way_avx2_u64::<false, BINARY>(
                                 &mut s,
                                 &mut w_lo,
                                 &mut w_hi,
@@ -2460,7 +2486,7 @@ mod avx2 {
                         let (mut w_lo, mut w_hi) = load_8way_u64(stream_ptr, bpos);
                         let (mut acc_lo, mut acc_hi) = (0u32, 0u32);
 
-                        let e0 = step_8way_avx2_u64::<true>(
+                        let e0 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s,
                             &mut w_lo,
                             &mut w_hi,
@@ -2473,7 +2499,7 @@ mod avx2 {
                         );
                         let mut p = _mm256_and_si256(e0, v_ff);
 
-                        let e1 = step_8way_avx2_u64::<true>(
+                        let e1 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s,
                             &mut w_lo,
                             &mut w_hi,
@@ -2486,7 +2512,7 @@ mod avx2 {
                         );
                         p = _mm256_or_si256(p, _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)));
 
-                        let e2 = step_8way_avx2_u64::<true>(
+                        let e2 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s,
                             &mut w_lo,
                             &mut w_hi,
@@ -2499,7 +2525,7 @@ mod avx2 {
                         );
                         p = _mm256_or_si256(p, _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)));
 
-                        let e3 = step_8way_avx2_u64::<false>(
+                        let e3 = step_8way_avx2_u64::<false, BINARY>(
                             &mut s,
                             &mut w_lo,
                             &mut w_hi,
@@ -2559,7 +2585,7 @@ mod avx2 {
     /// - `stream_ptr` is valid for `stream_len` readable bytes; `lut_ptr` points to `[u32; 4096]`.
     /// - Every `out_ptrs[i]` is valid for `max_steps` non-aliasing byte writes.
     #[target_feature(enable = "avx2")]
-    unsafe fn run_16way_chunk(
+    unsafe fn run_16way_chunk<const BINARY: bool>(
         stream_ptr: *const u8,
         stream_len: usize,
         lut_ptr: *const i32,
@@ -2627,7 +2653,7 @@ mod avx2 {
                             let (mut acc_a_lo, mut acc_a_hi) = (0u32, 0u32);
                             let (mut acc_b_lo, mut acc_b_hi) = (0u32, 0u32);
 
-                            let ea0 = step_8way_avx2_u64::<true>(
+                            let ea0 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s_a,
                                 &mut wa_lo,
                                 &mut wa_hi,
@@ -2638,7 +2664,7 @@ mod avx2 {
                                 v_zero,
                                 v_16_lo,
                             );
-                            let eb0 = step_8way_avx2_u64::<true>(
+                            let eb0 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s_b,
                                 &mut wb_lo,
                                 &mut wb_hi,
@@ -2652,7 +2678,7 @@ mod avx2 {
                             let mut pa = _mm256_and_si256(ea0, v_ff);
                             let mut pb = _mm256_and_si256(eb0, v_ff);
 
-                            let ea1 = step_8way_avx2_u64::<true>(
+                            let ea1 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s_a,
                                 &mut wa_lo,
                                 &mut wa_hi,
@@ -2663,7 +2689,7 @@ mod avx2 {
                                 v_zero,
                                 v_16_lo,
                             );
-                            let eb1 = step_8way_avx2_u64::<true>(
+                            let eb1 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s_b,
                                 &mut wb_lo,
                                 &mut wb_hi,
@@ -2683,7 +2709,7 @@ mod avx2 {
                                 _mm256_slli_epi32::<8>(_mm256_and_si256(eb1, v_ff)),
                             );
 
-                            let ea2 = step_8way_avx2_u64::<true>(
+                            let ea2 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s_a,
                                 &mut wa_lo,
                                 &mut wa_hi,
@@ -2694,7 +2720,7 @@ mod avx2 {
                                 v_zero,
                                 v_16_lo,
                             );
-                            let eb2 = step_8way_avx2_u64::<true>(
+                            let eb2 = step_8way_avx2_u64::<true, BINARY>(
                                 &mut s_b,
                                 &mut wb_lo,
                                 &mut wb_hi,
@@ -2714,7 +2740,7 @@ mod avx2 {
                                 _mm256_slli_epi32::<16>(_mm256_and_si256(eb2, v_ff)),
                             );
 
-                            let ea3 = step_8way_avx2_u64::<false>(
+                            let ea3 = step_8way_avx2_u64::<false, BINARY>(
                                 &mut s_a,
                                 &mut wa_lo,
                                 &mut wa_hi,
@@ -2725,7 +2751,7 @@ mod avx2 {
                                 v_zero,
                                 v_16_lo,
                             );
-                            let eb3 = step_8way_avx2_u64::<false>(
+                            let eb3 = step_8way_avx2_u64::<false, BINARY>(
                                 &mut s_b,
                                 &mut wb_lo,
                                 &mut wb_hi,
@@ -2764,7 +2790,7 @@ mod avx2 {
                         let (mut acc_a_lo, mut acc_a_hi) = (0u32, 0u32);
                         let (mut acc_b_lo, mut acc_b_hi) = (0u32, 0u32);
 
-                        let ea0 = step_8way_avx2_u64::<true>(
+                        let ea0 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s_a,
                             &mut wa_lo,
                             &mut wa_hi,
@@ -2775,7 +2801,7 @@ mod avx2 {
                             v_zero,
                             v_16_lo,
                         );
-                        let eb0 = step_8way_avx2_u64::<true>(
+                        let eb0 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s_b,
                             &mut wb_lo,
                             &mut wb_hi,
@@ -2789,7 +2815,7 @@ mod avx2 {
                         let mut pa = _mm256_and_si256(ea0, v_ff);
                         let mut pb = _mm256_and_si256(eb0, v_ff);
 
-                        let ea1 = step_8way_avx2_u64::<true>(
+                        let ea1 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s_a,
                             &mut wa_lo,
                             &mut wa_hi,
@@ -2800,7 +2826,7 @@ mod avx2 {
                             v_zero,
                             v_16_lo,
                         );
-                        let eb1 = step_8way_avx2_u64::<true>(
+                        let eb1 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s_b,
                             &mut wb_lo,
                             &mut wb_hi,
@@ -2820,7 +2846,7 @@ mod avx2 {
                             _mm256_slli_epi32::<8>(_mm256_and_si256(eb1, v_ff)),
                         );
 
-                        let ea2 = step_8way_avx2_u64::<true>(
+                        let ea2 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s_a,
                             &mut wa_lo,
                             &mut wa_hi,
@@ -2831,7 +2857,7 @@ mod avx2 {
                             v_zero,
                             v_16_lo,
                         );
-                        let eb2 = step_8way_avx2_u64::<true>(
+                        let eb2 = step_8way_avx2_u64::<true, BINARY>(
                             &mut s_b,
                             &mut wb_lo,
                             &mut wb_hi,
@@ -2851,7 +2877,7 @@ mod avx2 {
                             _mm256_slli_epi32::<16>(_mm256_and_si256(eb2, v_ff)),
                         );
 
-                        let ea3 = step_8way_avx2_u64::<false>(
+                        let ea3 = step_8way_avx2_u64::<false, BINARY>(
                             &mut s_a,
                             &mut wa_lo,
                             &mut wa_hi,
@@ -2862,7 +2888,7 @@ mod avx2 {
                             v_zero,
                             v_16_lo,
                         );
-                        let eb3 = step_8way_avx2_u64::<false>(
+                        let eb3 = step_8way_avx2_u64::<false, BINARY>(
                             &mut s_b,
                             &mut wb_lo,
                             &mut wb_hi,
@@ -2943,6 +2969,13 @@ mod avx2 {
             LaneState::new(splits, ranges[7].0, ranges[7].1),
         ];
 
+        // The end frequencies sum to the scale iff there is no interior symbol.
+        let kernel = if (lut[0] >> 20) + (lut[PROB_MASK as usize] >> 20) == PROB_SCALE {
+            run_8way_chunk::<true>
+        } else {
+            run_8way_chunk::<false>
+        };
+
         while lanes.iter().all(|l| l.cur_split < l.end_split) {
             let mut max_steps = usize::MAX;
             let mut min_avail = usize::MAX;
@@ -2965,7 +2998,7 @@ mod avx2 {
                 // SAFETY: `has_avx2()` checked by caller; `max_steps <= outs[i].len() - out_pos`
                 // and `run_8way_chunk` proves `bpos[i] + 8 <= stream.len()` before every quad load.
                 let done = unsafe {
-                    run_8way_chunk(
+                    kernel(
                         stream.as_ptr(),
                         stream.len(),
                         lut.as_ptr() as *const i32,
@@ -3025,6 +3058,13 @@ mod avx2 {
             lanes[i] = LaneState::new(splits, ranges[i].0, ranges[i].1);
         }
 
+        // The end frequencies sum to the scale iff there is no interior symbol.
+        let kernel = if (lut[0] >> 20) + (lut[PROB_MASK as usize] >> 20) == PROB_SCALE {
+            run_16way_chunk::<true>
+        } else {
+            run_16way_chunk::<false>
+        };
+
         while lanes.iter().all(|l| l.cur_split < l.end_split) {
             let mut max_steps = usize::MAX;
             let mut min_avail = usize::MAX;
@@ -3047,7 +3087,7 @@ mod avx2 {
                 // SAFETY: `has_avx2()` checked by caller; `max_steps <= outs[i].len() - out_pos`
                 // and `run_16way_chunk` proves `bpos[i] + 8 <= stream.len()` before every quad load.
                 let done = unsafe {
-                    run_16way_chunk(
+                    kernel(
                         stream.as_ptr(),
                         stream.len(),
                         lut.as_ptr() as *const i32,
@@ -3125,7 +3165,7 @@ fn decode_group_range_serial(
     let mut g = grp_start;
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-    if has_avx2() {
+    if grp_end - g >= 8 && has_avx2() {
         while g + 16 <= grp_end {
             let batch_syms = splits[split_range(g + 15).1].sym - splits[split_range(g).0].sym;
             if batch_syms < 16 * AVX2_MIN_GROUP_SYMS {
@@ -3732,6 +3772,22 @@ mod tests {
                     let exact = (cur / total) as u32;
                     assert_eq!(fast, exact, "total={total} cur={cur}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_recoil_simd_parity() {
+        // Nonzero, nonadjacent symbols exercise both packed intercepts,
+        // including the last slot of a skewed two-symbol CDF.
+        for period in [2, 3, 113] {
+            let data: Vec<u8> = (0..131_089)
+                .map(|i| if i % period == 0 { 253 } else { 17 })
+                .collect();
+            for splits in [8, 16] {
+                let enc = encode_rans_recoil(&data, RecoilConfig::splits(splits));
+                assert_eq!(decode_rans_recoil_serial(&enc, data.len()).unwrap(), data);
+                assert!(decode_rans_recoil_serial(&enc[..enc.len() - 2], data.len()).is_err());
             }
         }
     }

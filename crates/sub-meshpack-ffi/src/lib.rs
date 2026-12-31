@@ -1,5 +1,7 @@
 //! Panic-safe C ABI for packing GLB bytes and unpacking SMP bytes to GLB.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+
 use std::cell::RefCell;
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};

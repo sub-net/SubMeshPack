@@ -1319,8 +1319,11 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
     let mut remaining_tris = ntris;
     let mut seed_tri_cursor = 0usize;
 
-    let mut v_in_meshlet = vec![0u32; ucount];
-    let mut v_local_order = vec![0u8; ucount];
+    // One byte per vertex in the candidate scan. Bits 0..5 are insertion
+    // order, bit 6 marks the last incident triangle, bit 7 means absent.
+    const ABSENT: u8 = 128;
+    const LAST: u8 = 64;
+    let mut local = vec![ABSENT; ucount];
     let mut v_local_id = vec![0u8; ucount];
     let mut t_cand_gen = vec![0u32; ntris];
     let mut cur_gen = 0u32;
@@ -1348,8 +1351,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                    tri_emitted: &mut [bool],
                    remaining_tris: &mut usize,
                    live_deg: &mut [u32],
-                   v_in_meshlet: &mut [u32],
-                   v_local_order: &mut [u8],
+                   local: &mut [u8],
                    v_cursor: &mut [u32],
                    t_cand_gen: &mut [u32],
                    cur_gen: u32,
@@ -1361,9 +1363,8 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
         for &dv in &uv[..n] {
             let vi = dv as usize;
             live_deg[vi] -= 1;
-            if v_in_meshlet[vi] != cur_gen {
-                v_in_meshlet[vi] = cur_gen;
-                v_local_order[vi] = m_verts.len() as u8;
+            if local[vi] == ABSENT {
+                local[vi] = m_verts.len() as u8;
                 m_verts.push(dv);
                 let cap = if live_deg[vi] > 128 { 64 } else { usize::MAX };
                 push_vertex_candidates(
@@ -1378,13 +1379,15 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                     cap,
                 );
             }
+            if live_deg[vi] == 1 {
+                local[vi] |= LAST;
+            }
         }
     };
 
     while remaining_tris > 0 {
         cur_gen = cur_gen.wrapping_add(1);
         if cur_gen == 0 {
-            v_in_meshlet.fill(0);
             t_cand_gen.fill(0);
             cur_gen = 1;
         }
@@ -1444,8 +1447,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
             &mut tri_emitted,
             &mut remaining_tris,
             &mut live_deg,
-            &mut v_in_meshlet,
-            &mut v_local_order,
+            &mut local,
             &mut v_cursor,
             &mut t_cand_gen,
             cur_gen,
@@ -1461,75 +1463,57 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
 
         while m_tris.len() < MAX_MESHLET_TRIS {
             let mut best_cand_pos = None;
-            let mut best_score = i64::MIN;
+            let mut best_score = i32::MIN;
+            let mut best_new = 3;
             let m_vlen = m_verts.len();
             let mut ci = 0usize;
             while ci < cand_tris.len() {
                 let ti = cand_tris[ci] as usize;
-                if tri_emitted[ti] {
-                    cand_tris.swap_remove(ci);
-                    continue;
-                }
-                let t = tri_dense[ti];
-                let mut new_v = 0usize;
-                let mut oldest = u8::MAX;
-                let mut finishes = 0i64;
-                let mut max_span = 0u32;
-                let [ta, tb, tc_v] = t;
-                if ta != tb && tb != tc_v && ta != tc_v {
-                    for dv in [ta, tb, tc_v] {
-                        let vi = dv as usize;
-                        if v_in_meshlet[vi] == cur_gen {
-                            let ord = v_local_order[vi];
-                            if ord < oldest {
-                                oldest = ord;
-                            }
-                            if live_deg[vi] == 1 {
-                                finishes += 1;
-                            }
-                        } else {
-                            new_v += 1;
-                            let span = dv.abs_diff(min_dense_v);
-                            if span > max_span {
-                                max_span = span;
-                            }
-                        }
-                    }
-                } else {
-                    let (uv, n) = tri_unique_verts(t);
-                    for &dv in &uv[..n] {
-                        let vi = dv as usize;
-                        if v_in_meshlet[vi] == cur_gen {
-                            let ord = v_local_order[vi];
-                            if ord < oldest {
-                                oldest = ord;
-                            }
-                            if live_deg[vi] == 1 {
-                                finishes += 1;
-                            }
-                        } else {
-                            new_v += 1;
-                            let span = dv.abs_diff(min_dense_v);
-                            if span > max_span {
-                                max_span = span;
-                            }
-                        }
-                    }
-                }
+                // Candidates are unique per generation. The chosen triangle
+                // is swap-removed before emission and never reinserted.
+                debug_assert!(!tri_emitted[ti]);
+                let [a, b, c] = tri_dense[ti];
+                let la = local[a as usize];
+                let lb = local[b as usize];
+                let lc = local[c as usize];
+                let unique_b = a != b;
+                let unique_c = (a != c) & (b != c);
+                let new_v = usize::from(la == ABSENT)
+                    + usize::from((lb == ABSENT) & unique_b)
+                    + usize::from((lc == ABSENT) & unique_c);
                 if m_vlen + new_v <= MAX_MESHLET_VERTS {
+                    // Even all secondary terms together cannot bridge a
+                    // one-million point gap between vertex-count classes.
+                    if new_v > best_new {
+                        ci += 1;
+                        continue;
+                    }
+                    let oldest = (la & !LAST).min(lb & !LAST).min(lc & !LAST);
+                    let finishes = i32::from(la & LAST != 0)
+                        + i32::from((lb & LAST != 0) & unique_b)
+                        + i32::from((lc & LAST != 0) & unique_c);
+                    let span = |v: u32, tag| {
+                        if tag == ABSENT {
+                            v.abs_diff(min_dense_v)
+                        } else {
+                            0
+                        }
+                    };
+                    let max_span = span(a, la).max(span(b, lb)).max(span(c, lc));
                     let base = match new_v {
-                        0 => 4_000_000i64,
-                        1 => 2_000_000i64,
-                        2 => 1_000_000i64,
-                        _ => 0i64,
+                        0 => 4_000_000i32,
+                        1 => 2_000_000i32,
+                        2 => 1_000_000i32,
+                        _ => 0i32,
                     };
                     // Prefer 0-new-vert triangles, finishing boundary vertices, concentric BFS
                     // locality (small `oldest`), and compact global vertex spans.
                     let score = base + finishes * 8192
-                        - i64::from(oldest) * 1024
-                        - i64::from(max_span.min(4096));
+                        - i32::from(oldest) * 1024
+                        - max_span.min(4096) as i32;
                     if score > best_score {
                         best_score = score;
+                        best_new = new_v;
                         best_cand_pos = Some(ci);
                     }
                     ci += 1;
@@ -1550,8 +1534,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                     &mut tri_emitted,
                     &mut remaining_tris,
                     &mut live_deg,
-                    &mut v_in_meshlet,
-                    &mut v_local_order,
+                    &mut local,
                     &mut v_cursor,
                     &mut t_cand_gen,
                     cur_gen,
@@ -1601,7 +1584,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                     let mut new_v = 0usize;
                     let mut near = true;
                     for &dv in &uv[..n] {
-                        if v_in_meshlet[dv as usize] != cur_gen {
+                        if local[dv as usize] == ABSENT {
                             new_v += 1;
                             if dv.abs_diff(min_dense_v) > 256 {
                                 near = false;
@@ -1617,8 +1600,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
                             &mut tri_emitted,
                             &mut remaining_tris,
                             &mut live_deg,
-                            &mut v_in_meshlet,
-                            &mut v_local_order,
+                            &mut local,
                             &mut v_cursor,
                             &mut t_cand_gen,
                             cur_gen,
@@ -1640,6 +1622,7 @@ fn encode_meshlet_strip(indices: &[u32], recoil: RecoilConfig) -> (Vec<u8>, Vec<
         // to the monotonically advancing first unemitted incident triangle.
         for &dv in &m_verts {
             let vi = dv as usize;
+            local[vi] = ABSENT;
             if live_deg[vi] > 0 {
                 let end = v_off[vi + 1] as usize;
                 let mut c = v_first[vi] as usize;
@@ -1747,13 +1730,18 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
 
         let mut branch_edges = [(0u8, 0u8); BRANCH_SLOTS];
         let mut bhead = 0usize;
-        let mut has_prev = false;
         let mut p0 = 0u8;
         let mut p1 = 0u8;
         let mut p2 = 0u8;
         let mut last_side = false;
 
         let m_cmds = &cmds[cmd_idx..cmd_idx + tc];
+        // The header guarantees a nonempty command stream. A branch
+        // cannot start a meshlet either (bhead == 0), so after the first
+        // command every continuation has a valid predecessor.
+        if m_cmds[0] <= 5 {
+            return Err("idx meshlet strip");
+        }
         let m_raw = &mut raw[cmd_idx * F::TRI_BYTES..(cmd_idx + tc) * F::TRI_BYTES];
         let m_idx = if NEED_U32 {
             &mut indices[cmd_idx * 3..(cmd_idx + tc) * 3]
@@ -1766,9 +1754,6 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
         for (&cmd, rdst) in m_cmds.iter().zip(m_raw.chunks_exact_mut(F::TRI_BYTES)) {
             match cmd {
                 0..=5 => {
-                    if !has_prev {
-                        return Err("idx meshlet strip");
-                    }
                     let is_flip = cmd < 3;
                     let sub = if is_flip { cmd } else { cmd - 3 };
                     let chosen_side = last_side ^ is_flip;
@@ -1814,7 +1799,6 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
                     p1 = e1;
                     p2 = v;
                     last_side = false;
-                    has_prev = true;
                 }
                 CMD_RESTART => {
                     let Some(&[a, db, dc]) = local_deltas.get(delta_idx..delta_idx + 3) else {
@@ -1832,7 +1816,6 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
                     p1 = b;
                     p2 = c;
                     last_side = false;
-                    has_prev = true;
                 }
                 _ => return Err("idx meshlet cmd"),
             }
@@ -2785,8 +2768,9 @@ fn try_build_pred_plan_neighbor_src<S: TriSource>(
 ) -> Result<PredPlan, &'static str> {
     let mut seen_buf = try_vec_zeroed(v_count, false)?;
     let seen = &mut seen_buf[..v_count];
-    let mut ops = try_vec_zeroed(v_count, PredOp::new(0, 0, 0, 0, 0))?;
-    let mut ops_iter = ops.iter_mut();
+    // Every vertex is emitted once, including isolated vertices at the end.
+    let mut ops = Vec::new();
+    ops.try_reserve_exact(v_count).map_err(|_| "oom")?;
 
     src.for_each_tri(|a, b, c| {
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
@@ -2810,9 +2794,7 @@ fn try_build_pred_plan_neighbor_src<S: TriSource>(
                 PredOp::new(c, 0, 0, 0, 0)
             };
             seen[cu] = true;
-            if let Some(slot) = ops_iter.next() {
-                *slot = op;
-            }
+            ops.push(op);
             sa |= a == c;
             sb |= b == c;
         }
@@ -2821,33 +2803,27 @@ fn try_build_pred_plan_neighbor_src<S: TriSource>(
         if !sa {
             let pred_a = if sb { b } else { c };
             seen[au] = true;
-            if let Some(slot) = ops_iter.next() {
-                *slot = PredOp::new(a, 1, pred_a, 0, 0);
-            }
+            ops.push(PredOp::new(a, 1, pred_a, 0, 0));
             sb |= b == a;
         }
 
         // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
         if !sb {
             seen[bu] = true;
-            if let Some(slot) = ops_iter.next() {
-                *slot = PredOp::new(b, 1, c, 0, 0);
-            }
+            ops.push(PredOp::new(b, 1, c, 0, 0));
         }
 
-        Ok(ops_iter.len() == 0)
+        Ok(ops.len() == v_count)
     })?;
 
-    if ops_iter.len() > 0 {
+    if ops.len() < v_count {
         for (v, &was_seen) in seen.iter().enumerate() {
             if !was_seen {
-                if let Some(slot) = ops_iter.next() {
-                    *slot = PredOp::new(v as u32, 0, 0, 0, 0);
-                }
+                ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
             }
         }
     }
-    debug_assert_eq!(ops_iter.len(), 0);
+    debug_assert_eq!(ops.len(), v_count);
 
     Ok(PredPlan { ops })
 }

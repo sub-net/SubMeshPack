@@ -74,12 +74,29 @@ static CRC32C_TABLE: [u32; 256] = {
 
 /// Compute CRC32C (Castagnoli) over `data`.
 pub fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(feature = "simd")]
+    if let Some(crc) = crate::simd::crc32c(data) {
+        return crc;
+    }
+    crc32c_scalar(data)
+}
+
+fn crc32c_scalar(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
     !crc
+}
+
+#[test]
+fn crc32c_simd_parity() {
+    let data: Vec<u8> = (0..4097).map(|i| (i * 193 + i / 117 + 17) as u8).collect();
+    for n in (0..=128).chain([255, 256, 511, 512, 1023, 1024, 1025, 2047, 4096]) {
+        let bytes = &data[1..=n];
+        assert_eq!(crc32c(bytes), crc32c_scalar(bytes));
+    }
 }
 
 /// Encoding profile and feature options for `SMP4`.
@@ -385,7 +402,7 @@ fn encode_prim(
     out.extend_from_slice(&idx_payload);
 
     #[cfg(feature = "parallel")]
-    if prim.attrs.len() > 1 && prim.vertex_count >= 4096 {
+    if prim.attrs.len() > 1 && prim.vertex_count >= 4096 && rayon::current_num_threads() > 1 {
         use rayon::prelude::*;
         let plan_ref = pred_plan.as_ref();
         let encoded_attrs: Vec<(u16, u8, Vec<u8>)> = prim
@@ -1100,11 +1117,11 @@ fn decode_prim(
 
         // Stage 2: Finish only remaining `PredPlan`-dependent attributes in parallel
         // (allowing inner palette gather parallelism when `<= 4` attributes share Stage 2).
-        let mut slots: Vec<Option<AttrStream>> = Vec::with_capacity(stage1.len());
+        let mut slots: Vec<Option<AttrStream>> = alloc::vec![None; stage1.len()];
         let mut pending = Vec::new();
-        for (idx, item) in stage1.into_iter().enumerate() {
+        for (slot, item) in slots.iter_mut().zip(stage1) {
             match item {
-                Stage1Attr::Done(attr) => slots.push(Some(attr)),
+                Stage1Attr::Done(attr) => *slot = Some(attr),
                 Stage1Attr::Pending {
                     name,
                     comp_type,
@@ -1112,47 +1129,37 @@ fn decode_prim(
                     normalized,
                     prep,
                 } => {
-                    slots.push(None);
-                    pending.push((idx, name, comp_type, ncomp, normalized, prep));
+                    pending.push((slot, name, comp_type, ncomp, normalized, prep));
                 }
             }
         }
 
         let plan_ref = pred_plan.as_ref();
         let allow_inner_par = pending.len() <= 4;
-        if pending.len() == 1 {
-            let (idx, name, comp_type, ncomp, normalized, prep) =
-                pending.into_iter().next().unwrap();
-            let raw = finish_attr_decode(prep, vertex_count, plan_ref, allow_inner_par)?;
-            slots[idx] = Some(AttrStream {
+        // Each job owns a disjoint output slot, so finishing needs no
+        // second collection and no index-based scatter afterwards.
+        let finish = |(slot, name, comp_type, ncomp, normalized, prep): (
+            &mut Option<AttrStream>,
+            _,
+            _,
+            _,
+            _,
+            _,
+        )| {
+            *slot = Some(AttrStream {
                 name,
                 comp_type,
                 ncomp,
                 normalized,
                 count: vertex_count,
-                bytes: raw,
+                bytes: finish_attr_decode(prep, vertex_count, plan_ref, allow_inner_par)?,
             });
-        } else if !pending.is_empty() {
-            let finished: Vec<(usize, AttrStream)> = pending
-                .into_par_iter()
-                .map(|(idx, name, comp_type, ncomp, normalized, prep)| {
-                    let raw = finish_attr_decode(prep, vertex_count, plan_ref, allow_inner_par)?;
-                    Ok((
-                        idx,
-                        AttrStream {
-                            name,
-                            comp_type,
-                            ncomp,
-                            normalized,
-                            count: vertex_count,
-                            bytes: raw,
-                        },
-                    ))
-                })
-                .collect::<Result<Vec<_>, &'static str>>()?;
-            for (idx, attr) in finished {
-                slots[idx] = Some(attr);
-            }
+            Ok::<_, &'static str>(())
+        };
+        if pending.len() <= 1 || rayon::current_num_threads() == 1 {
+            pending.into_iter().try_for_each(finish)?;
+        } else {
+            pending.into_par_iter().try_for_each(finish)?;
         }
 
         let attrs: Vec<AttrStream> = slots.into_iter().map(Option::unwrap).collect();
@@ -1314,11 +1321,11 @@ fn decode_quantized_prim(
         let stage1 = stage1_res?;
 
         // Stage 2: Remaining `PredPlan`-dependent attributes in parallel.
-        let mut slots: Vec<Option<QuantizedAttr>> = Vec::with_capacity(stage1.len());
+        let mut slots: Vec<Option<QuantizedAttr>> = alloc::vec![None; stage1.len()];
         let mut pending = Vec::new();
-        for (idx, item) in stage1.into_iter().enumerate() {
+        for (slot, item) in slots.iter_mut().zip(stage1) {
             match item {
-                Stage1QuantAttr::Done(attr) => slots.push(Some(attr)),
+                Stage1QuantAttr::Done(attr) => *slot = Some(attr),
                 Stage1QuantAttr::Pending {
                     name,
                     comp_type,
@@ -1326,46 +1333,36 @@ fn decode_quantized_prim(
                     normalized,
                     prep,
                 } => {
-                    slots.push(None);
-                    pending.push((idx, name, comp_type, ncomp, normalized, prep));
+                    pending.push((slot, name, comp_type, ncomp, normalized, prep));
                 }
             }
         }
 
         let plan_ref = pred_plan.as_ref();
-        if pending.len() == 1 {
-            let (idx, name, comp_type, ncomp, normalized, prep) =
-                pending.into_iter().next().unwrap();
-            let data = finish_attr_decode_quantized(prep, vertex_count, plan_ref)?;
-            slots[idx] = Some(QuantizedAttr {
+        // Each job owns a disjoint output slot, so finishing needs no
+        // second collection and no index-based scatter afterwards.
+        let finish = |(slot, name, comp_type, ncomp, normalized, prep): (
+            &mut Option<QuantizedAttr>,
+            _,
+            _,
+            _,
+            _,
+            _,
+        )| {
+            *slot = Some(QuantizedAttr {
                 name,
                 comp_type,
                 ncomp,
                 normalized,
                 count: vertex_count,
-                data,
+                data: finish_attr_decode_quantized(prep, vertex_count, plan_ref)?,
             });
-        } else if !pending.is_empty() {
-            let finished: Vec<(usize, QuantizedAttr)> = pending
-                .into_par_iter()
-                .map(|(idx, name, comp_type, ncomp, normalized, prep)| {
-                    let data = finish_attr_decode_quantized(prep, vertex_count, plan_ref)?;
-                    Ok((
-                        idx,
-                        QuantizedAttr {
-                            name,
-                            comp_type,
-                            ncomp,
-                            normalized,
-                            count: vertex_count,
-                            data,
-                        },
-                    ))
-                })
-                .collect::<Result<Vec<_>, &'static str>>()?;
-            for (idx, attr) in finished {
-                slots[idx] = Some(attr);
-            }
+            Ok::<_, &'static str>(())
+        };
+        if pending.len() <= 1 || rayon::current_num_threads() == 1 {
+            pending.into_iter().try_for_each(finish)?;
+        } else {
+            pending.into_par_iter().try_for_each(finish)?;
         }
 
         let attrs: Vec<QuantizedAttr> = slots.into_iter().map(Option::unwrap).collect();

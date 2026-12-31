@@ -8,6 +8,321 @@
 
 #![allow(clippy::too_many_arguments)]
 
+pub(crate) fn crc32c(data: &[u8]) -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(feature = "std")]
+        let supported = std::is_x86_feature_detected!("sse4.2");
+        #[cfg(not(feature = "std"))]
+        let supported = cfg!(target_feature = "sse4.2");
+        if supported {
+            // SAFETY: SSE4.2 is available. All loads use exact-size slices.
+            return Some(unsafe { crc32c_x86(data) });
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(feature = "std")]
+        let supported = std::arch::is_aarch64_feature_detected!("crc");
+        #[cfg(not(feature = "std"))]
+        let supported = cfg!(target_feature = "crc");
+        if supported {
+            // SAFETY: CRC is available. All loads use exact-size slices.
+            return Some(unsafe { crc32c_arm(data) });
+        }
+    }
+    let _ = data;
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_x86(data: &[u8]) -> u32 {
+    use core::arch::x86_64::*;
+    let (mut crc, data) = if data.len() >= 1024 && has_crc_fold() {
+        // SAFETY: VPCLMULQDQ and AVX-512F checked above, SSE4.2 by caller.
+        (
+            u64::from(unsafe { crc32c_blocks(data) }),
+            &data[data.len() & !1023..],
+        )
+    } else {
+        (u64::from(u32::MAX), data)
+    };
+    let mut chunks = data.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        crc = _mm_crc32_u64(crc, u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let mut crc = crc as u32;
+    let mut tail = chunks.remainder();
+    if let Some((word, rest)) = tail.split_first_chunk::<4>() {
+        crc = _mm_crc32_u32(crc, u32::from_le_bytes(*word));
+        tail = rest;
+    }
+    for &b in tail {
+        crc = _mm_crc32_u8(crc, b);
+    }
+    !crc
+}
+
+// Fold four independent CRC chains for long buffers. SMP4's 28-byte
+// header stays on the short SSE4.2 path.
+#[cfg(target_arch = "x86_64")]
+fn has_crc_fold() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("vpclmulqdq")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_blocks(data: &[u8]) -> u32 {
+    use core::arch::x86_64::_mm_crc32_u64;
+    // In reflected order, moving a bit left by i reverses i CRC steps.
+    // The final CRC instruction performs 64 steps after multiplication.
+    const fn factor(bytes: usize) -> u64 {
+        let mut x = 1u32;
+        let mut bits = (bytes - 8) * 8;
+        while bits > 0 {
+            x = (x >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(x & 1));
+            bits -= 1;
+        }
+        x as u64
+    }
+    const K: [u64; 8] = [factor(768), 0, factor(512), 0, factor(256), 0, 0, 0];
+    let mut crc = u64::from(u32::MAX);
+    for block in data.chunks_exact(1024) {
+        let (mut b, mut c, mut d) = (0, 0, 0);
+        for i in (0..256).step_by(8) {
+            let word = |j| u64::from_le_bytes(block[j..j + 8].try_into().unwrap());
+            crc = _mm_crc32_u64(crc, word(i));
+            b = _mm_crc32_u64(b, word(i + 256));
+            c = _mm_crc32_u64(c, word(i + 512));
+            d = _mm_crc32_u64(d, word(i + 768));
+        }
+        let mut lanes = [crc, 0, b, 0, c, 0, 0, 0];
+        // SAFETY: feature checks precede dispatch. Both arrays span exactly
+        // 64 bytes. Each 32x32 carry-less product fits in its low qword.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu64 zmm0, [{lanes}]",
+                "vpclmulqdq zmm0, zmm0, [{k}], 0",
+                "vmovdqu64 [{lanes}], zmm0",
+                lanes = in(reg) lanes.as_mut_ptr(), k = in(reg) K.as_ptr(),
+                out("zmm0") _, options(nostack, preserves_flags)
+            );
+        }
+        crc = _mm_crc32_u64(0, lanes[0] ^ lanes[2] ^ lanes[4]) ^ d;
+    }
+    crc as u32
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_arm(data: &[u8]) -> u32 {
+    use core::arch::aarch64::*;
+    let mut crc = u32::MAX;
+    let mut chunks = data.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        crc = __crc32cd(crc, u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    for &b in chunks.remainder() {
+        crc = __crc32cb(crc, b);
+    }
+    !crc
+}
+
+/// Transpose four independent byte planes and decode signed zigzag residuals.
+/// Chunking keeps the following causal predictor's scratch in L1.
+pub(crate) fn unzigzag4(src: [&[u8]; 4], out: &mut [[u8; 4]]) {
+    let n = out.len();
+    assert!(src.iter().all(|s| s.len() >= n));
+    // 16-tuple blocks expose four contiguous loads to the vectorizer.
+    // NEON can store the interleave directly with ST4.
+    #[cfg(target_arch = "x86_64")]
+    let wide = n >= 16 && has_byte_permute();
+    #[cfg(target_arch = "x86_64")]
+    if wide {
+        // SAFETY: all four planes cover n bytes and the destination has n
+        // four-byte tuples. Only complete groups of 16 are processed.
+        unsafe { unzigzag4_vbmi(src, out) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide = false;
+    if !wide {
+        for (k, dst) in out.chunks_exact_mut(16).enumerate() {
+            let i = k * 16;
+            let block = src.map(|p| &p[i..i + 16]);
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                use core::arch::aarch64::*;
+                // SAFETY: the four inputs each contain 16 bytes, and dst
+                // has room for 16 interleaved four-byte tuples.
+                unsafe {
+                    let [a, b, c, d] = block.map(|s| {
+                        let z = vld1q_u8(s.as_ptr());
+                        let sign = vsubq_u8(vdupq_n_u8(0), vandq_u8(z, vdupq_n_u8(1)));
+                        veorq_u8(vshrq_n_u8::<1>(z), sign)
+                    });
+                    vst4q_u8(dst.as_mut_ptr().cast(), uint8x16x4_t(a, b, c, d));
+                }
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use core::arch::wasm32::*;
+                // SAFETY: each load covers one input block. The stores
+                // partition dst into four disjoint 16-byte segments.
+                unsafe {
+                    let [a, b, c, d] = block.map(|s| {
+                        let z = v128_load(s.as_ptr().cast());
+                        v128_xor(u8x16_shr(z, 1), i8x16_neg(v128_and(z, u8x16_splat(1))))
+                    });
+                    let dst = dst.as_mut_ptr().cast::<v128>();
+                    let low = |a, b| {
+                        i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(
+                            a, b,
+                        )
+                    };
+                    let high = |a, b| {
+                        i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+                            a, b,
+                        )
+                    };
+                    for (j, (ab, cd)) in [(low(a, b), low(c, d)), (high(a, b), high(c, d))]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        v128_store(
+                            dst.add(2 * j),
+                            i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(ab, cd),
+                        );
+                        v128_store(
+                            dst.add(2 * j + 1),
+                            i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(ab, cd),
+                        );
+                    }
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            {
+                use core::arch::x86_64::*;
+                // SAFETY: x86-64 SSE2, with four complete unaligned
+                // 16-byte inputs and 64 writable bytes in dst.
+                unsafe {
+                    let [a, b, c, d] = block.map(|s| {
+                        let z = _mm_loadu_si128(s.as_ptr().cast());
+                        let sign =
+                            _mm_sub_epi8(_mm_setzero_si128(), _mm_and_si128(z, _mm_set1_epi8(1)));
+                        _mm_xor_si128(
+                            _mm_and_si128(_mm_srli_epi16::<1>(z), _mm_set1_epi8(127)),
+                            sign,
+                        )
+                    });
+                    let dst = dst.as_mut_ptr().cast::<__m128i>();
+                    for (j, (ab, cd)) in [
+                        (_mm_unpacklo_epi8(a, b), _mm_unpacklo_epi8(c, d)),
+                        (_mm_unpackhi_epi8(a, b), _mm_unpackhi_epi8(c, d)),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        _mm_storeu_si128(dst.add(2 * j), _mm_unpacklo_epi16(ab, cd));
+                        _mm_storeu_si128(dst.add(2 * j + 1), _mm_unpackhi_epi16(ab, cd));
+                    }
+                }
+            }
+            #[cfg(not(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
+            for (j, tuple) in dst.iter_mut().enumerate() {
+                *tuple = core::array::from_fn(|c| {
+                    let z = block[c][j];
+                    (z >> 1) ^ 0u8.wrapping_sub(z & 1)
+                });
+            }
+        }
+    }
+    let done = n & !15;
+    for i in done..n {
+        out[i] = core::array::from_fn(|c| {
+            let z = src[c][i];
+            (z >> 1) ^ 0u8.wrapping_sub(z & 1)
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_byte_permute() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512vbmi")
+            && std::is_x86_feature_detected!("gfni")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        ))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn unzigzag4_vbmi(src: [&[u8]; 4], out: &mut [[u8; 4]]) {
+    // GFNI row i = bit 0 XOR bit i+1, with just bit 0 for row 7.
+    // The affine instruction numbers rows from the high byte of each qword.
+    const MATRIX: u64 = 0x0305_0911_2141_8101;
+    const ORDER: [u8; 64] = {
+        let mut order = [0; 64];
+        let mut i = 0;
+        while i < 64 {
+            order[i] = ((i % 4) * 16 + i / 4) as u8;
+            i += 1;
+        }
+        order
+    };
+    let [a, b, c, d] = src;
+    for (k, dst) in out.chunks_exact_mut(16).enumerate() {
+        let i = k * 16;
+        // SAFETY: caller checked features and lengths. Each load is 16 bytes
+        // at i..i+16, the store covers exactly dst. Rust 1.87 predates the
+        // stable AVX-512 intrinsics. No aligned memory accesses are required.
+        unsafe {
+            core::arch::asm!(
+                "vmovdqu8 xmm0, [{a} + {i}]",
+                "vinserti32x4 zmm0, zmm0, [{b} + {i}], 1",
+                "vinserti32x4 zmm0, zmm0, [{c} + {i}], 2",
+                "vinserti32x4 zmm0, zmm0, [{d} + {i}], 3",
+                "vmovdqu8 zmm1, [{order}]",
+                "vpermb zmm0, zmm1, zmm0",
+                "vpbroadcastq zmm1, {matrix}",
+                "vgf2p8affineqb zmm0, zmm0, zmm1, 0",
+                "vmovdqu8 [{dst}], zmm0",
+                a = in(reg) a.as_ptr(), b = in(reg) b.as_ptr(),
+                c = in(reg) c.as_ptr(), d = in(reg) d.as_ptr(),
+                i = in(reg) i, order = in(reg) ORDER.as_ptr(),
+                matrix = in(reg) MATRIX, dst = in(reg) dst.as_mut_ptr(),
+                out("zmm0") _, out("zmm1") _, options(nostack, preserves_flags)
+            );
+        }
+    }
+}
+
 /// Control byte -> total data bytes for 4 StreamVByte `u32` integers (`4..=16`).
 static SVB_LEN_LUT: [u8; 256] = {
     let mut lut = [0u8; 256];
@@ -101,10 +416,10 @@ pub(crate) fn dequantize_interleave(
     decorr: bool,
     out: &mut [u8],
 ) {
-    debug_assert!((1..=4).contains(&ncomp));
-    debug_assert_eq!(out.len(), count * ncomp * 4);
+    assert!((1..=4).contains(&ncomp));
+    assert_eq!(Some(out.len()), count.checked_mul(ncomp * 4));
     for ch in chans.iter().take(ncomp) {
-        debug_assert!(ch.len() >= count);
+        assert!(ch.len() >= count);
     }
     if count == 0 || !(1..=4).contains(&ncomp) {
         return;
@@ -495,8 +810,8 @@ pub(crate) fn dequantize_aos<const N: usize>(
     out: &mut [u8],
 ) {
     let count = q.len();
-    debug_assert!((1..=4).contains(&N));
-    debug_assert_eq!(out.len(), count * N * 4);
+    assert!((1..=4).contains(&N));
+    assert_eq!(Some(out.len()), count.checked_mul(N * 4));
     if count == 0 || !(1..=4).contains(&N) {
         return;
     }
@@ -778,6 +1093,7 @@ unsafe fn dequantize_aos_avx2<const N: usize>(
     target_endian = "little",
     target_feature = "neon"
 ))]
+#[target_feature(enable = "neon")]
 unsafe fn dequantize_interleave_neon(
     chans: [&[u16]; 4],
     mins: &[f32; 4],
@@ -1140,8 +1456,8 @@ unsafe fn dequantize_interleave_wasm(
 /// little-endian unit `f32x3` bytes (`out.len() == qx.len() * 12`).
 pub(crate) fn oct_decode_unit(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]) {
     let count = qx.len();
-    debug_assert_eq!(qy.len(), count);
-    debug_assert_eq!(out.len(), count * 12);
+    assert_eq!(qy.len(), count);
+    assert_eq!(Some(out.len()), count.checked_mul(12));
     if count == 0 {
         return;
     }
@@ -1252,7 +1568,7 @@ unsafe fn oct_decode_unit_avx2(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8
 /// little-endian unit `f32x3` bytes (`out.len() == pairs.len() * 12`).
 pub(crate) fn oct_decode_unit_pairs(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u8]) {
     let count = pairs.len();
-    debug_assert_eq!(out.len(), count * 12);
+    assert_eq!(Some(out.len()), count.checked_mul(12));
     if count == 0 {
         return;
     }
@@ -1383,6 +1699,7 @@ unsafe fn oct_decode_unit_pairs_avx2(pairs: &[[i16; 2]], inv_m: f32, out: &mut [
     target_endian = "little",
     target_feature = "neon"
 ))]
+#[target_feature(enable = "neon")]
 unsafe fn oct_decode_unit_neon(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]) -> usize {
     use core::arch::aarch64::*;
 
@@ -1573,6 +1890,7 @@ unsafe fn stream_vbyte_decode_u32_ssse3(
     target_endian = "little",
     target_feature = "neon"
 ))]
+#[target_feature(enable = "neon")]
 unsafe fn stream_vbyte_decode_u32_neon(
     ctrl: &[u8],
     payload: &[u8],
@@ -1635,6 +1953,49 @@ unsafe fn stream_vbyte_decode_u32_wasm(
 // ---------------------------------------------------------------------------
 // 4. prefix_sum_u16_wrapping (AVX2 / NEON / WASM simd128)
 // ---------------------------------------------------------------------------
+
+/// Widen and unzigzag one byte plane directly into a wrapping prefix
+/// scan. No intermediate residual buffer is needed.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn prefix_bytes(src: &[u8], init: u16, dst: &mut [u16]) -> Option<u16> {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(feature = "std")]
+    let supported = std::is_x86_feature_detected!("sse4.1");
+    #[cfg(not(feature = "std"))]
+    let supported = cfg!(target_feature = "sse4.1");
+    if !supported || src.len() < 8 {
+        return None;
+    }
+    // SAFETY: SSE4.1 checked above, input and output lengths match.
+    Some(unsafe { prefix_bytes_sse41(src, init, dst) })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn prefix_bytes_sse41(src: &[u8], init: u16, dst: &mut [u16]) -> u16 {
+    use core::arch::x86_64::*;
+    let mut carry = _mm_set1_epi16(init as i16);
+    for (s, d) in src.chunks_exact(8).zip(dst.chunks_exact_mut(8)) {
+        // SAFETY: s contains exactly eight bytes and d eight u16 values.
+        unsafe {
+            let z = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.as_ptr().cast()));
+            let sign = _mm_srai_epi16::<15>(_mm_slli_epi16::<15>(z));
+            let mut v = _mm_xor_si128(sign, _mm_srli_epi16::<1>(z));
+            v = _mm_add_epi16(v, _mm_slli_si128::<2>(v));
+            v = _mm_add_epi16(v, _mm_slli_si128::<4>(v));
+            v = _mm_add_epi16(v, _mm_slli_si128::<8>(v));
+            _mm_storeu_si128(d.as_mut_ptr().cast(), _mm_add_epi16(v, carry));
+            carry = _mm_add_epi16(carry, _mm_shuffle_epi8(v, _mm_set1_epi16(0x0f0e)));
+        }
+    }
+    let mut acc = _mm_extract_epi16::<0>(carry) as u16;
+    let tail = src.len() & !7;
+    for (&z, d) in src[tail..].iter().zip(&mut dst[tail..]) {
+        acc = acc.wrapping_add(crate::int_codec::unzigzag_u32(u32::from(z)) as u16);
+        *d = acc;
+    }
+    acc
+}
 
 /// In-place wrapping inclusive prefix sum over `u16` values starting from `init`:
 /// `vals[0] = init.wrapping_add(vals[0])`, `vals[i] = vals[i - 1].wrapping_add(vals[i])`.
@@ -1733,6 +2094,7 @@ unsafe fn prefix_sum_u16_wrapping_avx2(vals: &mut [u16], init: u16) -> (usize, u
     target_endian = "little",
     target_feature = "neon"
 ))]
+#[target_feature(enable = "neon")]
 unsafe fn prefix_sum_u16_wrapping_neon(vals: &mut [u16], init: u16) -> (usize, u16) {
     use core::arch::aarch64::*;
 
@@ -1801,6 +2163,24 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn unzigzag4_simd_parity() {
+        let data: Vec<u8> = (0..=1024).map(|i| (i * 197 + i / 256) as u8).collect();
+        let src = [&data[1..], &data[257..], &data[513..], &data[769..]];
+        for len in [0, 1, 15, 16, 17, 127, 255, 256] {
+            let mut out = vec![[0u8; 4]; len];
+            unzigzag4(src, &mut out);
+            for (i, tuple) in out.iter().enumerate() {
+                for c in 0..4 {
+                    assert_eq!(
+                        tuple[c],
+                        crate::int_codec::unzigzag_u32(u32::from(src[c][i])) as u8
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn dequantize_interleave_simd_matches_scalar_all_lengths_and_modes() {

@@ -448,16 +448,10 @@ fn quantize_u16_scaled(v: f32, mn: f64, scale: f64, qmax_f: f64, qmax: u16) -> u
 
 #[inline]
 fn wrap_diff_bits(cur: u16, pred: u16, quant_bits: u8) -> u16 {
-    let modulus = 1i32 << quant_bits;
-    let mask = (modulus - 1) as u16;
-    let half = modulus >> 1;
-    let raw = cur.wrapping_sub(pred) & mask;
-    let d = if (raw as i32) >= half {
-        (raw as i32) - modulus
-    } else {
-        raw as i32
-    };
-    zigzag_i32(d) as u16
+    // Sign-extend the wrapped difference within a 16-bit SIMD lane.
+    let shift = 16 - quant_bits;
+    let d = ((cur.wrapping_sub(pred) << shift) as i16) >> shift;
+    ((d << 1) ^ (d >> 15)) as u16
 }
 
 fn quantize_soa(
@@ -558,7 +552,10 @@ fn encode_quant_channel(
 ) -> Vec<u8> {
     let qmax = quant_max(quant_bits) as i32;
     zz.clear();
-    if let Some(plan) = plan {
+    // A flat channel quantized to zero remains zero under every predictor.
+    if q.first() == Some(&0) && q[1..] == q[..q.len() - 1] {
+        zz.resize(q.len(), 0);
+    } else if let Some(plan) = plan {
         let mut last = 0u16;
         for op in &plan.ops {
             let pred = match op.kind() {
@@ -573,12 +570,9 @@ fn encode_quant_channel(
             zz.push(wrap_diff_bits(cur, pred, quant_bits));
             last = cur;
         }
-    } else {
-        let mut prev = 0u16;
-        for &cur in q {
-            zz.push(wrap_diff_bits(cur, prev, quant_bits));
-            prev = cur;
-        }
+    } else if let Some(&first) = q.first() {
+        zz.push(wrap_diff_bits(first, 0, quant_bits));
+        zz.extend(q.windows(2).map(|p| wrap_diff_bits(p[1], p[0], quant_bits)));
     }
     let mut out = Vec::new();
     encode_u16s_with_recoil(zz, &mut out, recoil);
@@ -815,6 +809,16 @@ fn fill_quant_delta_chunk(
             DecodedU16s::Lane1(l0) => {
                 // Every byte is <= 255 <= 4095 <= qmax (MIN_QUANT_BITS == 12), so range check is redundant.
                 let s0 = &l0.as_slice()[offset..offset + len];
+                #[cfg(target_arch = "x86_64")]
+                if let Some(end) = crate::simd::prefix_bytes(s0, *prev, dst) {
+                    if !full_u16 {
+                        for value in dst {
+                            *value &= mask;
+                        }
+                    }
+                    *prev = end & mask;
+                    return;
+                }
                 for (out, &b0) in dst.iter_mut().zip(s0.iter()) {
                     *out = unzigzag_u16_lossy(u16::from(b0));
                 }
@@ -933,6 +937,7 @@ fn cold_err<T>(msg: &'static str) -> Result<T, &'static str> {
 #[inline(always)]
 fn unwrap_quant_plan_aos<
     const N: usize,
+    const STRIDE: usize,
     const FULL_U16: bool,
     const CHECK_RANGE: bool,
     I: Iterator<Item = [u16; N]>,
@@ -941,13 +946,13 @@ fn unwrap_quant_plan_aos<
     count: usize,
     quant_bits: u8,
     plan: &PredPlan,
-) -> Result<Vec<[u16; N]>, &'static str> {
+) -> Result<Vec<[u16; STRIDE]>, &'static str> {
     let qmax_u32 = quant_max(quant_bits);
     let qmax_i32 = qmax_u32 as i32;
     let mask = qmax_u32 as u16;
     let mut z_or = 0u16;
-    let mut q = vec![[0u16; N]; count];
-    let mut last = [0u16; N];
+    let mut q = vec![[0u16; STRIDE]; count];
+    let mut last = [0u16; STRIDE];
 
     for (op, zs) in plan.ops.iter().zip(iter) {
         let dst = op.dst() as usize;
@@ -955,7 +960,7 @@ fn unwrap_quant_plan_aos<
         if max_idx >= q.len() {
             return cold_err("pred plan range");
         }
-        let mut cur = [0u16; N];
+        let mut cur = [0u16; STRIDE];
         match op.kind() {
             3 => {
                 let qa = q[op.a as usize];
@@ -1033,14 +1038,14 @@ fn unwrap_quant_plan_aos<
     Ok(q)
 }
 
-fn unwrap_quant_plan_1<const FULL_U16: bool>(
+fn unwrap_quant_plan_1<const FULL_U16: bool, const STRIDE: usize>(
     r0: &DecodedU16s<'_>,
     count: usize,
     quant_bits: u8,
     plan: &PredPlan,
-) -> Result<Vec<[u16; 1]>, &'static str> {
+) -> Result<Vec<[u16; STRIDE]>, &'static str> {
     match r0 {
-        DecodedU16s::Lane1(l0) => unwrap_quant_plan_aos::<1, FULL_U16, false, _>(
+        DecodedU16s::Lane1(l0) => unwrap_quant_plan_aos::<1, STRIDE, FULL_U16, false, _>(
             l0.as_slice().iter().map(|&b| [u16::from(b)]),
             count,
             quant_bits,
@@ -1053,19 +1058,36 @@ fn unwrap_quant_plan_1<const FULL_U16: bool>(
                 .zip(l1.as_slice().iter())
                 .map(|(&b0, &b1)| [u16::from(b0) | (u16::from(b1) << 8)]);
             if FULL_U16 {
-                unwrap_quant_plan_aos::<1, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<1, STRIDE, FULL_U16, false, _>(
+                    iter, count, quant_bits, plan,
+                )
             } else {
-                unwrap_quant_plan_aos::<1, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<1, STRIDE, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
         DecodedU16s::Vec(v) => {
             let iter = v.iter().map(|&z| [z]);
             if FULL_U16 {
-                unwrap_quant_plan_aos::<1, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<1, STRIDE, FULL_U16, false, _>(
+                    iter, count, quant_bits, plan,
+                )
             } else {
-                unwrap_quant_plan_aos::<1, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<1, STRIDE, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
+    }
+}
+
+// Decorrelated colors, planar coordinates and constant weights can
+// have all-zero trailing residuals. Every predictor maps zero to zero,
+// so these channels need no dependent loads and can stay zero in the
+// output tuple. Check the actual data, including any raw high plane.
+fn zero_residuals(raw: &DecodedU16s<'_>) -> bool {
+    let zero_bytes = |v: &[u8]| v.first() == Some(&0) && v[1..] == v[..v.len() - 1];
+    match raw {
+        DecodedU16s::Lane1(lo) => zero_bytes(lo.as_slice()),
+        DecodedU16s::Lane2(lo, hi) => zero_bytes(lo.as_slice()) && zero_bytes(hi.as_slice()),
+        DecodedU16s::Vec(v) => v.first() == Some(&0) && v[1..] == v[..v.len() - 1],
     }
 }
 
@@ -1076,6 +1098,9 @@ fn unwrap_quant_plan_2<const FULL_U16: bool>(
     quant_bits: u8,
     plan: &PredPlan,
 ) -> Result<Vec<[u16; 2]>, &'static str> {
+    if zero_residuals(r1) {
+        return unwrap_quant_plan_1::<FULL_U16, 2>(r0, count, quant_bits, plan);
+    }
     match (r0, r1) {
         (DecodedU16s::Lane1(a0), DecodedU16s::Lane1(b0)) => {
             let iter = a0
@@ -1083,7 +1108,7 @@ fn unwrap_quant_plan_2<const FULL_U16: bool>(
                 .iter()
                 .zip(b0.as_slice().iter())
                 .map(|(&x, &y)| [u16::from(x), u16::from(y)]);
-            unwrap_quant_plan_aos::<2, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            unwrap_quant_plan_aos::<2, 2, FULL_U16, false, _>(iter, count, quant_bits, plan)
         }
         (DecodedU16s::Lane2(a0, a1), DecodedU16s::Lane2(b0, b1)) => {
             let iter = a0
@@ -1098,17 +1123,17 @@ fn unwrap_quant_plan_2<const FULL_U16: bool>(
                     ]
                 });
             if FULL_U16 {
-                unwrap_quant_plan_aos::<2, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<2, 2, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_plan_aos::<2, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<2, 2, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
         _ => {
             let iter = raw_u16_iter(r0).zip(raw_u16_iter(r1)).map(|(x, y)| [x, y]);
             if FULL_U16 {
-                unwrap_quant_plan_aos::<2, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<2, 2, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_plan_aos::<2, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<2, 2, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
     }
@@ -1122,6 +1147,9 @@ fn unwrap_quant_plan_3<const FULL_U16: bool>(
     quant_bits: u8,
     plan: &PredPlan,
 ) -> Result<Vec<[u16; 3]>, &'static str> {
+    if zero_residuals(r1) && zero_residuals(r2) {
+        return unwrap_quant_plan_1::<FULL_U16, 3>(r0, count, quant_bits, plan);
+    }
     match (r0, r1, r2) {
         (DecodedU16s::Lane1(a0), DecodedU16s::Lane1(b0), DecodedU16s::Lane1(c0)) => {
             let iter = a0
@@ -1130,7 +1158,7 @@ fn unwrap_quant_plan_3<const FULL_U16: bool>(
                 .zip(b0.as_slice().iter())
                 .zip(c0.as_slice().iter())
                 .map(|((&x, &y), &z)| [u16::from(x), u16::from(y), u16::from(z)]);
-            unwrap_quant_plan_aos::<3, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            unwrap_quant_plan_aos::<3, 3, FULL_U16, false, _>(iter, count, quant_bits, plan)
         }
         (DecodedU16s::Lane2(a0, a1), DecodedU16s::Lane2(b0, b1), DecodedU16s::Lane2(c0, c1)) => {
             let iter = a0
@@ -1147,9 +1175,9 @@ fn unwrap_quant_plan_3<const FULL_U16: bool>(
                     ]
                 });
             if FULL_U16 {
-                unwrap_quant_plan_aos::<3, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<3, 3, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_plan_aos::<3, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<3, 3, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
         _ => {
@@ -1158,9 +1186,9 @@ fn unwrap_quant_plan_3<const FULL_U16: bool>(
                 .zip(raw_u16_iter(r2))
                 .map(|((x, y), z)| [x, y, z]);
             if FULL_U16 {
-                unwrap_quant_plan_aos::<3, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<3, 3, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_plan_aos::<3, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<3, 3, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
     }
@@ -1175,6 +1203,9 @@ fn unwrap_quant_plan_4<const FULL_U16: bool>(
     quant_bits: u8,
     plan: &PredPlan,
 ) -> Result<Vec<[u16; 4]>, &'static str> {
+    if zero_residuals(r1) && zero_residuals(r2) && zero_residuals(r3) {
+        return unwrap_quant_plan_1::<FULL_U16, 4>(r0, count, quant_bits, plan);
+    }
     match (r0, r1, r2, r3) {
         (
             DecodedU16s::Lane1(a0),
@@ -1191,7 +1222,7 @@ fn unwrap_quant_plan_4<const FULL_U16: bool>(
                 .map(|(((&x, &y), &z), &w)| {
                     [u16::from(x), u16::from(y), u16::from(z), u16::from(w)]
                 });
-            unwrap_quant_plan_aos::<4, FULL_U16, false, _>(iter, count, quant_bits, plan)
+            unwrap_quant_plan_aos::<4, 4, FULL_U16, false, _>(iter, count, quant_bits, plan)
         }
         _ => {
             let iter = raw_u16_iter(r0)
@@ -1200,9 +1231,9 @@ fn unwrap_quant_plan_4<const FULL_U16: bool>(
                 .zip(raw_u16_iter(r3))
                 .map(|(((x, y), z), w)| [x, y, z, w]);
             if FULL_U16 {
-                unwrap_quant_plan_aos::<4, FULL_U16, false, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<4, 4, FULL_U16, false, _>(iter, count, quant_bits, plan)
             } else {
-                unwrap_quant_plan_aos::<4, FULL_U16, true, _>(iter, count, quant_bits, plan)
+                unwrap_quant_plan_aos::<4, 4, FULL_U16, true, _>(iter, count, quant_bits, plan)
             }
         }
     }
@@ -1471,9 +1502,9 @@ fn finish_quant_plan(
         _ => {
             let r0 = raws[0].as_ref().unwrap();
             let q = if full_u16 {
-                unwrap_quant_plan_1::<true>(r0, count, quant_bits, plan)?
+                unwrap_quant_plan_1::<true, 1>(r0, count, quant_bits, plan)?
             } else {
-                unwrap_quant_plan_1::<false>(r0, count, quant_bits, plan)?
+                unwrap_quant_plan_1::<false, 1>(r0, count, quant_bits, plan)?
             };
             Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false))
         }
@@ -1583,9 +1614,9 @@ fn finish_quant_plan_quantized(
         _ => {
             let r0 = raws[0].as_ref().unwrap();
             let q = if full_u16 {
-                unwrap_quant_plan_1::<true>(r0, count, quant_bits, plan)?
+                unwrap_quant_plan_1::<true, 1>(r0, count, quant_bits, plan)?
             } else {
-                unwrap_quant_plan_1::<false>(r0, count, quant_bits, plan)?
+                unwrap_quant_plan_1::<false, 1>(r0, count, quant_bits, plan)?
             };
             aos_to_soa(&q)
         }
@@ -2603,8 +2634,17 @@ fn encode_oct_normal(
     let inv_m = 1.0f32 / m_f32;
     let mut qx = Vec::with_capacity(count);
     let mut qy = Vec::with_capacity(count);
+    // Flat-shaded faces often repeat normals across split vertices. Match
+    // bits (including signed zero) before reusing the precise four-way search.
+    let mut last = [f32::NAN.to_bits(); 3];
+    let mut pair = (0, 0);
     for n in vals[..count * 3].chunks_exact(3) {
-        let (x, y) = quantize_oct_precise(n[0], n[1], n[2], m, m_f32, inv_m);
+        let key = [n[0].to_bits(), n[1].to_bits(), n[2].to_bits()];
+        if key != last {
+            pair = quantize_oct_precise(n[0], n[1], n[2], m, m_f32, inv_m);
+            last = key;
+        }
+        let (x, y) = pair;
         qx.push(x);
         qy.push(y);
     }
@@ -3241,27 +3281,57 @@ fn finish_int_delta_u8(
                 let mut out = vec![0u8; count * 4];
                 let (s0, s1, s2, s3) = (a0.as_slice(), b0.as_slice(), c0.as_slice(), d0.as_slice());
                 if let Some(plan) = pred_plan {
-                    let mut last = [0u8; 4];
-                    for (op, (((&z0, &z1), &z2), &z3)) in plan
-                        .ops
-                        .iter()
-                        .zip(s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter()))
+                    #[cfg(feature = "simd")]
                     {
-                        let pred = if op.has_neighbor() {
-                            let a = (op.a as usize) * 4;
-                            [out[a], out[a + 1], out[a + 2], out[a + 3]]
-                        } else {
-                            last
-                        };
-                        let cur = [
-                            pred[0].wrapping_add((unzigzag_u32(u32::from(z0)) as i8) as u8),
-                            pred[1].wrapping_add((unzigzag_u32(u32::from(z1)) as i8) as u8),
-                            pred[2].wrapping_add((unzigzag_u32(u32::from(z2)) as i8) as u8),
-                            pred[3].wrapping_add((unzigzag_u32(u32::from(z3)) as i8) as u8),
-                        ];
-                        let d = (op.dst() as usize) * 4;
-                        out[d..d + 4].copy_from_slice(&cur);
-                        last = cur;
+                        // Byte planes are intrinsically in range. Decode complete tuples
+                        // before following the dependent vertex references.
+                        let planes = [s0, s1, s2, s3];
+
+                        let mut last = [0u8; 4];
+                        let mut deltas = [[0u8; 4]; 256];
+                        for (block, ops) in plan.ops.chunks(256).enumerate() {
+                            let chunk = &mut deltas[..ops.len()];
+                            crate::simd::unzigzag4(planes.map(|p| &p[block * 256..]), chunk);
+                            for (op, delta) in ops.iter().zip(chunk) {
+                                let a = op.a as usize;
+                                let dst = op.dst() as usize;
+                                if a.max(dst) >= count {
+                                    return cold_err("pred plan range");
+                                }
+                                if op.has_neighbor() {
+                                    last.copy_from_slice(&out[a * 4..a * 4 + 4]);
+                                }
+                                for c in 0..4 {
+                                    last[c] = last[c].wrapping_add(delta[c]);
+                                }
+                                out[dst * 4..dst * 4 + 4].copy_from_slice(&last);
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "simd"))]
+                    {
+                        let mut last = [0u8; 4];
+                        for (op, (((&z0, &z1), &z2), &z3)) in plan
+                            .ops
+                            .iter()
+                            .zip(s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter()))
+                        {
+                            let pred = if op.has_neighbor() {
+                                let a = (op.a as usize) * 4;
+                                [out[a], out[a + 1], out[a + 2], out[a + 3]]
+                            } else {
+                                last
+                            };
+                            let cur = [
+                                pred[0].wrapping_add((unzigzag_u32(u32::from(z0)) as i8) as u8),
+                                pred[1].wrapping_add((unzigzag_u32(u32::from(z1)) as i8) as u8),
+                                pred[2].wrapping_add((unzigzag_u32(u32::from(z2)) as i8) as u8),
+                                pred[3].wrapping_add((unzigzag_u32(u32::from(z3)) as i8) as u8),
+                            ];
+                            let d = (op.dst() as usize) * 4;
+                            out[d..d + 4].copy_from_slice(&cur);
+                            last = cur;
+                        }
                     }
                 } else {
                     let mut prev = [0u8; 4];

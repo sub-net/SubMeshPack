@@ -140,7 +140,15 @@ pub(crate) enum DecodedU16s<'a> {
 // BP128 (128-element blocks with per-block bit-width)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn encode_bp128_u16(vals: &[u16]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_best_u16(vals, &[], &mut out);
+    out
+}
+
+// Compare exact block costs before packing. Only materialize the winner.
+fn encode_best_u16(vals: &[u16], other: &[u8], out: &mut Vec<u8>) {
     let nblocks = vals.len().div_ceil(128);
     let mut widths = Vec::with_capacity(nblocks);
     let mut total_data = 0usize;
@@ -154,7 +162,12 @@ fn encode_bp128_u16(vals: &[u16]) -> Vec<u8> {
         total_data += (blk.len() * usize::from(b)).div_ceil(8);
     }
 
-    let mut out = Vec::with_capacity(1 + nblocks + total_data);
+    let size = 1 + nblocks + total_data;
+    if !other.is_empty() && !prefer_bp128(size, other.len()) {
+        out.extend_from_slice(other);
+        return;
+    }
+    out.reserve(size);
     out.push(INT_BP128);
     out.extend_from_slice(&widths);
 
@@ -190,7 +203,6 @@ fn encode_bp128_u16(vals: &[u16]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 fn decode_bp128_u16(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u16>, &'static str> {
@@ -415,7 +427,15 @@ fn decode_bp128_u16(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u16>
     Ok(out)
 }
 
+#[cfg(test)]
 fn encode_bp128_u32(vals: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_best_u32(vals, &[], &mut out);
+    out
+}
+
+// Compare exact block costs before packing. Only materialize the winner.
+fn encode_best_u32(vals: &[u32], other: &[u8], out: &mut Vec<u8>) {
     let nblocks = vals.len().div_ceil(128);
     let mut widths = Vec::with_capacity(nblocks);
     let mut total_data = 0usize;
@@ -429,7 +449,12 @@ fn encode_bp128_u32(vals: &[u32]) -> Vec<u8> {
         total_data += (blk.len() * usize::from(b)).div_ceil(8);
     }
 
-    let mut out = Vec::with_capacity(1 + nblocks + total_data);
+    let size = 1 + nblocks + total_data;
+    if !other.is_empty() && !prefer_bp128(size, other.len()) {
+        out.extend_from_slice(other);
+        return;
+    }
+    out.reserve(size);
     out.push(INT_BP128);
     out.extend_from_slice(&widths);
 
@@ -470,7 +495,6 @@ fn encode_bp128_u32(vals: &[u32]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 fn decode_bp128_u32(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u32>, &'static str> {
@@ -1172,22 +1196,12 @@ pub fn encode_u16s_with_recoil(vals: &[u16], out: &mut Vec<u8>, recoil: RecoilCo
     if vals.is_empty() {
         return;
     }
-    let bp = encode_bp128_u16(vals);
-    if vals.len() < 64 {
-        let svb = encode_svb_u16(vals);
-        if prefer_bp128(bp.len(), svb.len()) {
-            out.extend_from_slice(&bp);
-        } else {
-            out.extend_from_slice(&svb);
-        }
+    let other = if vals.len() < 64 {
+        encode_svb_u16(vals)
     } else {
-        let lr = encode_lane_rans4_u16(vals, recoil);
-        if prefer_bp128(bp.len(), lr.len()) {
-            out.extend_from_slice(&bp);
-        } else {
-            out.extend_from_slice(&lr);
-        }
-    }
+        encode_lane_rans4_u16(vals, recoil)
+    };
+    encode_best_u16(vals, &other, out);
 }
 
 /// Encode a `u16` stream into `out` (0 bytes emitted when `vals` is empty).
@@ -1271,23 +1285,14 @@ pub fn encode_u32s_with_recoil(vals: &[u32], out: &mut Vec<u8>, recoil: RecoilCo
     if vals.is_empty() {
         return;
     }
-    let bp = encode_bp128_u32(vals);
-    let svb = encode_svb_u32(vals);
-    if vals.len() < 64 {
-        if prefer_bp128(bp.len(), svb.len()) {
-            out.extend_from_slice(&bp);
-        } else {
-            out.extend_from_slice(&svb);
-        }
-    } else {
+    let mut other = encode_svb_u32(vals);
+    if vals.len() >= 64 {
         let lr = encode_lane_rans4_u32(vals, recoil);
-        let best_other = if svb.len() <= lr.len() { &svb } else { &lr };
-        if prefer_bp128(bp.len(), best_other.len()) {
-            out.extend_from_slice(&bp);
-        } else {
-            out.extend_from_slice(best_other);
+        if lr.len() < other.len() {
+            other = lr;
         }
     }
+    encode_best_u32(vals, &other, out);
 }
 
 /// Encode a `u32` stream into `out` (0 bytes emitted when `vals` is empty).
