@@ -75,7 +75,7 @@ The `decode` function parses only the Mesh Section and skips JSON, images, skins
 
 - **Tier 1 (zero wire break):** CPU calls `decode_quantized` to emit compact quantized planes (`Quant16Soa`, `OctNormal`, `PaletteF32`, `RawBytes`). `MeshUnpackPipeline` and `MeshUnpackRing` upload those planes and run `vertex_unpack.wgsl` (`@workgroup_size(256)`). The shader writes directly into a caller-defined `VERTEX | STORAGE` buffer.
 
-- **Tier 2 (self-contained GPU meshlets):** `build_gpu_meshlets` quantizes vertices onto one shared global grid before partitioning into `<= 64`-vertex, `<= 126`-triangle meshlets. Each 64-byte `GpuMeshletDesc` stores a bounding sphere, a backface normal cone, and bit-packed payload offsets. The `GpuMeshletPipeline` uploads only compressed descriptors and payloads, then dispatches `meshlet_unpack.wgsl` (`@workgroup_size(64)`). Thread 0 runs 6-plane frustum and normal-cone culling and updates `DrawIndexedIndirectArgs` with `atomicAdd`. Visible meshlets unpack crack-free positions, optional 10-bit octahedral normals, and compacted `u32` indices.
+- **Tier 2 (self-contained GPU meshlets):** `build_gpu_meshlets` quantizes vertices onto one shared global grid before partitioning into `<= 64`-vertex, `<= 126`-triangle meshlets. Bounded candidate lists keep high-valence fan partitioning `O(N)`. Each 64-byte `GpuMeshletDesc` stores a bounding sphere, a backface normal cone, and bit-packed payload offsets. The `GpuMeshletPipeline` uploads only compressed descriptors and payloads, then dispatches `meshlet_unpack.wgsl` (`@workgroup_size(64)`). Thread 0 runs 6-plane frustum and exact sphere+cone backface culling, then updates `DrawIndexedIndirectArgs` with `atomicAdd`. Visible meshlets unpack crack-free positions, optional 10-bit octahedral normals, and compacted `u32` indices.
 
 - **Portability:** `wgsl_validation` validates both WGSL modules with `naga::valid::ValidationFlags::all()` and `naga::valid::Capabilities::empty()`.
 
@@ -150,14 +150,14 @@ Release tags build three Debian packages with `packaging/build-debs.sh`:
 
 ## Benchmarks (CI `--release` vs in-memory `zstd -19`)
 
-Forgejo CI builds `sub-meshpack-cli` in `--release` mode (`lto = "thin"`, `simd` + `parallel`) and measures two generated glTF 2.0 benchmarks against true in-memory `zstd -19` (`python3-zstandard-in-memory`, zero process spawn overhead). Runner hosts differ in single-core speed (`exiles-runner03` is ~1.28x slower per core than `exiles-runner02`), so both standalone unloaded runs appear below:
+Forgejo CI builds `sub-meshpack-cli` in `--release` mode (`lto = "thin"`, `simd` + `parallel`). It measures two generated glTF 2.0 benchmarks against true in-memory `zstd -19` (`python3-zstandard-in-memory`, zero process spawn overhead). Results below come from `v0.3.1` CI run `#37` (`09db132a`, `exiles-runner01`):
 
-| Asset | Raw GLB | SMP4 mesh / total | `zstd -19` mesh | Run (runner) | `decode_mesh` | `zstd -19` mesh decode | `unpack_glb` | `zstd -19` GLB decode |
-|---|---:|---:|---:|---|---:|---:|---:|---:|
-| `organic_skinned.glb` | 2.62 MB | 214.6 KB / 218.3 KB (12.01x) | 533.8 KB (2.49x larger) | `#24` (`runner02`) | **4.62 ms** (1.24x faster) | 5.71 ms | **5.13 ms** (1.38x faster) | 7.07 ms |
-| `organic_skinned.glb` | 2.62 MB | 214.6 KB / 218.3 KB (12.01x) | 533.8 KB (2.49x larger) | `#30` (`runner03`) | 9.37 ms (0.80x) | 7.52 ms | 10.72 ms (0.72x) | 7.69 ms |
-| `voxel_palette.glb` | 7.36 MB | 247.1 KB / 247.6 KB (29.73x) | 368.0 KB (1.49x larger) | `#24` (`runner02`) | **6.62 ms** (1.39x faster) | 9.22 ms | **9.03 ms** (1.07x faster) | 9.68 ms |
-| `voxel_palette.glb` | 7.36 MB | 247.1 KB / 247.6 KB (29.73x) | 368.0 KB (1.49x larger) | `#30` (`runner03`) | **8.19 ms** (1.26x faster) | 10.32 ms | 14.24 ms (0.61x) | 8.62 ms |
+| Asset | Raw GLB | SMP4 mesh / total | `zstd -19` mesh / GLB | `decode_mesh` (SIMD / scalar) | `zstd -19` mesh decode | `unpack_glb` (SIMD / scalar) | `zstd -19` GLB decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `organic_skinned.glb` | 2,621,448 B | 214,606 B / 218,267 B (12.01×) | 533,776 B / 539,542 B (2.49× larger mesh) | **4.50 ms** (1.31× faster) / 4.78 ms | 5.87 ms | **5.32 ms** (1.11× faster) / 5.28 ms | 5.92 ms |
+| `voxel_palette.glb` | 7,360,936 B | 247,068 B / 247,547 B (29.74×) | 368,022 B / 348,563 B (1.49× larger mesh) | **6.87 ms** (1.54× vs scalar) / 10.62 ms | 6.78 ms | **10.36 ms** (1.95× faster) / 13.92 ms | 20.24 ms |
+
+On slower `exiles-runner03` (run `#39`), SIMD also beat scalar `decode_mesh` on both assets. It ran `8.92` vs `9.27 ms` on `organic_skinned.glb` and `11.20` vs `16.27 ms` on `voxel_palette.glb`.
 
 Additional synthetic baselines (`linux-amd64`, `RAYON_NUM_THREADS=4`, Node v22 `wasm-opt -O3`):
 
@@ -170,4 +170,4 @@ Native single-thread 4 MiB Recoil rANS throughput reaches `906` / `932 MiB/s` (`
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MITNC-1.1 (`LicenseRef-MITNC-1.1`). See [LICENSE](LICENSE).
