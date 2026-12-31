@@ -514,10 +514,10 @@ fn try_vec_zeroed<T: Copy>(len: usize, zero: T) -> Result<Vec<T>, &'static str> 
     Ok(v)
 }
 
-fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, &'static str> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(cap).map_err(|_| "oom")?;
-    Ok(v)
+#[cold]
+#[inline(never)]
+fn cold_err<T>(msg: &'static str) -> Result<T, &'static str> {
+    Err(msg)
 }
 
 fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
@@ -532,6 +532,9 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
     // Caller guarantees `aux_packed.len() == aux_count.div_ceil(2)`, so clamping
     // lets LLVM elide bounds checks on `aux_packed[idx >> 1]` while preserving `aux_count`.
     let aux_count = aux_count.min(aux_packed.len().saturating_mul(2));
+    // Fast-path ceiling for `cmd == 192` (3 fresh sequential vertices `next_v..=next_v+2`)
+    // that guarantees `c <= max_val` and `c + 1 <= u32::MAX` without wrapping.
+    let fresh_tri_limit = max_val.min(u32::MAX - 1).checked_sub(2);
     let mut edge_fifo = [(0u32, 0u32); 16];
     let mut ehead = 0usize;
     let mut vert_fifo = [0u32; 16];
@@ -556,27 +559,27 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
             let e = usize::from(e_u8);
             // `e < 16`, so `e >= ehead` is exact for `e >= ehead.min(16)`.
             if e >= ehead {
-                return Err("idx edge fifo");
+                return cold_err("idx edge fifo");
             }
             let (v1, v0) = edge_fifo[ehead.wrapping_sub(1).wrapping_sub(e) & 15];
             let v2 = match v2_kind {
                 0 => next_v,
                 1 => {
                     if aux_idx >= aux_count {
-                        return Err("idx aux eof");
+                        return cold_err("idx aux eof");
                     }
                     let b = aux_packed[aux_idx >> 1];
                     let s = usize::from((b >> ((aux_idx & 1) << 2)) & 0x0F);
                     aux_idx += 1;
                     // `s < 16`, so `s >= vhead` is exact for `s >= vhead.min(16)`.
                     if s >= vhead {
-                        return Err("idx vert fifo");
+                        return cold_err("idx vert fifo");
                     }
                     vert_fifo[vhead.wrapping_sub(1).wrapping_sub(s) & 15]
                 }
                 _ => {
                     if miss_idx >= miss_count {
-                        return Err("idx miss eof");
+                        return cold_err("idx miss eof");
                     }
                     let zz = miss_u32s[miss_idx];
                     miss_idx += 1;
@@ -586,7 +589,7 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
             };
             // `v0` and `v1` were already range-checked when pushed to `edge_fifo`.
             if v2 > max_val {
-                return Err("idx range");
+                return cold_err("idx range");
             }
             next_v = next_v.max(v2.wrapping_add(1));
             last_v = v2;
@@ -600,6 +603,21 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
                 1 => (v2, v0, v1),
                 _ => (v1, v2, v0),
             }
+        } else if cmd == 192 && matches!(fresh_tri_limit, Some(lim) if next_v <= lim) {
+            let a = next_v;
+            let b = a + 1;
+            let c = a + 2;
+            next_v = c + 1;
+            last_v = c;
+            vert_fifo[vhead & 15] = a;
+            vert_fifo[(vhead + 1) & 15] = b;
+            vert_fifo[(vhead + 2) & 15] = c;
+            vhead += 3;
+            edge_fifo[ehead & 15] = (a, b);
+            edge_fifo[(ehead + 1) & 15] = (b, c);
+            edge_fifo[(ehead + 2) & 15] = (c, a);
+            ehead += 3;
+            (a, b, c)
         } else {
             let bits = cmd - 192;
             let ks = [bits >> 4, (bits >> 2) & 3, bits & 3];
@@ -609,19 +627,19 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
                     0 => next_v,
                     1 => {
                         if aux_idx >= aux_count {
-                            return Err("idx aux eof");
+                            return cold_err("idx aux eof");
                         }
                         let b = aux_packed[aux_idx >> 1];
                         let s = usize::from((b >> ((aux_idx & 1) << 2)) & 0x0F);
                         aux_idx += 1;
                         if s >= vhead {
-                            return Err("idx vert fifo");
+                            return cold_err("idx vert fifo");
                         }
                         vert_fifo[vhead.wrapping_sub(1).wrapping_sub(s) & 15]
                     }
                     _ => {
                         if miss_idx >= miss_count {
-                            return Err("idx miss eof");
+                            return cold_err("idx miss eof");
                         }
                         let zz = miss_u32s[miss_idx];
                         miss_idx += 1;
@@ -637,7 +655,7 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
             }
             let [a, b, c] = tri;
             if a.max(b).max(c) > max_val {
-                return Err("idx range");
+                return cold_err("idx range");
             }
             edge_fifo[ehead & 15] = (a, b);
             edge_fifo[(ehead + 1) & 15] = (b, c);
@@ -657,7 +675,7 @@ fn decode_fifo_hwm_loop<F: RawIndexFmt, const NEED_U32: bool>(
     }
 
     if aux_idx != aux_count || miss_idx != miss_count {
-        return Err("idx unused");
+        return cold_err("idx unused");
     }
 
     Ok((raw, indices))
@@ -2223,12 +2241,22 @@ pub(crate) fn finish_indices_with_plan(
         plan_mode
     };
 
-    let need_u32 = effective_mode != IndexPlanMode::None;
-    let (raw, idx_u32s) = replay_prepared(prep, max_val, need_u32)?;
+    let comp_type = prep.comp_type;
+    let (raw, _) = replay_prepared(prep, max_val, false)?;
     let plan = match effective_mode {
         IndexPlanMode::None => None,
-        IndexPlanMode::Neighbor => Some(try_build_pred_plan_neighbor_inner(&idx_u32s, v_count)?),
-        IndexPlanMode::Full => Some(try_build_pred_plan_inner(&idx_u32s, v_count)?),
+        IndexPlanMode::Neighbor => Some(match comp_type {
+            COMP_U8 => try_build_pred_plan_neighbor_src(RawU8Tris(&raw), v_count)?,
+            COMP_U16 => try_build_pred_plan_neighbor_src(RawU16Tris(&raw), v_count)?,
+            COMP_U32 => try_build_pred_plan_neighbor_src(RawU32Tris(&raw), v_count)?,
+            _ => return cold_err("idx comp_type"),
+        }),
+        IndexPlanMode::Full => Some(match comp_type {
+            COMP_U8 => try_build_pred_plan_src(RawU8Tris(&raw), v_count)?,
+            COMP_U16 => try_build_pred_plan_src(RawU16Tris(&raw), v_count)?,
+            COMP_U32 => try_build_pred_plan_src(RawU32Tris(&raw), v_count)?,
+            _ => return cold_err("idx comp_type"),
+        }),
     };
     Ok((raw, plan))
 }
@@ -2448,33 +2476,186 @@ impl<const N: usize> EdgeCache for SmallEdgeCache<'_, N> {
     }
 }
 
-/// 4096-slot direct-mapped edge cache with zero-initialized SoA arrays (`edges` stores
-/// `((lo as u64) << 32) | hi`, which is always `>= 1` since `lo < hi`, so `0` is empty)
-/// and statically sized boxes so `& 4095` indexing compiles without bounds checks.
-struct FullEdgeCache {
-    edges: Box<[u64; 4096]>,
-    opps: Box<[u32; 4096]>,
+trait TriSource {
+    fn ntris(&self) -> usize;
+    fn for_each_tri<F: FnMut(u32, u32, u32) -> Result<bool, &'static str>>(
+        &self,
+        f: F,
+    ) -> Result<(), &'static str>;
 }
 
-impl FullEdgeCache {
+impl TriSource for &[u32] {
+    #[inline(always)]
+    fn ntris(&self) -> usize {
+        self.len() / 3
+    }
+
+    #[inline(always)]
+    fn for_each_tri<F: FnMut(u32, u32, u32) -> Result<bool, &'static str>>(
+        &self,
+        mut f: F,
+    ) -> Result<(), &'static str> {
+        for tri in self.chunks_exact(3) {
+            if f(tri[0], tri[1], tri[2])? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RawU8Tris<'a>(&'a [u8]);
+impl TriSource for RawU8Tris<'_> {
+    #[inline(always)]
+    fn ntris(&self) -> usize {
+        self.0.len() / 3
+    }
+
+    #[inline(always)]
+    fn for_each_tri<F: FnMut(u32, u32, u32) -> Result<bool, &'static str>>(
+        &self,
+        mut f: F,
+    ) -> Result<(), &'static str> {
+        for tri in self.0.chunks_exact(3) {
+            if f(u32::from(tri[0]), u32::from(tri[1]), u32::from(tri[2]))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RawU16Tris<'a>(&'a [u8]);
+impl TriSource for RawU16Tris<'_> {
+    #[inline(always)]
+    fn ntris(&self) -> usize {
+        self.0.len() / 6
+    }
+
+    #[inline(always)]
+    fn for_each_tri<F: FnMut(u32, u32, u32) -> Result<bool, &'static str>>(
+        &self,
+        mut f: F,
+    ) -> Result<(), &'static str> {
+        for tri in self.0.chunks_exact(6) {
+            let a = u32::from(u16::from_le_bytes([tri[0], tri[1]]));
+            let b = u32::from(u16::from_le_bytes([tri[2], tri[3]]));
+            let c = u32::from(u16::from_le_bytes([tri[4], tri[5]]));
+            if f(a, b, c)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RawU32Tris<'a>(&'a [u8]);
+impl TriSource for RawU32Tris<'_> {
+    #[inline(always)]
+    fn ntris(&self) -> usize {
+        self.0.len() / 12
+    }
+
+    #[inline(always)]
+    fn for_each_tri<F: FnMut(u32, u32, u32) -> Result<bool, &'static str>>(
+        &self,
+        mut f: F,
+    ) -> Result<(), &'static str> {
+        for tri in self.0.chunks_exact(12) {
+            let a = u32::from_le_bytes([tri[0], tri[1], tri[2], tri[3]]);
+            let b = u32::from_le_bytes([tri[4], tri[5], tri[6], tri[7]]);
+            let c = u32::from_le_bytes([tri[8], tri[9], tri[10], tri[11]]);
+            if f(a, b, c)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 4096-slot L1d-resident direct-mapped edge cache for `v_count <= 65_536` (`32 KiB`,
+/// 1 cache line per lookup/insert). Low 32 bits store `(lo << 16) | hi` (always `>= 1`
+/// since `lo < hi <= 65_535`, leaving `0` as empty); high 32 bits store `opp`.
+/// Collision/eviction behavior is 100% bit-exact with [`FullEdgeCache`].
+struct CompactEdgeCache {
+    slots: Box<[u64; 4096]>,
+}
+
+impl CompactEdgeCache {
     fn new() -> Self {
-        let edges: Box<[u64; 4096]> = vec![0u64; 4096]
+        let slots: Box<[u64; 4096]> = vec![0u64; 4096]
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!());
-        let opps: Box<[u32; 4096]> = vec![0u32; 4096]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!());
-        Self { edges, opps }
+        Self { slots }
     }
 
     #[inline(always)]
     fn insert_ordered(&mut self, p: u32, q: u32, opp: u32) {
         let (lo, hi) = if p < q { (p, q) } else { (q, p) };
         let h = edge_hash(lo, hi);
-        self.edges[h] = pack_edge_u64(lo, hi);
-        self.opps[h] = opp;
+        self.slots[h] = (u64::from(opp) << 32) | u64::from((lo << 16) | hi);
+    }
+}
+
+impl EdgeCache for CompactEdgeCache {
+    #[inline(always)]
+    fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
+        let h = edge_hash(lo, hi);
+        let entry = self.slots[h];
+        if (entry as u32) == ((lo << 16) | hi) {
+            Some((entry >> 32) as u32)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn insert_tri(&mut self, a: u32, b: u32, c: u32) {
+        self.insert_ordered(a, b, c);
+        self.insert_ordered(b, c, a);
+        self.insert_ordered(c, a, b);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FullEdgeEntry {
+    key: u64,
+    opp: u32,
+    _pad: u32,
+}
+
+const EMPTY_FULL_EDGE: FullEdgeEntry = FullEdgeEntry {
+    key: 0,
+    opp: 0,
+    _pad: 0,
+};
+
+/// 4096-slot direct-mapped AoS edge cache (`edges` stores `((lo as u64) << 32) | hi`,
+/// which is always `>= 1` since `lo < hi`, so `0` is empty) with 1 cache line and
+/// 1 allocation per table and statically sized box so `& 4095` indexing elides bounds checks.
+struct FullEdgeCache {
+    slots: Box<[FullEdgeEntry; 4096]>,
+}
+
+impl FullEdgeCache {
+    fn new() -> Self {
+        let slots: Box<[FullEdgeEntry; 4096]> = vec![EMPTY_FULL_EDGE; 4096]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self { slots }
+    }
+
+    #[inline(always)]
+    fn insert_ordered(&mut self, p: u32, q: u32, opp: u32) {
+        let (lo, hi) = if p < q { (p, q) } else { (q, p) };
+        let h = edge_hash(lo, hi);
+        self.slots[h] = FullEdgeEntry {
+            key: pack_edge_u64(lo, hi),
+            opp,
+            _pad: 0,
+        };
     }
 }
 
@@ -2482,8 +2663,9 @@ impl EdgeCache for FullEdgeCache {
     #[inline(always)]
     fn lookup(&self, lo: u32, hi: u32) -> Option<u32> {
         let h = edge_hash(lo, hi);
-        if self.edges[h] == pack_edge_u64(lo, hi) {
-            Some(self.opps[h])
+        let e = self.slots[h];
+        if e.key == pack_edge_u64(lo, hi) {
+            Some(e.opp)
         } else {
             None
         }
@@ -2508,18 +2690,21 @@ fn para_or_mid<C: EdgeCache>(cache: &C, u: u32, v: u32, w: u32) -> PredOp {
     PredOp::new(w, 2, u, v, 0)
 }
 
-fn build_pred_plan_with_cache<C: EdgeCache>(
-    indices: &[u32],
+fn build_pred_plan_with_cache<S: TriSource, C: EdgeCache>(
+    src: S,
     v_count: usize,
     cache: &mut C,
 ) -> Result<PredPlan, &'static str> {
     let mut seen_buf = try_vec_zeroed(v_count, false)?;
     let seen = &mut seen_buf[..v_count];
-    let mut ops = try_vec_with_capacity(v_count)?;
+    let mut ops = try_vec_zeroed(v_count, PredOp::new(0, 0, 0, 0, 0))?;
+    let mut ops_iter = ops.iter_mut();
 
-    for tri in indices.chunks_exact(3) {
-        let (a, b, c) = (tri[0], tri[1], tri[2]);
+    src.for_each_tri(|a, b, c| {
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        if au.max(bu).max(cu) >= seen.len() {
+            return cold_err("idx range");
+        }
         let mut sa = seen[au];
         let mut sb = seen[bu];
         let sc = seen[cu];
@@ -2537,7 +2722,9 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
                     PredOp::new(c, 0, 0, 0, 0)
                 };
                 seen[cu] = true;
-                ops.push(op);
+                if let Some(slot) = ops_iter.next() {
+                    *slot = op;
+                }
                 sa |= a == c;
                 sb |= b == c;
             }
@@ -2550,7 +2737,9 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
                     PredOp::new(a, 1, c, 0, 0)
                 };
                 seen[au] = true;
-                ops.push(op);
+                if let Some(slot) = ops_iter.next() {
+                    *slot = op;
+                }
                 sb |= b == a;
             }
 
@@ -2558,44 +2747,55 @@ fn build_pred_plan_with_cache<C: EdgeCache>(
             if !sb {
                 let op = para_or_mid(cache, c, a, b);
                 seen[bu] = true;
-                ops.push(op);
+                if let Some(slot) = ops_iter.next() {
+                    *slot = op;
+                }
             }
 
-            if ops.len() == v_count {
-                return Ok(PredPlan { ops });
+            if ops_iter.len() == 0 {
+                return Ok(true);
             }
         }
 
         if (a != b) & (b != c) & (a != c) {
             cache.insert_tri(a, b, c);
         }
-    }
+        Ok(false)
+    })?;
 
-    for (v, &was_seen) in seen.iter().enumerate() {
-        if !was_seen {
-            ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
+    if ops_iter.len() > 0 {
+        for (v, &was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                if let Some(slot) = ops_iter.next() {
+                    *slot = PredOp::new(v as u32, 0, 0, 0, 0);
+                }
+            }
         }
     }
+    debug_assert_eq!(ops_iter.len(), 0);
 
     Ok(PredPlan { ops })
 }
 
-fn try_build_pred_plan_neighbor_inner(
-    indices: &[u32],
+fn try_build_pred_plan_neighbor_src<S: TriSource>(
+    src: S,
     v_count: usize,
 ) -> Result<PredPlan, &'static str> {
     let mut seen_buf = try_vec_zeroed(v_count, false)?;
     let seen = &mut seen_buf[..v_count];
-    let mut ops = try_vec_with_capacity(v_count)?;
+    let mut ops = try_vec_zeroed(v_count, PredOp::new(0, 0, 0, 0, 0))?;
+    let mut ops_iter = ops.iter_mut();
 
-    for tri in indices.chunks_exact(3) {
-        let (a, b, c) = (tri[0], tri[1], tri[2]);
+    src.for_each_tri(|a, b, c| {
         let (au, bu, cu) = (a as usize, b as usize, c as usize);
+        if au.max(bu).max(cu) >= seen.len() {
+            return cold_err("idx range");
+        }
         let mut sa = seen[au];
         let mut sb = seen[bu];
         let sc = seen[cu];
         if sa & sb & sc {
-            continue;
+            return Ok(false);
         }
 
         // (u = a, v = b, w = c)
@@ -2608,7 +2808,9 @@ fn try_build_pred_plan_neighbor_inner(
                 PredOp::new(c, 0, 0, 0, 0)
             };
             seen[cu] = true;
-            ops.push(op);
+            if let Some(slot) = ops_iter.next() {
+                *slot = op;
+            }
             sa |= a == c;
             sb |= b == c;
         }
@@ -2617,28 +2819,42 @@ fn try_build_pred_plan_neighbor_inner(
         if !sa {
             let pred_a = if sb { b } else { c };
             seen[au] = true;
-            ops.push(PredOp::new(a, 1, pred_a, 0, 0));
+            if let Some(slot) = ops_iter.next() {
+                *slot = PredOp::new(a, 1, pred_a, 0, 0);
+            }
             sb |= b == a;
         }
 
         // (u = c, v = a, w = b): both seen[cu] and seen[au] are guaranteed true.
         if !sb {
             seen[bu] = true;
-            ops.push(PredOp::new(b, 1, c, 0, 0));
+            if let Some(slot) = ops_iter.next() {
+                *slot = PredOp::new(b, 1, c, 0, 0);
+            }
         }
 
-        if ops.len() == v_count {
-            return Ok(PredPlan { ops });
-        }
-    }
+        Ok(ops_iter.len() == 0)
+    })?;
 
-    for (v, &was_seen) in seen.iter().enumerate() {
-        if !was_seen {
-            ops.push(PredOp::new(v as u32, 0, 0, 0, 0));
+    if ops_iter.len() > 0 {
+        for (v, &was_seen) in seen.iter().enumerate() {
+            if !was_seen {
+                if let Some(slot) = ops_iter.next() {
+                    *slot = PredOp::new(v as u32, 0, 0, 0, 0);
+                }
+            }
         }
     }
+    debug_assert_eq!(ops_iter.len(), 0);
 
     Ok(PredPlan { ops })
+}
+
+fn try_build_pred_plan_neighbor_inner(
+    indices: &[u32],
+    v_count: usize,
+) -> Result<PredPlan, &'static str> {
+    try_build_pred_plan_neighbor_src(indices, v_count)
 }
 
 /// Build a neighbor-only prediction plan when caller has already validated all indices `< vertex_count`.
@@ -2672,34 +2888,41 @@ pub fn build_pred_plan_neighbor(indices: &[u32], vertex_count: u32) -> Option<Pr
     try_build_pred_plan_neighbor_inner(indices, v_count).ok()
 }
 
-fn try_build_pred_plan_inner(indices: &[u32], v_count: usize) -> Result<PredPlan, &'static str> {
-    let ntris = indices.len() / 3;
+fn try_build_pred_plan_src<S: TriSource>(src: S, v_count: usize) -> Result<PredPlan, &'static str> {
+    let ntris = src.ntris();
     if ntris == 1 {
         let mut cache = NoEdgeCache;
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(src, v_count, &mut cache)
     } else if ntris <= 5 {
         let mut buf = [EMPTY_SMALL_EDGE; 32];
         let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(src, v_count, &mut cache)
     } else if ntris <= 21 {
         let mut buf = [EMPTY_SMALL_EDGE; 128];
         let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(src, v_count, &mut cache)
     } else if ntris <= 42 {
         let mut buf = [EMPTY_SMALL_EDGE; 256];
         let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(src, v_count, &mut cache)
     } else if ntris <= 170 {
         let mut buf: Box<[SmallEdgeEntry; 1024]> = vec![EMPTY_SMALL_EDGE; 1024]
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!());
         let mut cache = SmallEdgeCache { table: &mut buf };
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(src, v_count, &mut cache)
+    } else if v_count <= 65_536 {
+        let mut cache = CompactEdgeCache::new();
+        build_pred_plan_with_cache(src, v_count, &mut cache)
     } else {
         let mut cache = FullEdgeCache::new();
-        build_pred_plan_with_cache(indices, v_count, &mut cache)
+        build_pred_plan_with_cache(src, v_count, &mut cache)
     }
+}
+
+fn try_build_pred_plan_inner(indices: &[u32], v_count: usize) -> Result<PredPlan, &'static str> {
+    try_build_pred_plan_src(indices, v_count)
 }
 
 /// Build a full prediction plan when caller has already validated all indices `< vertex_count`.
@@ -3745,5 +3968,65 @@ mod tests {
             finish_indices_with_plan(prep, (MAX_ELEMS as u32) + 1, IndexPlanMode::Full).unwrap();
         assert_eq!(got_raw, tiny);
         assert!(got_plan.is_none());
+    }
+
+    #[test]
+    fn compact_edge_cache_and_raw_tris_match_full_edge_cache() {
+        // Build a 16x16 grid (256 verts, 512 tris > 170 threshold so CompactEdgeCache runs)
+        // plus disconnected quads (triggers cmd == 192 fast path in FIFO_HWM).
+        let mut tris = Vec::new();
+        for r in 0..15u32 {
+            for c in 0..15u32 {
+                let a = r * 16 + c;
+                let b = a + 1;
+                let d = a + 16;
+                let e = d + 1;
+                tris.extend_from_slice(&[a, b, e, a, e, d]);
+            }
+        }
+        // Add 30 disconnected quads with fresh sequential vertices (cmd == 192 + edge reuse).
+        let mut base = 256u32;
+        for _ in 0..30 {
+            tris.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            base += 4;
+        }
+        let v_count = base as usize;
+
+        let mut compact = CompactEdgeCache::new();
+        let mut full = FullEdgeCache::new();
+        let plan_compact = build_pred_plan_with_cache(tris.as_slice(), v_count, &mut compact)
+            .expect("compact plan");
+        let plan_full =
+            build_pred_plan_with_cache(tris.as_slice(), v_count, &mut full).expect("full plan");
+        assert_eq!(plan_compact, plan_full);
+
+        // Verify RawU16Tris and RawU32Tris produce bit-exact plans vs &[u32].
+        let raw_u16 = pack_u16(&tris.iter().map(|&v| v as u16).collect::<Vec<_>>());
+        let raw_u32 = pack_u32(&tris);
+        assert_eq!(
+            try_build_pred_plan_src(RawU16Tris(&raw_u16), v_count).unwrap(),
+            plan_full
+        );
+        assert_eq!(
+            try_build_pred_plan_src(RawU32Tris(&raw_u32), v_count).unwrap(),
+            plan_full
+        );
+        assert_eq!(
+            try_build_pred_plan_neighbor_src(RawU16Tris(&raw_u16), v_count).unwrap(),
+            try_build_pred_plan_neighbor_inner(&tris, v_count).unwrap()
+        );
+
+        // Verify FIFO_HWM cmd==192 boundary when max_val < 2 (degenerate 2-vertex mesh).
+        let degen = vec![0u8, 1, 0];
+        let (codec, payload, _) = encode_indices_with_options(
+            &degen,
+            COMP_U8,
+            DRAW_TRIANGLES,
+            IndexMode::FifoOnly,
+            RecoilConfig::auto(),
+        )
+        .unwrap();
+        let (dec_raw, _) = decode_indices_bounded(codec, &payload, COMP_U8, 3, 2, false).unwrap();
+        assert_eq!(dec_raw, degen);
     }
 }

@@ -50,6 +50,40 @@ static SVB_SHUF_LUT: [[u8; 16]; 256] = {
     lut
 };
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(target_feature = "avx2")]
+    {
+        true
+    }
+    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_ssse3() -> bool {
+    #[cfg(target_feature = "ssse3")]
+    {
+        true
+    }
+    #[cfg(all(not(target_feature = "ssse3"), feature = "std"))]
+    {
+        std::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(all(not(target_feature = "ssse3"), not(feature = "std")))]
+    {
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. dequantize_interleave (SoA u16 -> AoS f32 bytes, with inline decorr)
 // ---------------------------------------------------------------------------
@@ -79,21 +113,12 @@ pub(crate) fn dequantize_interleave(
     let mut done = 0usize;
 
     #[cfg(target_arch = "x86_64")]
-    {
-        #[cfg(feature = "std")]
-        let has_avx2 = std::is_x86_feature_detected!("avx2");
-        #[cfg(all(not(feature = "std"), target_feature = "avx2"))]
-        let has_avx2 = true;
-        #[cfg(all(not(feature = "std"), not(target_feature = "avx2")))]
-        let has_avx2 = false;
-
-        if has_avx2 && count >= 8 {
-            // SAFETY: AVX2 availability verified above; slice bounds checked
-            // inside `dequantize_interleave_avx2`.
-            done = unsafe {
-                dequantize_interleave_avx2(chans, mins, scales, ncomp, count, mask, decorr, out)
-            };
-        }
+    if has_avx2() && count >= 8 {
+        // SAFETY: AVX2 availability verified above; slice bounds checked
+        // inside `dequantize_interleave_avx2`.
+        done = unsafe {
+            dequantize_interleave_avx2(chans, mins, scales, ncomp, count, mask, decorr, out)
+        };
     }
 
     #[cfg(all(
@@ -457,6 +482,289 @@ unsafe fn dequantize_interleave_avx2(
         _ => return 0,
     }
     vec_end
+}
+
+/// Dequantize AoS `&[[u16; N]]` directly into interleaved little-endian `f32` bytes,
+/// eliminating AoS->SoA->AoS transposes on x86_64 AVX2 (`N = 1, 2, 3 (!decorr), 4`).
+pub(crate) fn dequantize_aos<const N: usize>(
+    q: &[[u16; N]],
+    mins: &[f32; 4],
+    scales: &[f32; 4],
+    mask: u16,
+    decorr: bool,
+    out: &mut [u8],
+) {
+    let count = q.len();
+    debug_assert!((1..=4).contains(&N));
+    debug_assert_eq!(out.len(), count * N * 4);
+    if count == 0 || !(1..=4).contains(&N) {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && !(N == 3 && decorr) {
+        // SAFETY: AVX2 availability verified above; bounds checked inside `dequantize_aos_avx2`.
+        let done = unsafe { dequantize_aos_avx2::<N>(q, mins, scales, mask, decorr, out) };
+        if done < count {
+            dequantize_aos_scalar::<N>(
+                &q[done..],
+                mins,
+                scales,
+                mask,
+                decorr,
+                &mut out[done * N * 4..],
+            );
+        }
+        return;
+    }
+
+    // Fallback (NEON, WASM simd128, x86_64 without AVX2, or rare `N == 3 && decorr`):
+    // reuse chunked SoA SIMD path on targets with SIMD, or direct scalar otherwise.
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    {
+        let mut bufs = [[0u16; 128]; 4];
+        let mut offset = 0usize;
+        while offset < count {
+            let len = (count - offset).min(128);
+            for (k, v) in q[offset..offset + len].iter().enumerate() {
+                for c in 0..N {
+                    bufs[c][k] = v[c];
+                }
+            }
+            dequantize_interleave(
+                [
+                    &bufs[0][..len],
+                    &bufs[1][..len],
+                    &bufs[2][..len],
+                    &bufs[3][..len],
+                ],
+                mins,
+                scales,
+                N,
+                len,
+                mask,
+                decorr,
+                &mut out[offset * N * 4..(offset + len) * N * 4],
+            );
+            offset += len;
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        dequantize_aos_scalar::<N>(q, mins, scales, mask, decorr, out);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn dequantize_aos_scalar<const N: usize>(
+    q: &[[u16; N]],
+    mins: &[f32; 4],
+    scales: &[f32; 4],
+    mask: u16,
+    decorr: bool,
+    out: &mut [u8],
+) {
+    let stride = N * 4;
+    if decorr && N >= 3 {
+        for (v, dst) in q.iter().zip(out.chunks_exact_mut(stride)) {
+            let q0 = v[0];
+            let q1 = v[1].wrapping_add(q0) & mask;
+            let q2 = v[2].wrapping_add(q0) & mask;
+            dst[0..4].copy_from_slice(&(mins[0] + (q0 as f32) * scales[0]).to_le_bytes());
+            dst[4..8].copy_from_slice(&(mins[1] + (q1 as f32) * scales[1]).to_le_bytes());
+            dst[8..12].copy_from_slice(&(mins[2] + (q2 as f32) * scales[2]).to_le_bytes());
+            if N == 4 {
+                dst[12..16].copy_from_slice(&(mins[3] + (v[3] as f32) * scales[3]).to_le_bytes());
+            }
+        }
+    } else {
+        for (v, dst) in q.iter().zip(out.chunks_exact_mut(stride)) {
+            for c in 0..N {
+                dst[c * 4..c * 4 + 4]
+                    .copy_from_slice(&(mins[c] + (v[c] as f32) * scales[c]).to_le_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_aos_avx2<const N: usize>(
+    q: &[[u16; N]],
+    mins: &[f32; 4],
+    scales: &[f32; 4],
+    mask: u16,
+    decorr: bool,
+    out: &mut [u8],
+) -> usize {
+    use core::arch::x86_64::*;
+
+    let count = q.len();
+    let Some(req_out) = count.checked_mul(N).and_then(|v| v.checked_mul(4)) else {
+        return 0;
+    };
+    if count == 0 || out.len() < req_out {
+        return 0;
+    }
+
+    let src = q.as_ptr().cast::<u16>();
+    let dst = out.as_mut_ptr();
+
+    match N {
+        3 => {
+            if decorr {
+                return 0;
+            }
+            let vec_end = count & !7;
+            if vec_end == 0 {
+                return 0;
+            }
+            let (m0, m1, m2) = (mins[0], mins[1], mins[2]);
+            let (s0, s1, s2) = (scales[0], scales[1], scales[2]);
+            let vm0 = _mm256_setr_ps(m0, m1, m2, m0, m1, m2, m0, m1);
+            let vs0 = _mm256_setr_ps(s0, s1, s2, s0, s1, s2, s0, s1);
+            let vm1 = _mm256_setr_ps(m2, m0, m1, m2, m0, m1, m2, m0);
+            let vs1 = _mm256_setr_ps(s2, s0, s1, s2, s0, s1, s2, s0);
+            let vm2 = _mm256_setr_ps(m1, m2, m0, m1, m2, m0, m1, m2);
+            let vs2 = _mm256_setr_ps(s1, s2, s0, s1, s2, s0, s1, s2);
+            let mut k = 0usize;
+            while k < vec_end {
+                // SAFETY: `(k + 8) * 3 <= count * 3` `u16`s and `(k + 8) * 12 <= out.len()` bytes.
+                unsafe {
+                    let s_ptr = src.add(k * 3);
+                    let d_ptr = dst.add(k * 12);
+                    let v0 = _mm_loadu_si128(s_ptr as *const __m128i);
+                    let v1 = _mm_loadu_si128(s_ptr.add(8) as *const __m128i);
+                    let v2 = _mm_loadu_si128(s_ptr.add(16) as *const __m128i);
+                    let f0 = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v0)), vs0),
+                        vm0,
+                    );
+                    let f1 = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v1)), vs1),
+                        vm1,
+                    );
+                    let f2 = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v2)), vs2),
+                        vm2,
+                    );
+                    _mm256_storeu_ps(d_ptr as *mut f32, f0);
+                    _mm256_storeu_ps(d_ptr.add(32) as *mut f32, f1);
+                    _mm256_storeu_ps(d_ptr.add(64) as *mut f32, f2);
+                }
+                k += 8;
+            }
+            vec_end
+        }
+        4 => {
+            let vec_end = count & !1;
+            if vec_end == 0 {
+                return 0;
+            }
+            let vm = _mm256_setr_ps(
+                mins[0], mins[1], mins[2], mins[3], mins[0], mins[1], mins[2], mins[3],
+            );
+            let vs = _mm256_setr_ps(
+                scales[0], scales[1], scales[2], scales[3], scales[0], scales[1], scales[2],
+                scales[3],
+            );
+            if decorr {
+                let shuf_r = _mm_setr_epi8(
+                    -1, -1, 0, 1, 0, 1, -1, -1, -1, -1, 8, 9, 8, 9, -1, -1,
+                );
+                let m = mask as i16;
+                let vmask_rgb = _mm_setr_epi16(-1, m, m, -1, -1, m, m, -1);
+                let mut k = 0usize;
+                while k < vec_end {
+                    // SAFETY: `(k + 2) * 4 <= count * 4` `u16`s and `(k + 2) * 16 <= out.len()`.
+                    unsafe {
+                        let v = _mm_loadu_si128(src.add(k * 4) as *const __m128i);
+                        let r_bcast = _mm_shuffle_epi8(v, shuf_r);
+                        let v = _mm_and_si128(_mm_add_epi16(v, r_bcast), vmask_rgb);
+                        let f = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v)), vs),
+                            vm,
+                        );
+                        _mm256_storeu_ps(dst.add(k * 16) as *mut f32, f);
+                    }
+                    k += 2;
+                }
+            } else {
+                let mut k = 0usize;
+                while k < vec_end {
+                    // SAFETY: `(k + 2) * 4 <= count * 4` `u16`s and `(k + 2) * 16 <= out.len()`.
+                    unsafe {
+                        let v = _mm_loadu_si128(src.add(k * 4) as *const __m128i);
+                        let f = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v)), vs),
+                            vm,
+                        );
+                        _mm256_storeu_ps(dst.add(k * 16) as *mut f32, f);
+                    }
+                    k += 2;
+                }
+            }
+            vec_end
+        }
+        2 => {
+            let vec_end = count & !3;
+            if vec_end == 0 {
+                return 0;
+            }
+            let vm = _mm256_setr_ps(
+                mins[0], mins[1], mins[0], mins[1], mins[0], mins[1], mins[0], mins[1],
+            );
+            let vs = _mm256_setr_ps(
+                scales[0], scales[1], scales[0], scales[1], scales[0], scales[1], scales[0],
+                scales[1],
+            );
+            let mut k = 0usize;
+            while k < vec_end {
+                // SAFETY: `(k + 4) * 2 <= count * 2` `u16`s and `(k + 4) * 8 <= out.len()`.
+                unsafe {
+                    let v = _mm_loadu_si128(src.add(k * 2) as *const __m128i);
+                    let f = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v)), vs),
+                        vm,
+                    );
+                    _mm256_storeu_ps(dst.add(k * 8) as *mut f32, f);
+                }
+                k += 4;
+            }
+            vec_end
+        }
+        1 => {
+            let vec_end = count & !7;
+            if vec_end == 0 {
+                return 0;
+            }
+            let vm = _mm256_set1_ps(mins[0]);
+            let vs = _mm256_set1_ps(scales[0]);
+            let mut k = 0usize;
+            while k < vec_end {
+                // SAFETY: `k + 8 <= count` `u16`s and `(k + 8) * 4 <= out.len()`.
+                unsafe {
+                    let v = _mm_loadu_si128(src.add(k) as *const __m128i);
+                    let f = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(v)), vs),
+                        vm,
+                    );
+                    _mm256_storeu_ps(dst.add(k * 4) as *mut f32, f);
+                }
+                k += 8;
+            }
+            vec_end
+        }
+        _ => 0,
+    }
 }
 
 #[cfg(all(
@@ -835,19 +1143,10 @@ pub(crate) fn oct_decode_unit(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]
     let mut done = 0usize;
 
     #[cfg(target_arch = "x86_64")]
-    {
-        #[cfg(feature = "std")]
-        let has_avx2 = std::is_x86_feature_detected!("avx2");
-        #[cfg(all(not(feature = "std"), target_feature = "avx2"))]
-        let has_avx2 = true;
-        #[cfg(all(not(feature = "std"), not(target_feature = "avx2")))]
-        let has_avx2 = false;
-
-        if has_avx2 && count >= 8 {
-            // SAFETY: AVX2 availability verified above; slice bounds checked
-            // inside `oct_decode_unit_avx2`.
-            done = unsafe { oct_decode_unit_avx2(qx, qy, inv_m, out) };
-        }
+    if has_avx2() && count >= 8 {
+        // SAFETY: AVX2 availability verified above; slice bounds checked
+        // inside `oct_decode_unit_avx2`.
+        done = unsafe { oct_decode_unit_avx2(qx, qy, inv_m, out) };
     }
 
     #[cfg(all(
@@ -912,6 +1211,127 @@ unsafe fn oct_decode_unit_avx2(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8
         unsafe {
             let ix = _mm256_cvtepi16_epi32(_mm_loadu_si128(px.add(k) as *const __m128i));
             let iy = _mm256_cvtepi16_epi32(_mm_loadu_si128(py.add(k) as *const __m128i));
+            let mut x = _mm256_mul_ps(_mm256_cvtepi32_ps(ix), vinv_m);
+            let mut y = _mm256_mul_ps(_mm256_cvtepi32_ps(iy), vinv_m);
+            let abs_x = _mm256_andnot_ps(vsign, x);
+            let abs_y = _mm256_andnot_ps(vsign, y);
+            let z = _mm256_sub_ps(_mm256_sub_ps(vone, abs_x), abs_y);
+            let t = _mm256_max_ps(vzero, _mm256_sub_ps(vzero, z));
+            x = _mm256_sub_ps(x, _mm256_or_ps(t, _mm256_and_ps(x, vsign)));
+            y = _mm256_sub_ps(y, _mm256_or_ps(t, _mm256_and_ps(y, vsign)));
+            let len2 = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y)),
+                _mm256_mul_ps(z, z),
+            );
+            let r0 = _mm256_rsqrt_ps(len2);
+            let r = _mm256_mul_ps(
+                r0,
+                _mm256_sub_ps(
+                    vthree_halves,
+                    _mm256_mul_ps(_mm256_mul_ps(vhalf, len2), _mm256_mul_ps(r0, r0)),
+                ),
+            );
+            let nx = _mm256_mul_ps(x, r);
+            let ny = _mm256_mul_ps(y, r);
+            let nz = _mm256_mul_ps(z, r);
+            store_soa3_avx2(nx, ny, nz, dst_base.add(k * 12));
+        }
+        k += 8;
+    }
+    vec_end
+}
+
+/// Decode AoS octahedral normal pairs `&[[i16; 2]]` directly into interleaved
+/// little-endian unit `f32x3` bytes (`out.len() == pairs.len() * 12`).
+pub(crate) fn oct_decode_unit_pairs(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u8]) {
+    let count = pairs.len();
+    debug_assert_eq!(out.len(), count * 12);
+    if count == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && count >= 8 {
+        // SAFETY: AVX2 availability verified above; bounds checked inside `oct_decode_unit_pairs_avx2`.
+        let done = unsafe { oct_decode_unit_pairs_avx2(pairs, inv_m, out) };
+        if done < count {
+            oct_decode_unit_pairs_scalar(&pairs[done..], inv_m, &mut out[done * 12..]);
+        }
+        return;
+    }
+
+    #[cfg(any(
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    {
+        let mut bx = [0i16; 128];
+        let mut by = [0i16; 128];
+        let mut offset = 0usize;
+        while offset < count {
+            let len = (count - offset).min(128);
+            for (k, &[xq, yq]) in pairs[offset..offset + len].iter().enumerate() {
+                bx[k] = xq;
+                by[k] = yq;
+            }
+            oct_decode_unit(
+                &bx[..len],
+                &by[..len],
+                inv_m,
+                &mut out[offset * 12..(offset + len) * 12],
+            );
+            offset += len;
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        oct_decode_unit_pairs_scalar(pairs, inv_m, out);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn oct_decode_unit_pairs_scalar(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u8]) {
+    for (&[x_q, y_q], dst) in pairs.iter().zip(out.chunks_exact_mut(12)) {
+        let (x, y, z) = crate::attr_codec::oct_decode_unit_one(i32::from(x_q), i32::from(y_q), inv_m);
+        dst[0..4].copy_from_slice(&x.to_le_bytes());
+        dst[4..8].copy_from_slice(&y.to_le_bytes());
+        dst[8..12].copy_from_slice(&z.to_le_bytes());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn oct_decode_unit_pairs_avx2(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u8]) -> usize {
+    use core::arch::x86_64::*;
+
+    let count = pairs.len();
+    let vec_end = count & !7;
+    let Some(req_out) = vec_end.checked_mul(12) else {
+        return 0;
+    };
+    if vec_end == 0 || out.len() < req_out {
+        return 0;
+    }
+
+    let vinv_m = _mm256_set1_ps(inv_m);
+    let vone = _mm256_set1_ps(1.0);
+    let vzero = _mm256_setzero_ps();
+    let vhalf = _mm256_set1_ps(0.5);
+    let vthree_halves = _mm256_set1_ps(1.5);
+    let vsign = _mm256_set1_ps(-0.0);
+
+    let src = pairs.as_ptr().cast::<u8>();
+    let dst_base = out.as_mut_ptr();
+    let mut k = 0usize;
+    while k < vec_end {
+        // SAFETY: `(k + 8) * 4 <= vec_end * 4 <= pairs.len() * 4` and `(k + 8) * 12 <= out.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(k * 4) as *const __m256i);
+            let ix = _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(v));
+            let iy = _mm256_srai_epi32::<16>(v);
             let mut x = _mm256_mul_ps(_mm256_cvtepi32_ps(ix), vinv_m);
             let mut y = _mm256_mul_ps(_mm256_cvtepi32_ps(iy), vinv_m);
             let abs_x = _mm256_andnot_ps(vsign, x);
@@ -1077,19 +1497,10 @@ pub(crate) fn stream_vbyte_decode_u32(
     }
 
     #[cfg(target_arch = "x86_64")]
-    {
-        #[cfg(feature = "std")]
-        let has_ssse3 = std::is_x86_feature_detected!("ssse3");
-        #[cfg(all(not(feature = "std"), target_feature = "ssse3"))]
-        let has_ssse3 = true;
-        #[cfg(all(not(feature = "std"), not(target_feature = "ssse3")))]
-        let has_ssse3 = false;
-
-        if has_ssse3 {
-            // SAFETY: SSSE3 availability verified above; slice bounds checked
-            // inside `stream_vbyte_decode_u32_ssse3`.
-            return unsafe { stream_vbyte_decode_u32_ssse3(&ctrl[..max_groups], payload, out) };
-        }
+    if has_ssse3() {
+        // SAFETY: SSSE3 availability verified above; slice bounds checked
+        // inside `stream_vbyte_decode_u32_ssse3`.
+        return unsafe { stream_vbyte_decode_u32_ssse3(&ctrl[..max_groups], payload, out) };
     }
 
     #[cfg(all(
@@ -1225,19 +1636,10 @@ pub(crate) fn prefix_sum_u16_wrapping(vals: &mut [u16], init: u16) -> u16 {
     let mut acc = init;
 
     #[cfg(target_arch = "x86_64")]
-    {
-        #[cfg(feature = "std")]
-        let has_avx2 = std::is_x86_feature_detected!("avx2");
-        #[cfg(all(not(feature = "std"), target_feature = "avx2"))]
-        let has_avx2 = true;
-        #[cfg(all(not(feature = "std"), not(target_feature = "avx2")))]
-        let has_avx2 = false;
-
-        if has_avx2 && vals.len() >= 16 {
-            // SAFETY: AVX2 availability verified above; slice bounds checked
-            // inside `prefix_sum_u16_wrapping_avx2`.
-            (done, acc) = unsafe { prefix_sum_u16_wrapping_avx2(vals, init) };
-        }
+    if has_avx2() && vals.len() >= 16 {
+        // SAFETY: AVX2 availability verified above; slice bounds checked
+        // inside `prefix_sum_u16_wrapping_avx2`.
+        (done, acc) = unsafe { prefix_sum_u16_wrapping_avx2(vals, init) };
     }
 
     #[cfg(all(
@@ -1590,6 +1992,110 @@ mod tests {
                     assert_eq!(
                         got_acc, exp_acc,
                         "prefix_sum_u16_wrapping acc mismatch init={init:#x} len={len} pat={pat}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dequantize_aos_simd_matches_scalar_all_modes_and_lengths() {
+        let mins = [-12.5f32, 0.25, 100.0, -0.5];
+        let scales = [0.00125f32, 0.0005, 0.0025, 0.000125];
+        for &mask in &[0xFFFFu16, 0x3FFFu16, 0x0FFFu16] {
+            for count in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 35, 67] {
+                // N = 1
+                let q1: Vec<[u16; 1]> = (0..count)
+                    .map(|k| [((k * 317 + 19) as u16) & mask])
+                    .collect();
+                let mut got = vec![0u8; count * 4];
+                let mut exp = vec![0u8; count * 4];
+                dequantize_aos::<1>(&q1, &mins, &scales, mask, false, &mut got);
+                dequantize_aos_scalar::<1>(&q1, &mins, &scales, mask, false, &mut exp);
+                assert_eq!(got, exp, "dequantize_aos N=1 count={count} mask={mask:#x}");
+
+                // N = 2
+                let q2: Vec<[u16; 2]> = (0..count)
+                    .map(|k| [((k * 317 + 19) as u16) & mask, ((k * 733 + 5) as u16) & mask])
+                    .collect();
+                let mut got = vec![0u8; count * 8];
+                let mut exp = vec![0u8; count * 8];
+                dequantize_aos::<2>(&q2, &mins, &scales, mask, false, &mut got);
+                dequantize_aos_scalar::<2>(&q2, &mins, &scales, mask, false, &mut exp);
+                assert_eq!(got, exp, "dequantize_aos N=2 count={count} mask={mask:#x}");
+
+                // N = 3 (plain and decorr)
+                let q3: Vec<[u16; 3]> = (0..count)
+                    .map(|k| {
+                        [
+                            ((k * 317 + 19) as u16) & mask,
+                            ((k * 733 + 5) as u16) & mask,
+                            ((k * 1013 + 71) as u16) & mask,
+                        ]
+                    })
+                    .collect();
+                for decorr in [false, true] {
+                    let mut got = vec![0u8; count * 12];
+                    let mut exp = vec![0u8; count * 12];
+                    dequantize_aos::<3>(&q3, &mins, &scales, mask, decorr, &mut got);
+                    dequantize_aos_scalar::<3>(&q3, &mins, &scales, mask, decorr, &mut exp);
+                    assert_eq!(
+                        got, exp,
+                        "dequantize_aos N=3 decorr={decorr} count={count} mask={mask:#x}"
+                    );
+                }
+
+                // N = 4 (plain and decorr)
+                let q4: Vec<[u16; 4]> = (0..count)
+                    .map(|k| {
+                        [
+                            ((k * 317 + 19) as u16) & mask,
+                            ((k * 733 + 5) as u16) & mask,
+                            ((k * 1013 + 71) as u16) & mask,
+                            ((k * 521 + 3) as u16) & mask,
+                        ]
+                    })
+                    .collect();
+                for decorr in [false, true] {
+                    let mut got = vec![0u8; count * 16];
+                    let mut exp = vec![0u8; count * 16];
+                    dequantize_aos::<4>(&q4, &mins, &scales, mask, decorr, &mut got);
+                    dequantize_aos_scalar::<4>(&q4, &mins, &scales, mask, decorr, &mut exp);
+                    assert_eq!(
+                        got, exp,
+                        "dequantize_aos N=4 decorr={decorr} count={count} mask={mask:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oct_decode_unit_pairs_simd_matches_scalar() {
+        for &m in &[127i16, 511i16] {
+            let inv_m = 1.0f32 / (m as f32);
+            for count in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 35, 131] {
+                let pairs: Vec<[i16; 2]> = (0..count)
+                    .map(|k| {
+                        let a = ((k as i32 * 97) % (2 * i32::from(m) + 1)) - i32::from(m);
+                        let b = ((k as i32 * 193 + 17) % (2 * i32::from(m) + 1)) - i32::from(m);
+                        [a as i16, b as i16]
+                    })
+                    .collect();
+                let mut got = vec![0u8; count * 12];
+                let mut exp = vec![0u8; count * 12];
+                oct_decode_unit_pairs(&pairs, inv_m, &mut got);
+                oct_decode_unit_pairs_scalar(&pairs, inv_m, &mut exp);
+                for (i, (g, e)) in got
+                    .chunks_exact(4)
+                    .zip(exp.chunks_exact(4))
+                    .enumerate()
+                {
+                    let gf = f32::from_le_bytes(g.try_into().unwrap());
+                    let ef = f32::from_le_bytes(e.try_into().unwrap());
+                    assert!(
+                        (gf - ef).abs() <= 1e-5,
+                        "oct_decode_unit_pairs mismatch m={m} count={count} f={i}: {gf} vs {ef}"
                     );
                 }
             }

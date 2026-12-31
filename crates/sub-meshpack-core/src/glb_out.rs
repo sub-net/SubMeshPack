@@ -565,38 +565,104 @@ fn component_bounds(
     let mut max = [f32::NEG_INFINITY; 4];
     match ncomp {
         3 => {
-            let (mut lo0, mut lo1, mut lo2) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
-            let (mut hi0, mut hi1, mut hi2) =
+            let (mut lo0_a, mut lo1_a, mut lo2_a) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let (mut hi0_a, mut hi1_a, mut hi2_a) =
                 (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-            for chunk in bytes.chunks_exact(12) {
+            let (mut lo0_b, mut lo1_b, mut lo2_b) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let (mut hi0_b, mut hi1_b, mut hi2_b) =
+                (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            let mut pairs = bytes.chunks_exact(24);
+            for chunk in pairs.by_ref() {
+                let x0 = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let y0 = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let z0 = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                let x1 = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                let y1 = f32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+                let z1 = f32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+                if x0 < lo0_a {
+                    lo0_a = x0;
+                }
+                if x0 > hi0_a {
+                    hi0_a = x0;
+                }
+                if y0 < lo1_a {
+                    lo1_a = y0;
+                }
+                if y0 > hi1_a {
+                    hi1_a = y0;
+                }
+                if z0 < lo2_a {
+                    lo2_a = z0;
+                }
+                if z0 > hi2_a {
+                    hi2_a = z0;
+                }
+                if x1 < lo0_b {
+                    lo0_b = x1;
+                }
+                if x1 > hi0_b {
+                    hi0_b = x1;
+                }
+                if y1 < lo1_b {
+                    lo1_b = y1;
+                }
+                if y1 > hi1_b {
+                    hi1_b = y1;
+                }
+                if z1 < lo2_b {
+                    lo2_b = z1;
+                }
+                if z1 > hi2_b {
+                    hi2_b = z1;
+                }
+            }
+            if lo0_b < lo0_a {
+                lo0_a = lo0_b;
+            }
+            if hi0_b > hi0_a {
+                hi0_a = hi0_b;
+            }
+            if lo1_b < lo1_a {
+                lo1_a = lo1_b;
+            }
+            if hi1_b > hi1_a {
+                hi1_a = hi1_b;
+            }
+            if lo2_b < lo2_a {
+                lo2_a = lo2_b;
+            }
+            if hi2_b > hi2_a {
+                hi2_a = hi2_b;
+            }
+            for chunk in pairs.remainder().chunks_exact(12) {
                 let x = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let y = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
                 let z = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                if x < lo0 {
-                    lo0 = x;
+                if x < lo0_a {
+                    lo0_a = x;
                 }
-                if x > hi0 {
-                    hi0 = x;
+                if x > hi0_a {
+                    hi0_a = x;
                 }
-                if y < lo1 {
-                    lo1 = y;
+                if y < lo1_a {
+                    lo1_a = y;
                 }
-                if y > hi1 {
-                    hi1 = y;
+                if y > hi1_a {
+                    hi1_a = y;
                 }
-                if z < lo2 {
-                    lo2 = z;
+                if z < lo2_a {
+                    lo2_a = z;
                 }
-                if z > hi2 {
-                    hi2 = z;
+                if z > hi2_a {
+                    hi2_a = z;
                 }
             }
-            min[0] = lo0;
-            min[1] = lo1;
-            min[2] = lo2;
-            max[0] = hi0;
-            max[1] = hi1;
-            max[2] = hi2;
+            min[0] = lo0_a;
+            min[1] = lo1_a;
+            min[2] = lo2_a;
+            max[0] = hi0_a;
+            max[1] = hi1_a;
+            max[2] = hi2_a;
         }
         2 => {
             let (mut lo0, mut lo1) = (f32::INFINITY, f32::INFINITY);

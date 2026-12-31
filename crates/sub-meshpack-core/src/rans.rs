@@ -1149,50 +1149,95 @@ fn refill_4way_u64(
     s2: &mut u32,
     s3: &mut u32,
 ) -> usize {
-    let f0 = *s0 < RANS_L;
-    let f1 = *s1 < RANS_L;
-    let f2 = *s2 < RANS_L;
-    let f3 = *s3 < RANS_L;
-    let c1 = u32::from(f0);
-    let c2 = c1 + u32::from(f1);
-    let c3 = c2 + u32::from(f2);
-    let w0 = (word as u32) & 0xFFFF;
-    let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
-    let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
-    let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
-    *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
-    *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
-    *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
-    *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
-    (c3 + u32::from(f3)) as usize
+    #[cfg(target_feature = "bmi2")]
+    {
+        let f0 = u32::from(*s0 < RANS_L);
+        let f1 = u32::from(*s1 < RANS_L);
+        let f2 = u32::from(*s2 < RANS_L);
+        let f3 = u32::from(*s3 < RANS_L);
+        let c1 = f0;
+        let c2 = c1 + f1;
+        let c3 = c2 + f2;
+        let w0 = (word as u32) & 0xFFFF;
+        let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
+        let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
+        let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
+        *s0 = (*s0 << (f0 << 4)) | (w0 & 0u32.wrapping_sub(f0));
+        *s1 = (*s1 << (f1 << 4)) | (w1 & 0u32.wrapping_sub(f1));
+        *s2 = (*s2 << (f2 << 4)) | (w2 & 0u32.wrapping_sub(f2));
+        *s3 = (*s3 << (f3 << 4)) | (w3 & 0u32.wrapping_sub(f3));
+        (c3 + f3) as usize
+    }
+    #[cfg(not(target_feature = "bmi2"))]
+    {
+        let f0 = *s0 < RANS_L;
+        let f1 = *s1 < RANS_L;
+        let f2 = *s2 < RANS_L;
+        let f3 = *s3 < RANS_L;
+        let c1 = u32::from(f0);
+        let c2 = c1 + u32::from(f1);
+        let c3 = c2 + u32::from(f2);
+        let w0 = (word as u32) & 0xFFFF;
+        let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
+        let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
+        let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
+        *s0 = if f0 { (*s0 << 16) | w0 } else { *s0 };
+        *s1 = if f1 { (*s1 << 16) | w1 } else { *s1 };
+        *s2 = if f2 { (*s2 << 16) | w2 } else { *s2 };
+        *s3 = if f3 { (*s3 << 16) | w3 } else { *s3 };
+        (c3 + u32::from(f3)) as usize
+    }
 }
 
 #[inline(always)]
 fn step_u64_refill(lut: &[u32; PROB_SCALE as usize], s: &mut u32, w: &mut u64) -> (u8, usize) {
     let e = lut[(*s & PROB_MASK) as usize];
     let st = (e >> 20) * (*s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
-    let f = st < RANS_L;
-    *s = if f {
-        (st << 16) | ((*w as u32) & 0xFFFF)
-    } else {
-        st
-    };
-    let next_w = *w >> 16;
-    *w = if f { next_w } else { *w };
-    (e as u8, usize::from(f))
+    #[cfg(target_feature = "bmi2")]
+    {
+        // Pure shift+mask arithmetic uses single-uop BMI2 `shlx`/`shrx` and prevents PGO
+        // `SelectOptimize` from turning unpredictable rANS renormalization into branches.
+        let f = u32::from(st < RANS_L);
+        let shift = f << 4;
+        *s = (st << shift) | (((*w as u32) & 0xFFFF) & 0u32.wrapping_sub(f));
+        *w >>= shift;
+        (e as u8, f as usize)
+    }
+    #[cfg(not(target_feature = "bmi2"))]
+    {
+        let f = st < RANS_L;
+        *s = if f {
+            (st << 16) | ((*w as u32) & 0xFFFF)
+        } else {
+            st
+        };
+        let next_w = *w >> 16;
+        *w = if f { next_w } else { *w };
+        (e as u8, usize::from(f))
+    }
 }
 
 #[inline(always)]
 fn step_u64_refill_last(lut: &[u32; PROB_SCALE as usize], s: &mut u32, w: u64) -> (u8, usize) {
     let e = lut[(*s & PROB_MASK) as usize];
     let st = (e >> 20) * (*s >> PROB_BITS) + ((e >> 8) & PROB_MASK);
-    let f = st < RANS_L;
-    *s = if f {
-        (st << 16) | ((w as u32) & 0xFFFF)
-    } else {
-        st
-    };
-    (e as u8, usize::from(f))
+    #[cfg(target_feature = "bmi2")]
+    {
+        let f = u32::from(st < RANS_L);
+        let shift = f << 4;
+        *s = (st << shift) | (((w as u32) & 0xFFFF) & 0u32.wrapping_sub(f));
+        (e as u8, f as usize)
+    }
+    #[cfg(not(target_feature = "bmi2"))]
+    {
+        let f = st < RANS_L;
+        *s = if f {
+            (st << 16) | ((w as u32) & 0xFFFF)
+        } else {
+            st
+        };
+        (e as u8, usize::from(f))
+    }
 }
 
 #[inline(always)]
@@ -1441,22 +1486,7 @@ fn decode_mode_rans4_compact(
 
         if bpos + 8 <= stream.len() {
             let word = u64::from_le_bytes(stream[bpos..bpos + 8].try_into().unwrap());
-            let f0 = s0 < RANS_L;
-            let f1 = s1 < RANS_L;
-            let f2 = s2 < RANS_L;
-            let f3 = s3 < RANS_L;
-            let c1 = u32::from(f0);
-            let c2 = c1 + u32::from(f1);
-            let c3 = c2 + u32::from(f2);
-            let w0 = (word as u32) & 0xFFFF;
-            let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
-            let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
-            let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
-            s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-            s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-            s2 = if f2 { (s2 << 16) | w2 } else { s2 };
-            s3 = if f3 { (s3 << 16) | w3 } else { s3 };
-            bpos += ((c3 + u32::from(f3)) as usize) << 1;
+            bpos += refill_4way_u64(word, &mut s0, &mut s1, &mut s2, &mut s3) << 1;
         } else {
             refill_scalar(stream, &mut bpos, &mut s0)?;
             refill_scalar(stream, &mut bpos, &mut s1)?;
@@ -1560,22 +1590,7 @@ fn decode_mode_rans4(
 
         if bpos + 8 <= stream.len() {
             let word = u64::from_le_bytes(stream[bpos..bpos + 8].try_into().unwrap());
-            let f0 = s0 < RANS_L;
-            let f1 = s1 < RANS_L;
-            let f2 = s2 < RANS_L;
-            let f3 = s3 < RANS_L;
-            let c1 = u32::from(f0);
-            let c2 = c1 + u32::from(f1);
-            let c3 = c2 + u32::from(f2);
-            let w0 = (word as u32) & 0xFFFF;
-            let w1 = ((word >> (c1 << 4)) as u32) & 0xFFFF;
-            let w2 = ((word >> (c2 << 4)) as u32) & 0xFFFF;
-            let w3 = ((word >> (c3 << 4)) as u32) & 0xFFFF;
-            s0 = if f0 { (s0 << 16) | w0 } else { s0 };
-            s1 = if f1 { (s1 << 16) | w1 } else { s1 };
-            s2 = if f2 { (s2 << 16) | w2 } else { s2 };
-            s3 = if f3 { (s3 << 16) | w3 } else { s3 };
-            bpos += ((c3 + u32::from(f3)) as usize) << 1;
+            bpos += refill_4way_u64(word, &mut s0, &mut s1, &mut s2, &mut s3) << 1;
         } else {
             refill_scalar(stream, &mut bpos, &mut s0)?;
             refill_scalar(stream, &mut bpos, &mut s1)?;
@@ -2176,6 +2191,7 @@ mod avx2 {
         lut_ptr: *const i32,
         v_mask: __m256i,
         v_zero: __m256i,
+        v_16_lo: __m256i,
     ) -> __m256i {
         let r = _mm256_and_si256(*s, v_mask);
         // SAFETY: `r` lanes are masked to `0..4096` and `lut_ptr` points to `[u32; 4096]`.
@@ -2197,11 +2213,12 @@ mod avx2 {
         *s = _mm256_blendv_epi8(s_next, s_refill, need);
 
         if SHIFT_WORDS {
-            // Broadcast each lane's 32-bit `need` mask to its 64-bit slot in `w_lo`/`w_hi`.
-            let need_lo = _mm256_shuffle_epi32::<0xA0>(need);
-            let need_hi = _mm256_shuffle_epi32::<0xF5>(need);
-            *w_lo = _mm256_blendv_epi8(*w_lo, _mm256_srli_epi64::<16>(*w_lo), need_lo);
-            *w_hi = _mm256_blendv_epi8(*w_hi, _mm256_srli_epi64::<16>(*w_hi), need_hi);
+            // Shift each 64-bit refill word right by 16 iff its corresponding 32-bit `need` lane
+            // is -1 using single-uop `vpsrlvq` (avoiding `vpshufd` + `vpblendvb` port-5 pressure).
+            let sh_lo = _mm256_and_si256(need, v_16_lo);
+            let sh_hi = _mm256_and_si256(_mm256_srli_epi64::<32>(need), v_16_lo);
+            *w_lo = _mm256_srlv_epi64(*w_lo, sh_lo);
+            *w_hi = _mm256_srlv_epi64(*w_hi, sh_hi);
         }
 
         // Accumulate 2-byte refill deltas for 4 steps in two GPRs via carry-free 4-bit SWAR spread:
@@ -2225,7 +2242,7 @@ mod avx2 {
     }
 
     /// Store one packed 4-byte-per-lane vector (`p` in `[0, 4, 1, 5, 2, 6, 3, 7]` order) into
-    /// `buf[off..off+8][q]`.
+    /// `buf[off..off+8][q]` (tail helper for `< 4` remaining quads).
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn store_8_u32_into_buf<const N: usize>(
@@ -2244,6 +2261,73 @@ mod avx2 {
         buf[off + 6][q] = _mm_extract_epi32::<1>(hi) as u32;
         buf[off + 3][q] = _mm_extract_epi32::<2>(hi) as u32;
         buf[off + 7][q] = _mm_extract_epi32::<3>(hi) as u32;
+    }
+
+    /// Transpose 4 consecutive quads `p0..p3` (each holding 8 packed 4-byte outputs in
+    /// `[0, 4, 1, 5, 2, 6, 3, 7]` lane order) into 8 contiguous 16-byte lane runs in
+    /// `buf[off..off + 8][q_base..q_base + 4]`.
+    ///
+    /// # Safety
+    /// - Caller must ensure AVX2 is supported, `off + 8 <= N`, and `q_base + 4 <= 16`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn transpose_store_4x8_into_buf<const N: usize>(
+        p0: __m256i,
+        p1: __m256i,
+        p2: __m256i,
+        p3: __m256i,
+        buf: &mut [[u32; 16]; N],
+        off: usize,
+        q_base: usize,
+    ) {
+        debug_assert!(off + 8 <= N && q_base + 4 <= 16);
+        let t0 = _mm256_unpacklo_epi32(p0, p1);
+        let t1 = _mm256_unpackhi_epi32(p0, p1);
+        let t2 = _mm256_unpacklo_epi32(p2, p3);
+        let t3 = _mm256_unpackhi_epi32(p2, p3);
+
+        // `u0` = [L0:(q0..q3) | L2:(q0..q3)], `u1` = [L4:(q0..q3) | L6:(q0..q3)]
+        // `u2` = [L1:(q0..q3) | L3:(q0..q3)], `u3` = [L5:(q0..q3) | L7:(q0..q3)]
+        let u0 = _mm256_unpacklo_epi64(t0, t2);
+        let u1 = _mm256_unpackhi_epi64(t0, t2);
+        let u2 = _mm256_unpacklo_epi64(t1, t3);
+        let u3 = _mm256_unpackhi_epi64(t1, t3);
+
+        // SAFETY: `off + 8 <= N` and `q_base + 4 <= 16`, so each pointer has 16 writable bytes.
+        unsafe {
+            _mm_storeu_si128(
+                buf[off].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_castsi256_si128(u0),
+            );
+            _mm_storeu_si128(
+                buf[off + 2].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_extracti128_si256::<1>(u0),
+            );
+            _mm_storeu_si128(
+                buf[off + 4].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_castsi256_si128(u1),
+            );
+            _mm_storeu_si128(
+                buf[off + 6].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_extracti128_si256::<1>(u1),
+            );
+            _mm_storeu_si128(
+                buf[off + 1].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_castsi256_si128(u2),
+            );
+            _mm_storeu_si128(
+                buf[off + 3].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_extracti128_si256::<1>(u2),
+            );
+            _mm_storeu_si128(
+                buf[off + 5].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_castsi256_si128(u3),
+            );
+            _mm_storeu_si128(
+                buf[off + 7].as_mut_ptr().add(q_base) as *mut __m128i,
+                _mm256_extracti128_si256::<1>(u3),
+            );
+        }
     }
 
     /// Run as many 4-symbol quads as possible (up to `max_steps`) across 8 Recoil lanes using
@@ -2269,6 +2353,7 @@ mod avx2 {
         let v_mask = _mm256_set1_epi32(PROB_MASK as i32);
         let v_zero = _mm256_setzero_si256();
         let v_ff = _mm256_set1_epi32(0xFF);
+        let v_16_lo = _mm256_set1_epi64x(16);
 
         // Pack states in `[0, 4, 1, 5, 2, 6, 3, 7]` order to match `load_8way_u64` + `vpblendd`.
         let mut s = _mm256_setr_epi32(
@@ -2282,6 +2367,7 @@ mod avx2 {
             states[7] as i32,
         );
         let mut buf = [[0u32; 16]; 8];
+        let mut qtmp = [v_zero; 4];
         let mut base = 0usize;
 
         loop {
@@ -2298,7 +2384,86 @@ mod avx2 {
             let target = base + chunk_steps;
             while base < target {
                 let blk_quads = ((target - base) >> 2).min(16);
-                for q in 0..blk_quads {
+                let full_4 = blk_quads & !3;
+                let mut q = 0usize;
+                while q < full_4 {
+                    for slot in &mut qtmp {
+                        // SAFETY: `8 * M <= min_avail` proves `bpos[i] + 8 <= stream_len`.
+                        unsafe {
+                            let (mut w_lo, mut w_hi) = load_8way_u64(stream_ptr, bpos);
+                            let (mut acc_lo, mut acc_hi) = (0u32, 0u32);
+
+                            let e0 = step_8way_avx2_u64::<true>(
+                                &mut s,
+                                &mut w_lo,
+                                &mut w_hi,
+                                &mut acc_lo,
+                                &mut acc_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            let mut p = _mm256_and_si256(e0, v_ff);
+
+                            let e1 = step_8way_avx2_u64::<true>(
+                                &mut s,
+                                &mut w_lo,
+                                &mut w_hi,
+                                &mut acc_lo,
+                                &mut acc_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            p = _mm256_or_si256(
+                                p,
+                                _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)),
+                            );
+
+                            let e2 = step_8way_avx2_u64::<true>(
+                                &mut s,
+                                &mut w_lo,
+                                &mut w_hi,
+                                &mut acc_lo,
+                                &mut acc_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            p = _mm256_or_si256(
+                                p,
+                                _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)),
+                            );
+
+                            let e3 = step_8way_avx2_u64::<false>(
+                                &mut s,
+                                &mut w_lo,
+                                &mut w_hi,
+                                &mut acc_lo,
+                                &mut acc_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            p = _mm256_or_si256(p, _mm256_slli_epi32::<24>(e3));
+
+                            advance_8way_bpos(bpos, acc_lo, acc_hi);
+                            *slot = p;
+                        }
+                    }
+                    // SAFETY: `q + 4 <= full_4 <= blk_quads <= 16`.
+                    unsafe {
+                        transpose_store_4x8_into_buf(
+                            qtmp[0], qtmp[1], qtmp[2], qtmp[3], &mut buf, 0, q,
+                        );
+                    }
+                    q += 4;
+                }
+                while q < blk_quads {
                     // SAFETY: `8 * M <= min_avail` proves `bpos[i] + 8 <= stream_len` for all lanes.
                     unsafe {
                         let (mut w_lo, mut w_hi) = load_8way_u64(stream_ptr, bpos);
@@ -2313,6 +2478,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         let mut p = _mm256_and_si256(e0, v_ff);
 
@@ -2325,6 +2491,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         p = _mm256_or_si256(
                             p,
@@ -2340,6 +2507,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         p = _mm256_or_si256(
                             p,
@@ -2355,12 +2523,14 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         p = _mm256_or_si256(p, _mm256_slli_epi32::<24>(e3));
 
                         advance_8way_bpos(bpos, acc_lo, acc_hi);
                         store_8_u32_into_buf(p, &mut buf, 0, q);
                     }
+                    q += 1;
                 }
                 let nbytes = blk_quads << 2;
                 for i in 0..8 {
@@ -2416,6 +2586,7 @@ mod avx2 {
         let v_mask = _mm256_set1_epi32(PROB_MASK as i32);
         let v_zero = _mm256_setzero_si256();
         let v_ff = _mm256_set1_epi32(0xFF);
+        let v_16_lo = _mm256_set1_epi64x(16);
 
         let mut s_a = _mm256_setr_epi32(
             states[0] as i32,
@@ -2438,11 +2609,17 @@ mod avx2 {
             states[15] as i32,
         );
         let mut buf = [[0u32; 16]; 16];
+        let mut qa_tmp = [v_zero; 4];
+        let mut qb_tmp = [v_zero; 4];
         let mut base = 0usize;
+
+        let (bpos_a_slice, bpos_b_slice) = bpos.split_at_mut(8);
+        let bpos_a: &mut [usize; 8] = bpos_a_slice.try_into().unwrap();
+        let bpos_b: &mut [usize; 8] = bpos_b_slice.try_into().unwrap();
 
         loop {
             let mut min_avail = usize::MAX;
-            for &bp in bpos.iter() {
+            for &bp in bpos_a.iter().chain(bpos_b.iter()) {
                 min_avail = min_avail.min(stream_len.saturating_sub(bp));
             }
             // Each quad consumes <= 8 bytes per lane and reads 8 bytes at `bpos[i]..bpos[i] + 8`.
@@ -2454,11 +2631,147 @@ mod avx2 {
             let target = base + chunk_steps;
             while base < target {
                 let blk_quads = ((target - base) >> 2).min(16);
-                for q in 0..blk_quads {
-                    let (bpos_a, bpos_b) = bpos.split_at_mut(8);
-                    let bpos_a: &mut [usize; 8] = bpos_a.try_into().unwrap();
-                    let bpos_b: &mut [usize; 8] = bpos_b.try_into().unwrap();
+                let full_4 = blk_quads & !3;
+                let mut q = 0usize;
+                while q < full_4 {
+                    for j in 0..4usize {
+                        // SAFETY: `8 * M <= min_avail` proves `bpos[i] + 8 <= stream_len` for all 16 lanes.
+                        unsafe {
+                            let (mut wa_lo, mut wa_hi) = load_8way_u64(stream_ptr, bpos_a);
+                            let (mut wb_lo, mut wb_hi) = load_8way_u64(stream_ptr, bpos_b);
+                            let (mut acc_a_lo, mut acc_a_hi) = (0u32, 0u32);
+                            let (mut acc_b_lo, mut acc_b_hi) = (0u32, 0u32);
 
+                            let ea0 = step_8way_avx2_u64::<true>(
+                                &mut s_a,
+                                &mut wa_lo,
+                                &mut wa_hi,
+                                &mut acc_a_lo,
+                                &mut acc_a_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            let eb0 = step_8way_avx2_u64::<true>(
+                                &mut s_b,
+                                &mut wb_lo,
+                                &mut wb_hi,
+                                &mut acc_b_lo,
+                                &mut acc_b_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            let mut pa = _mm256_and_si256(ea0, v_ff);
+                            let mut pb = _mm256_and_si256(eb0, v_ff);
+
+                            let ea1 = step_8way_avx2_u64::<true>(
+                                &mut s_a,
+                                &mut wa_lo,
+                                &mut wa_hi,
+                                &mut acc_a_lo,
+                                &mut acc_a_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            let eb1 = step_8way_avx2_u64::<true>(
+                                &mut s_b,
+                                &mut wb_lo,
+                                &mut wb_hi,
+                                &mut acc_b_lo,
+                                &mut acc_b_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            pa = _mm256_or_si256(
+                                pa,
+                                _mm256_slli_epi32::<8>(_mm256_and_si256(ea1, v_ff)),
+                            );
+                            pb = _mm256_or_si256(
+                                pb,
+                                _mm256_slli_epi32::<8>(_mm256_and_si256(eb1, v_ff)),
+                            );
+
+                            let ea2 = step_8way_avx2_u64::<true>(
+                                &mut s_a,
+                                &mut wa_lo,
+                                &mut wa_hi,
+                                &mut acc_a_lo,
+                                &mut acc_a_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            let eb2 = step_8way_avx2_u64::<true>(
+                                &mut s_b,
+                                &mut wb_lo,
+                                &mut wb_hi,
+                                &mut acc_b_lo,
+                                &mut acc_b_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            pa = _mm256_or_si256(
+                                pa,
+                                _mm256_slli_epi32::<16>(_mm256_and_si256(ea2, v_ff)),
+                            );
+                            pb = _mm256_or_si256(
+                                pb,
+                                _mm256_slli_epi32::<16>(_mm256_and_si256(eb2, v_ff)),
+                            );
+
+                            let ea3 = step_8way_avx2_u64::<false>(
+                                &mut s_a,
+                                &mut wa_lo,
+                                &mut wa_hi,
+                                &mut acc_a_lo,
+                                &mut acc_a_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            let eb3 = step_8way_avx2_u64::<false>(
+                                &mut s_b,
+                                &mut wb_lo,
+                                &mut wb_hi,
+                                &mut acc_b_lo,
+                                &mut acc_b_hi,
+                                lut_ptr,
+                                v_mask,
+                                v_zero,
+                                v_16_lo,
+                            );
+                            pa = _mm256_or_si256(pa, _mm256_slli_epi32::<24>(ea3));
+                            pb = _mm256_or_si256(pb, _mm256_slli_epi32::<24>(eb3));
+
+                            advance_8way_bpos(bpos_a, acc_a_lo, acc_a_hi);
+                            advance_8way_bpos(bpos_b, acc_b_lo, acc_b_hi);
+                            qa_tmp[j] = pa;
+                            qb_tmp[j] = pb;
+                        }
+                    }
+                    // SAFETY: `q + 4 <= full_4 <= blk_quads <= 16`.
+                    unsafe {
+                        transpose_store_4x8_into_buf(
+                            qa_tmp[0], qa_tmp[1], qa_tmp[2], qa_tmp[3], &mut buf, 0, q,
+                        );
+                        transpose_store_4x8_into_buf(
+                            qb_tmp[0], qb_tmp[1], qb_tmp[2], qb_tmp[3], &mut buf, 8, q,
+                        );
+                    }
+                    q += 4;
+                }
+                while q < blk_quads {
                     // SAFETY: `8 * M <= min_avail` proves `bpos[i] + 8 <= stream_len` for all 16 lanes.
                     unsafe {
                         let (mut wa_lo, mut wa_hi) = load_8way_u64(stream_ptr, bpos_a);
@@ -2475,6 +2788,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         let eb0 = step_8way_avx2_u64::<true>(
                             &mut s_b,
@@ -2485,6 +2799,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         let mut pa = _mm256_and_si256(ea0, v_ff);
                         let mut pb = _mm256_and_si256(eb0, v_ff);
@@ -2498,6 +2813,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         let eb1 = step_8way_avx2_u64::<true>(
                             &mut s_b,
@@ -2508,6 +2824,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         pa = _mm256_or_si256(
                             pa,
@@ -2527,6 +2844,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         let eb2 = step_8way_avx2_u64::<true>(
                             &mut s_b,
@@ -2537,6 +2855,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         pa = _mm256_or_si256(
                             pa,
@@ -2556,6 +2875,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         let eb3 = step_8way_avx2_u64::<false>(
                             &mut s_b,
@@ -2566,6 +2886,7 @@ mod avx2 {
                             lut_ptr,
                             v_mask,
                             v_zero,
+                            v_16_lo,
                         );
                         pa = _mm256_or_si256(pa, _mm256_slli_epi32::<24>(ea3));
                         pb = _mm256_or_si256(pb, _mm256_slli_epi32::<24>(eb3));
@@ -2575,6 +2896,7 @@ mod avx2 {
                         store_8_u32_into_buf(pa, &mut buf, 0, q);
                         store_8_u32_into_buf(pb, &mut buf, 8, q);
                     }
+                    q += 1;
                 }
                 let nbytes = blk_quads << 2;
                 for i in 0..16 {

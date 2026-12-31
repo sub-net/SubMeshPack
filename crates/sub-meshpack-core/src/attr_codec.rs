@@ -948,6 +948,12 @@ fn fill_quant_delta_chunk(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn cold_err<T>(msg: &'static str) -> Result<T, &'static str> {
+    Err(msg)
+}
+
 #[inline(always)]
 fn unwrap_quant_plan_aos<
     const N: usize,
@@ -968,6 +974,11 @@ fn unwrap_quant_plan_aos<
     let mut last = [0u16; N];
 
     for (op, zs) in plan.ops.iter().zip(iter) {
+        let dst = op.dst() as usize;
+        let max_idx = dst.max(op.a as usize).max(op.b as usize).max(op.c as usize);
+        if max_idx >= q.len() {
+            return cold_err("pred plan range");
+        }
         let mut cur = [0u16; N];
         match op.kind() {
             3 => {
@@ -1036,12 +1047,12 @@ fn unwrap_quant_plan_aos<
                 }
             }
         }
-        q[op.dst() as usize] = cur;
+        q[dst] = cur;
         last = cur;
     }
 
     if CHECK_RANGE && u32::from(z_or) > qmax_u32 {
-        return Err("quant range");
+        return cold_err("quant range");
     }
     Ok(q)
 }
@@ -1239,32 +1250,7 @@ fn dequantize_aos_to_bytes<const N: usize>(
 
     #[cfg(feature = "simd")]
     {
-        let mut bufs = [[0u16; 128]; 4];
-        let mut offset = 0usize;
-        while offset < count {
-            let len = (count - offset).min(128);
-            for (k, v) in q[offset..offset + len].iter().enumerate() {
-                for c in 0..N {
-                    bufs[c][k] = v[c];
-                }
-            }
-            crate::simd::dequantize_interleave(
-                [
-                    &bufs[0][..len],
-                    &bufs[1][..len],
-                    &bufs[2][..len],
-                    &bufs[3][..len],
-                ],
-                mins,
-                scales,
-                N,
-                len,
-                mask,
-                decorr,
-                &mut out[offset * N * 4..(offset + len) * N * 4],
-            );
-            offset += len;
-        }
+        crate::simd::dequantize_aos::<N>(q, mins, scales, mask, decorr, &mut out);
     }
 
     #[cfg(not(feature = "simd"))]
@@ -1415,14 +1401,15 @@ fn finish_quant_delta(
     let full_u16 = quant_bits == 16;
     let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
 
+    const CHUNK: usize = 512;
     let mut out = vec![0u8; count * ncomp * 4];
-    let mut bufs = [[0u16; 128]; 4];
+    let mut bufs = [[0u16; CHUNK]; 4];
     let mut prevs = [0u16; 4];
     let mut z_or = 0u16;
     let mut offset = 0usize;
 
     while offset < count {
-        let len = (count - offset).min(128);
+        let len = (count - offset).min(CHUNK);
         for c in 0..ncomp {
             fill_quant_delta_chunk(
                 raws[c].as_ref().unwrap(),
@@ -2004,6 +1991,11 @@ fn gather_palette_chunk<const STRIDE: usize>(
     ids: &[u16],
     out: &mut [u8],
 ) {
+    // Proves `(usize::from(id) & mask) <= mask < pal.len()` so LLVM elides all 4
+    // per-iteration palette bounds checks in the inner loop.
+    if pal.is_empty() || mask >= pal.len() {
+        return;
+    }
     let mut id_chunks = ids.chunks_exact(4);
     let mut out_chunks = out.chunks_exact_mut(STRIDE * 4);
     for (ic, oc) in id_chunks.by_ref().zip(out_chunks.by_ref()) {
@@ -2088,21 +2080,22 @@ fn decode_palette_ids_plan(
     let mut miss_i = 0usize;
     let pal_len_u16 = pal_len as u16;
     for (op, &cmd) in plan.ops.iter().zip(cmds.iter()) {
-        let pred_id = if op.has_neighbor() {
-            ids[op.a as usize]
-        } else {
-            last_id
-        };
+        let dst = op.dst() as usize;
+        let a = op.a as usize;
+        if dst.max(a) >= ids.len() {
+            return cold_err("pred plan range");
+        }
+        let pred_id = if op.has_neighbor() { ids[a] } else { last_id };
         let id = if cmd == 0 {
             pred_id
         } else {
             fifo.step_nonzero(cmd, pred_id, miss_u16s, &mut miss_i, pal_len_u16)?
         };
-        ids[op.dst() as usize] = id;
+        ids[dst] = id;
         last_id = id;
     }
     if miss_i != miss_u16s.len() {
-        return Err("pal miss trailing");
+        return cold_err("pal miss trailing");
     }
     Ok(ids)
 }
@@ -2820,6 +2813,11 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
 
     if pred_mode == OCT_PRED_PARALLELOGRAM {
         for (op, (zx, zy)) in plan.ops.iter().zip(iter) {
+            let dst = op.dst() as usize;
+            let max_idx = dst.max(op.a as usize).max(op.b as usize).max(op.c as usize);
+            if max_idx >= q.len() {
+                return cold_err("pred plan range");
+            }
             if CHECK_RANGE {
                 let zmax = zx.max(zy);
                 if zmax > max_seen {
@@ -2854,12 +2852,17 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
             };
             let cx = oct_unwrap_add_unchecked(px, zx, m, w);
             let cy = oct_unwrap_add_unchecked(py, zy, m, w);
-            q[op.dst() as usize] = [cx, cy];
+            q[dst] = [cx, cy];
             last = [cx, cy];
         }
     } else {
         // OCT_PRED_NEIGHBOR
         for (op, (zx, zy)) in plan.ops.iter().zip(iter) {
+            let dst = op.dst() as usize;
+            let a = op.a as usize;
+            if dst.max(a) >= q.len() {
+                return cold_err("pred plan range");
+            }
             if CHECK_RANGE {
                 let zmax = zx.max(zy);
                 if zmax > max_seen {
@@ -2867,20 +2870,20 @@ fn unwrap_oct_plan_pair<const CHECK_RANGE: bool, I: Iterator<Item = (u16, u16)>>
                 }
             }
             let (px, py) = if op.has_neighbor() {
-                let qa = q[op.a as usize];
+                let qa = q[a];
                 (qa[0], qa[1])
             } else {
                 (last[0], last[1])
             };
             let cx = oct_unwrap_add_unchecked(px, zx, m, w);
             let cy = oct_unwrap_add_unchecked(py, zy, m, w);
-            q[op.dst() as usize] = [cx, cy];
+            q[dst] = [cx, cy];
             last = [cx, cy];
         }
     }
 
     if CHECK_RANGE && u32::from(max_seen) > max_z {
-        return Err("oct range");
+        return cold_err("oct range");
     }
     Ok(q)
 }
@@ -3015,23 +3018,7 @@ fn finish_oct_normal(
     let mut out = vec![0u8; count * 12];
     #[cfg(feature = "simd")]
     {
-        let mut bx = [0i16; 128];
-        let mut by = [0i16; 128];
-        let mut offset = 0usize;
-        while offset < count {
-            let len = (count - offset).min(128);
-            for (k, &[xq, yq]) in q[offset..offset + len].iter().enumerate() {
-                bx[k] = xq;
-                by[k] = yq;
-            }
-            crate::simd::oct_decode_unit(
-                &bx[..len],
-                &by[..len],
-                inv_m,
-                &mut out[offset * 12..(offset + len) * 12],
-            );
-            offset += len;
-        }
+        crate::simd::oct_decode_unit_pairs(&q, inv_m, &mut out);
     }
     #[cfg(not(feature = "simd"))]
     {
