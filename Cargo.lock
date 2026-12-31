@@ -770,28 +770,28 @@ dependencies = [
 
 [[package]]
 name = "sub-meshpack-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "sub-meshpack-core",
 ]
 
 [[package]]
 name = "sub-meshpack-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "sub-meshpack-ffi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "sub-meshpack-core",
 ]
 
 [[package]]
 name = "sub-meshpack-wasm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "js-sys",
  "sub-meshpack-core",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "sub-meshpack-wgpu"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytemuck",
  "naga",
