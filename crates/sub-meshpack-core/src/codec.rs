@@ -1049,9 +1049,6 @@ fn decode_prim(
         let idx_payload = parsed.idx_payload;
         let plan_mode = parsed.plan_mode;
         let attr_slices = parsed.attr_slices;
-        // When a large single primitive has few attributes (e.g. 3 attrs x 160k verts),
-        // let multi-split Recoil rANS lanes work-steal across idle Rayon workers.
-        let allow_attr_inner_par = attr_slices.len() <= 4 && vertex_count >= 65_536;
 
         let (idx_res, stage1_res) = rayon::join(
             || -> Result<(Vec<u8>, Option<crate::index_codec::PredPlan>), &'static str> {
@@ -1074,10 +1071,10 @@ fn decode_prim(
                             a.comp_type,
                             a.ncomp,
                             vertex_count,
-                            allow_attr_inner_par,
+                            false,
                         )?;
                         if a.plan_kind == PredPlanKind::None {
-                            let raw = finish_attr_decode(prep, vertex_count, None, allow_attr_inner_par)?;
+                            let raw = finish_attr_decode(prep, vertex_count, None, false)?;
                             Ok(Stage1Attr::Done(AttrStream {
                                 name: a.name,
                                 comp_type: a.comp_type,
@@ -1269,7 +1266,6 @@ fn decode_quantized_prim(
         let idx_payload = parsed.idx_payload;
         let plan_mode = parsed.plan_mode;
         let attr_slices = parsed.attr_slices;
-        let allow_attr_inner_par = attr_slices.len() <= 4 && vertex_count >= 65_536;
 
         let (idx_res, stage1_res) = rayon::join(
             || -> Result<(Vec<u8>, Option<crate::index_codec::PredPlan>), &'static str> {
@@ -1292,7 +1288,7 @@ fn decode_quantized_prim(
                             a.comp_type,
                             a.ncomp,
                             vertex_count,
-                            allow_attr_inner_par,
+                            false,
                         )?;
                         if a.plan_kind == PredPlanKind::None {
                             let data = finish_attr_decode_quantized(prep, vertex_count, None)?;
@@ -1566,7 +1562,6 @@ pub fn decode_phase_stats(bytes: &[u8]) -> Result<DecodePhaseStats, &'static str
         use rayon::prelude::*;
         let parsed = &parsed_prims[0];
         let vc = parsed.vertex_count;
-        let allow_attr_inner_par = parsed.attr_slices.len() <= 4 && vc >= 65_536;
         let t0 = Instant::now();
         let (idx_res, attr_res) = rayon::join(
             || decode_idx_and_plan_fused(parsed),
@@ -1581,12 +1576,10 @@ pub fn decode_phase_stats(bytes: &[u8]) -> Result<DecodePhaseStats, &'static str
                             a.comp_type,
                             a.ncomp,
                             vc,
-                            allow_attr_inner_par,
+                            false,
                         )?;
                         if a.plan_kind == PredPlanKind::None {
-                            core::hint::black_box(
-                                finish_attr_decode(prep, vc, None, allow_attr_inner_par)?.len(),
-                            );
+                            core::hint::black_box(finish_attr_decode(prep, vc, None, false)?.len());
                             Ok(None)
                         } else {
                             Ok(Some(prep))
