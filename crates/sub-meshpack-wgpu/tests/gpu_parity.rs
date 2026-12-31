@@ -33,7 +33,12 @@ fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-fn readback_buffer(device: &wgpu::Device, queue: &wgpu::Queue, buf: &wgpu::Buffer, size: u64) -> Vec<u8> {
+fn readback_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buf: &wgpu::Buffer,
+    size: u64,
+) -> Vec<u8> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("subsmp-test-readback"),
         size: size.max(4),
@@ -189,10 +194,18 @@ fn make_palette_quad_prim(nquads: usize) -> PrimMesh {
         let x0 = (q % 32) as f32;
         let z0 = (q / 32) as f32;
         pos.extend_from_slice(&[
-            x0, 0.0, z0,
-            x0 + 1.0, 0.0, z0,
-            x0 + 1.0, 0.0, z0 + 1.0,
-            x0, 0.0, z0 + 1.0,
+            x0,
+            0.0,
+            z0,
+            x0 + 1.0,
+            0.0,
+            z0,
+            x0 + 1.0,
+            0.0,
+            z0 + 1.0,
+            x0,
+            0.0,
+            z0 + 1.0,
         ]);
         for _ in 0..4 {
             norm.extend_from_slice(&[0.0, 1.0, 0.0]);
@@ -267,7 +280,8 @@ fn gpu_unpack_matches_cpu_decode_across_all_codecs() {
     let prim1 = make_palette_quad_prim(256); // 1024 verts with PaletteF32 COLOR_0
     let mesh = make_mesh(vec![prim0, prim1]);
 
-    for (pos_bits, normal_precision) in [(16, NormalPrecision::Bits10), (14, NormalPrecision::Bits8)]
+    for (pos_bits, normal_precision) in
+        [(16, NormalPrecision::Bits10), (14, NormalPrecision::Bits8)]
     {
         let opts = EncodeOptions {
             pos_bits,
@@ -372,8 +386,8 @@ fn gpu_unpack_matches_cpu_decode_across_all_codecs() {
                         attr.name
                     );
                 } else {
-                    let elem_bytes = sub_meshpack_core::glb::comp_type_size(attr.comp_type).unwrap()
-                        * ncomp;
+                    let elem_bytes =
+                        sub_meshpack_core::glb::comp_type_size(attr.comp_type).unwrap() * ncomp;
                     for v in 0..cpu_p.vertex_count as usize {
                         let gpu_slice = &vbo_bytes[v * stride + off..v * stride + off + elem_bytes];
                         let cpu_slice = &attr.bytes[v * elem_bytes..(v + 1) * elem_bytes];
@@ -433,8 +447,12 @@ fn gpu_ring_zero_realloc_and_multi_prim_batching() {
                 normalized: false,
                 count: vcount,
                 data: QuantizedAttrData::OctNormal {
-                    qx: (0..vcount as i32).map(|i| ((i * 17) % 1023 - 511) as i16).collect(),
-                    qy: (0..vcount as i32).map(|i| ((i * 31) % 1023 - 511) as i16).collect(),
+                    qx: (0..vcount as i32)
+                        .map(|i| ((i * 17) % 1023 - 511) as i16)
+                        .collect(),
+                    qy: (0..vcount as i32)
+                        .map(|i| ((i * 31) % 1023 - 511) as i16)
+                        .collect(),
                     inv_m: 1.0 / 511.0,
                 },
             },
@@ -456,11 +474,17 @@ fn gpu_ring_zero_realloc_and_multi_prim_batching() {
             label: Some("subsmp-ring-iter"),
         });
         pipeline
-            .unpack_prim_to_gpu(&device, &queue, &mut enc, &mut ring, &prim, &layout, &dst_vbo)
+            .unpack_prim_to_gpu(
+                &device, &queue, &mut enc, &mut ring, &prim, &layout, &dst_vbo,
+            )
             .unwrap();
         queue.submit(std::iter::once(enc.finish()));
     }
-    assert_eq!(ring.realloc_count(), 0, "expected zero GPU buffer reallocs when capacity fits");
+    assert_eq!(
+        ring.realloc_count(),
+        0,
+        "expected zero GPU buffer reallocs when capacity fits"
+    );
 
     // Verify too-small VBO and non-STORAGE VBO are rejected cleanly without GPU validation error.
     let small_vbo = device.create_buffer(&wgpu::BufferDescriptor {
@@ -482,7 +506,15 @@ fn gpu_ring_zero_realloc_and_multi_prim_batching() {
         .unpack_prim_to_gpu(&device, &queue, &mut enc, &mut ring, &prim, &layout, &small_vbo)
         .is_err());
     assert!(pipeline
-        .unpack_prim_to_gpu(&device, &queue, &mut enc, &mut ring, &prim, &layout, &non_storage_vbo)
+        .unpack_prim_to_gpu(
+            &device,
+            &queue,
+            &mut enc,
+            &mut ring,
+            &prim,
+            &layout,
+            &non_storage_vbo
+        )
         .is_err());
 
     // Multi-primitive mesh with 5 prims on a 2-slot ring tests automatic submission batching!
@@ -498,13 +530,21 @@ fn gpu_ring_zero_realloc_and_multi_prim_batching() {
         .unwrap();
     assert_eq!(gpu_prims.len(), 5);
     for (pi, (gp, cp)) in gpu_prims.iter().zip(cpu.prims.iter()).enumerate() {
-        let bytes = readback_buffer(&device, &queue, &gp.vertex_buffer, u64::from(gp.vertex_count) * 12);
+        let bytes = readback_buffer(
+            &device,
+            &queue,
+            &gp.vertex_buffer,
+            u64::from(gp.vertex_count) * 12,
+        );
         let cpu_pos = &cp.attrs[0].bytes;
         assert_eq!(bytes.len(), cpu_pos.len());
         for i in 0..(bytes.len() / 4) {
             let gf = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
             let cf = f32::from_le_bytes(cpu_pos[i * 4..i * 4 + 4].try_into().unwrap());
-            assert!((gf - cf).abs() < 1e-5, "multi-prim {pi} float {i}: {gf} vs {cf}");
+            assert!(
+                (gf - cf).abs() < 1e-5,
+                "multi-prim {pi} float {i}: {gf} vs {cf}"
+            );
         }
     }
 }

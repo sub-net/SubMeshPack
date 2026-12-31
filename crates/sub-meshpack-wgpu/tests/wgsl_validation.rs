@@ -8,12 +8,8 @@ fn validate_module(
     expected_eps: &[&str],
     expected_wg_size: [u32; 3],
 ) {
-    let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|err| {
-        panic!(
-            "WGSL parse failed for {name}:\n{}",
-            err.emit_to_string(src)
-        )
-    });
+    let module = naga::front::wgsl::parse_str(src)
+        .unwrap_or_else(|err| panic!("WGSL parse failed for {name}:\n{}", err.emit_to_string(src)));
     let info = validator.validate(&module).unwrap_or_else(|err| {
         panic!(
             "WGSL validation failed for {name}:\n{}",

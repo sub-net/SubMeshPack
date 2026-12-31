@@ -97,8 +97,8 @@ fn parse_encode_options(args: &[String]) -> Result<(EncodeOptions, Vec<String>),
                     .ok_or("--normal-bits requires a value")?
                     .parse()
                     .map_err(|_| "--normal-bits must be 8 or 10")?;
-                opts.normal_precision = NormalPrecision::from_bits(v)
-                    .map_err(|_| "--normal-bits must be 8 or 10")?;
+                opts.normal_precision =
+                    NormalPrecision::from_bits(v).map_err(|_| "--normal-bits must be 8 or 10")?;
             }
             "--meshlets" => {
                 opts.index_mode = IndexMode::Meshlets;
@@ -383,7 +383,11 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
     println!("=== measure {path} ===");
     println!(
         "profile pos_bits={} normal_bits={} index_mode={:?} global_grid={} recoil_splits={}",
-        hdr.pos_bits, hdr.normal_bits, opts.index_mode, hdr.global_grid(), opts.recoil.num_splits
+        hdr.pos_bits,
+        hdr.normal_bits,
+        opts.index_mode,
+        hdr.global_grid(),
+        opts.recoil.num_splits
     );
     println!("raw_bytes {}", glb.len());
     println!("mesh_bytes {}", mesh.mesh_bytes);
@@ -440,7 +444,10 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
         println!("recoil_stream_bytes {}", recoil_buf.len());
         println!("recoil_1split_ms {recoil_1_ms:.4}");
         println!("recoil_16split_ms {recoil_16_ms:.4}");
-        println!("recoil_speedup {:.2}x", recoil_1_ms / recoil_16_ms.max(1e-9));
+        println!(
+            "recoil_speedup {:.2}x",
+            recoil_1_ms / recoil_16_ms.max(1e-9)
+        );
     }
 
     println!("counts_ok {}", err.counts_ok);
@@ -457,7 +464,10 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
         mesh.scene_stats.skin_count,
         mesh.scene_stats.animation_count,
     );
-    println!("beats_extracted_mesh_size {}", mesh_packed_bytes < extracted.len());
+    println!(
+        "beats_extracted_mesh_size {}",
+        mesh_packed_bytes < extracted.len()
+    );
     println!("beats_raw_size {}", total_packed_bytes < glb.len());
     println!("faster_than_raw_read {}", decode_mesh_ms < raw_read_ms);
 
@@ -492,7 +502,9 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
         None => println!("zstd19_glb unavailable"),
     }
     if !err.counts_ok || !err.indices_ok || !err.int_attrs_ok {
-        return Err(format!("measure failed counts/indices/int_attrs for {path}"));
+        return Err(format!(
+            "measure failed counts/indices/int_attrs for {path}"
+        ));
     }
     Ok(())
 }
@@ -814,7 +826,10 @@ mod tests {
             }],
             scene: None,
         };
-        assert_eq!(extract_mesh_bytes(&mesh), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(
+            extract_mesh_bytes(&mesh),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        );
     }
 
     #[test]

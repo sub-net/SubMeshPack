@@ -186,7 +186,11 @@ impl RawIndexFmt for FmtU32 {
 }
 
 #[inline]
-fn resolve_max_val(comp_max: u32, vertex_bound: Option<u32>, count: usize) -> Result<u32, &'static str> {
+fn resolve_max_val(
+    comp_max: u32,
+    vertex_bound: Option<u32>,
+    count: usize,
+) -> Result<u32, &'static str> {
     match vertex_bound {
         None => Ok(comp_max),
         Some(0) => {
@@ -750,7 +754,10 @@ fn decode_delta_loop<F: RawIndexFmt, const NEED_U32: bool>(
     deltas: &mut [u32],
     max_val: u32,
 ) -> Result<Vec<u8>, &'static str> {
-    let raw_len = deltas.len().checked_mul(F::ELEM_SIZE).ok_or("idx overflow")?;
+    let raw_len = deltas
+        .len()
+        .checked_mul(F::ELEM_SIZE)
+        .ok_or("idx overflow")?;
     let mut raw = try_vec_zeroed(raw_len, 0u8)?;
     let mut prev = 0u32;
     let mut max_seen = 0u32;
@@ -878,9 +885,7 @@ impl MeshletEdgeMap {
                 let deg = tri_nbrs[ti];
                 let better = match best {
                     None => true,
-                    Some((_, _, b_pm1, b_deg)) => {
-                        (pm1 && !b_pm1) || (pm1 == b_pm1 && deg < b_deg)
-                    }
+                    Some((_, _, b_pm1, b_deg)) => (pm1 && !b_pm1) || (pm1 == b_pm1 && deg < b_deg),
                 };
                 if better {
                     best = Some((ti, v, pm1, deg));
@@ -1776,9 +1781,7 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
                         0 => (pred + 1) & 63,
                         1 => pred.wrapping_sub(1) & 63,
                         _ => {
-                            let d = *local_deltas
-                                .get(delta_idx)
-                                .ok_or("idx meshlet delta eof")?;
+                            let d = *local_deltas.get(delta_idx).ok_or("idx meshlet delta eof")?;
                             delta_idx += 1;
                             pred.wrapping_add(d) & 63
                         }
@@ -1799,10 +1802,9 @@ fn decode_meshlet_strip_loop<F: RawIndexFmt, const NEED_U32: bool>(
                     if s >= bhead {
                         return Err("idx meshlet branch");
                     }
-                    let (e0, e1) = branch_edges[bhead.wrapping_sub(1).wrapping_sub(s) & (BRANCH_SLOTS - 1)];
-                    let d = *local_deltas
-                        .get(delta_idx)
-                        .ok_or("idx meshlet delta eof")?;
+                    let (e0, e1) =
+                        branch_edges[bhead.wrapping_sub(1).wrapping_sub(s) & (BRANCH_SLOTS - 1)];
+                    let d = *local_deltas.get(delta_idx).ok_or("idx meshlet delta eof")?;
                     delta_idx += 1;
                     let v = e0.wrapping_add(d) & 63;
                     if v >= vc_u8 {
@@ -3311,14 +3313,9 @@ mod tests {
         )
         .unwrap();
         let p_delta = encode_delta(&grid, recoil);
-        let (c_auto, p_auto, em_auto) = encode_indices_with_options(
-            &raw,
-            COMP_U32,
-            DRAW_TRIANGLES,
-            IndexMode::Auto,
-            recoil,
-        )
-        .unwrap();
+        let (c_auto, p_auto, em_auto) =
+            encode_indices_with_options(&raw, COMP_U32, DRAW_TRIANGLES, IndexMode::Auto, recoil)
+                .unwrap();
 
         let min_len = p_fifo.len().min(p_mesh.len()).min(p_delta.len());
         assert_eq!(p_auto.len(), min_len);
@@ -3328,14 +3325,9 @@ mod tests {
 
         // On a tiny 1-triangle mesh, Auto should pick IDX_DELTA (smallest header overhead).
         let tiny = pack_u16(&[0, 1, 2]);
-        let (c_tiny, p_tiny, em_tiny) = encode_indices_with_options(
-            &tiny,
-            COMP_U16,
-            DRAW_TRIANGLES,
-            IndexMode::Auto,
-            recoil,
-        )
-        .unwrap();
+        let (c_tiny, p_tiny, em_tiny) =
+            encode_indices_with_options(&tiny, COMP_U16, DRAW_TRIANGLES, IndexMode::Auto, recoil)
+                .unwrap();
         assert_eq!(c_tiny, IDX_DELTA);
         let (_, dec_tiny) = decode_indices(c_tiny, &p_tiny, COMP_U16, 3).unwrap();
         assert_eq!(dec_tiny, em_tiny);
@@ -3453,26 +3445,27 @@ mod tests {
 
         // Crafted 1-meshlet, 1-tri payload with invalid vc (> 3 * tc), invalid cmd (15),
         // non-restart first cmd (0), out-of-range local vertex, and u32 gap overflow.
-        let build_crafted = |vc: u8, tc: u8, base: u32, gaps: &[u32], cmds: &[u8], deltas: &[u8]| {
-            let mut p = Vec::new();
-            write_u32_le(&mut p, 1); // 1 meshlet
-            p.push(0); // raw hdr
-            write_u32_le(&mut p, 2);
-            p.push(vc);
-            p.push(tc);
-            encode_u32s_with_recoil(&[zigzag_i32(base as i32)], &mut p, RecoilConfig::auto());
-            encode_u32s_with_recoil(gaps, &mut p, RecoilConfig::auto());
-            p.push(0); // raw cmds
-            write_u32_le(&mut p, cmds.len() as u32);
-            p.extend_from_slice(cmds);
-            write_u32_le(&mut p, deltas.len() as u32);
-            if !deltas.is_empty() {
-                p.push(0); // raw deltas
+        let build_crafted =
+            |vc: u8, tc: u8, base: u32, gaps: &[u32], cmds: &[u8], deltas: &[u8]| {
+                let mut p = Vec::new();
+                write_u32_le(&mut p, 1); // 1 meshlet
+                p.push(0); // raw hdr
+                write_u32_le(&mut p, 2);
+                p.push(vc);
+                p.push(tc);
+                encode_u32s_with_recoil(&[zigzag_i32(base as i32)], &mut p, RecoilConfig::auto());
+                encode_u32s_with_recoil(gaps, &mut p, RecoilConfig::auto());
+                p.push(0); // raw cmds
+                write_u32_le(&mut p, cmds.len() as u32);
+                p.extend_from_slice(cmds);
                 write_u32_le(&mut p, deltas.len() as u32);
-                p.extend_from_slice(deltas);
-            }
-            p
-        };
+                if !deltas.is_empty() {
+                    p.push(0); // raw deltas
+                    write_u32_le(&mut p, deltas.len() as u32);
+                    p.extend_from_slice(deltas);
+                }
+                p
+            };
 
         // Valid baseline crafted 1-tri meshlet.
         let ok_p = build_crafted(3, 1, 0, &[0, 0], &[CMD_RESTART], &[0, 1, 2]);
@@ -3580,7 +3573,11 @@ mod tests {
                             if u != v {
                                 let (lo, hi) = if u < v { (u, v) } else { (v, u) };
                                 let (clo, chi, copp) = edge_cache[edge_hash(lo, hi)];
-                                if clo == lo && chi == hi && copp < vertex_count && seen[copp as usize] {
+                                if clo == lo
+                                    && chi == hi
+                                    && copp < vertex_count
+                                    && seen[copp as usize]
+                                {
                                     para = Some(copp);
                                 }
                             }
@@ -3696,10 +3693,15 @@ mod tests {
                 assert_eq!(r_b, r_full);
                 assert!(idx_b.is_empty());
 
-                assert!(
-                    decode_indices_bounded(codec, &payload, comp_type, count, vcount - 1, false)
-                        .is_err()
-                );
+                assert!(decode_indices_bounded(
+                    codec,
+                    &payload,
+                    comp_type,
+                    count,
+                    vcount - 1,
+                    false
+                )
+                .is_err());
                 assert!(
                     decode_indices_bounded(codec, &payload, comp_type, count, 0, true).is_err()
                 );
@@ -3783,28 +3785,30 @@ mod tests {
 
     #[test]
     fn fused_prepare_and_finish_bit_identical_all_codecs_and_modes() {
-        let assert_fused_parity = |codec: u8, payload: &[u8], comp_type: u32, count: u32, vcount: u32| {
-            let (exp_raw, exp_idx) =
-                decode_indices_bounded(codec, payload, comp_type, count, vcount, true).unwrap();
-            let exp_full = build_pred_plan_bounded(&exp_idx, vcount);
-            let exp_nbr = build_pred_plan_neighbor_bounded(&exp_idx, vcount);
+        let assert_fused_parity =
+            |codec: u8, payload: &[u8], comp_type: u32, count: u32, vcount: u32| {
+                let (exp_raw, exp_idx) =
+                    decode_indices_bounded(codec, payload, comp_type, count, vcount, true).unwrap();
+                let exp_full = build_pred_plan_bounded(&exp_idx, vcount);
+                let exp_nbr = build_pred_plan_neighbor_bounded(&exp_idx, vcount);
 
-            for allow_par in [false, true] {
-                for (mode, exp_plan) in [
-                    (IndexPlanMode::None, &None),
-                    (IndexPlanMode::Neighbor, &exp_nbr),
-                    (IndexPlanMode::Full, &exp_full),
-                ] {
-                    let prep =
-                        prepare_indices_decode_with_par(codec, payload, comp_type, count, allow_par)
-                            .unwrap();
-                    let (got_raw, got_plan) =
-                        finish_indices_with_plan(prep, vcount, mode).unwrap();
-                    assert_eq!(got_raw, exp_raw);
-                    assert_eq!(&got_plan, exp_plan);
+                for allow_par in [false, true] {
+                    for (mode, exp_plan) in [
+                        (IndexPlanMode::None, &None),
+                        (IndexPlanMode::Neighbor, &exp_nbr),
+                        (IndexPlanMode::Full, &exp_full),
+                    ] {
+                        let prep = prepare_indices_decode_with_par(
+                            codec, payload, comp_type, count, allow_par,
+                        )
+                        .unwrap();
+                        let (got_raw, got_plan) =
+                            finish_indices_with_plan(prep, vcount, mode).unwrap();
+                        assert_eq!(got_raw, exp_raw);
+                        assert_eq!(&got_plan, exp_plan);
+                    }
                 }
-            }
-        };
+            };
 
         let recoil = RecoilConfig::auto();
 
@@ -3816,13 +3820,26 @@ mod tests {
         // 2. u8 / u16 / u32 across IDX_FIFO_HWM, IDX_MESHLET_STRIP, and IDX_DELTA (triangles),
         //    both exact vertex_count and extra unvisited vertices.
         let tris_u8 = vec![0u8, 1, 2, 2, 1, 3, 3, 1, 4, 4, 2, 0];
-        let tris_u16: Vec<u16> = make_grid_tris(14, 14).into_iter().map(|v| v as u16).collect();
+        let tris_u16: Vec<u16> = make_grid_tris(14, 14)
+            .into_iter()
+            .map(|v| v as u16)
+            .collect();
         let tris_u32 = make_grid_tris(16, 16);
 
         let typed_cases: Vec<(u32, Vec<u8>, u32, u32)> = vec![
             (COMP_U8, tris_u8.clone(), tris_u8.len() as u32, 5),
-            (COMP_U16, pack_u16(&tris_u16), tris_u16.len() as u32, 15 * 15),
-            (COMP_U32, pack_u32(&tris_u32), tris_u32.len() as u32, 17 * 17),
+            (
+                COMP_U16,
+                pack_u16(&tris_u16),
+                tris_u16.len() as u32,
+                15 * 15,
+            ),
+            (
+                COMP_U32,
+                pack_u32(&tris_u32),
+                tris_u32.len() as u32,
+                17 * 17,
+            ),
         ];
 
         for (comp_type, raw, count, min_vc) in typed_cases {
@@ -3835,7 +3852,11 @@ mod tests {
                 assert_fused_parity(codec, &payload, comp_type, count, min_vc + 19);
 
                 // Out-of-bounds vertex_count and vertex_count == 0 must fail identically.
-                for mode in [IndexPlanMode::None, IndexPlanMode::Neighbor, IndexPlanMode::Full] {
+                for mode in [
+                    IndexPlanMode::None,
+                    IndexPlanMode::Neighbor,
+                    IndexPlanMode::Full,
+                ] {
                     let prep_oob =
                         prepare_indices_decode_with_par(codec, &payload, comp_type, count, false)
                             .unwrap();
@@ -3868,7 +3889,11 @@ mod tests {
             assert_fused_parity(codec, &payload, comp_type, count, min_vc);
             assert_fused_parity(codec, &payload, comp_type, count, min_vc + 13);
 
-            for mode in [IndexPlanMode::None, IndexPlanMode::Neighbor, IndexPlanMode::Full] {
+            for mode in [
+                IndexPlanMode::None,
+                IndexPlanMode::Neighbor,
+                IndexPlanMode::Full,
+            ] {
                 let prep_oob =
                     prepare_indices_decode_with_par(codec, &payload, comp_type, count, false)
                         .unwrap();
@@ -3962,8 +3987,7 @@ mod tests {
             recoil,
         )
         .unwrap();
-        let prep =
-            prepare_indices_decode_with_par(c_tiny, &p_tiny, COMP_U8, 3, false).unwrap();
+        let prep = prepare_indices_decode_with_par(c_tiny, &p_tiny, COMP_U8, 3, false).unwrap();
         let (got_raw, got_plan) =
             finish_indices_with_plan(prep, (MAX_ELEMS as u32) + 1, IndexPlanMode::Full).unwrap();
         assert_eq!(got_raw, tiny);

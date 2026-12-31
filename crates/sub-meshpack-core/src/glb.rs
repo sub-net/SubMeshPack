@@ -283,10 +283,7 @@ pub fn parse_glb(data: &[u8]) -> Result<GlbMesh, &'static str> {
     let mut mesh_bytes = 0usize;
     let mut other_view_bytes = 0usize;
     for (bv_i, bv) in buffer_views.iter().enumerate() {
-        let len = bv
-            .get("byteLength")
-            .and_then(Json::as_usize)
-            .unwrap_or(0);
+        let len = bv.get("byteLength").and_then(Json::as_usize).unwrap_or(0);
         if is_mesh_bv[bv_i] {
             mesh_bytes = mesh_bytes.saturating_add(len);
         }

@@ -522,7 +522,11 @@ pub(crate) fn dequantize_aos<const N: usize>(
     // reuse chunked SoA SIMD path on targets with SIMD, or direct scalar otherwise.
     #[cfg(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     {
@@ -555,7 +559,11 @@ pub(crate) fn dequantize_aos<const N: usize>(
     }
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -677,9 +685,7 @@ unsafe fn dequantize_aos_avx2<const N: usize>(
                 scales[3],
             );
             if decorr {
-                let shuf_r = _mm_setr_epi8(
-                    -1, -1, 0, 1, 0, 1, -1, -1, -1, -1, 8, 9, 8, 9, -1, -1,
-                );
+                let shuf_r = _mm_setr_epi8(-1, -1, 0, 1, 0, 1, -1, -1, -1, -1, 8, 9, 8, 9, -1, -1);
                 let m = mask as i16;
                 let vmask_rgb = _mm_setr_epi16(-1, m, m, -1, -1, m, m, -1);
                 let mut k = 0usize;
@@ -1174,7 +1180,8 @@ pub(crate) fn oct_decode_unit(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]
 
 pub(crate) fn oct_decode_unit_scalar(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8]) {
     for ((&x_q, &y_q), dst) in qx.iter().zip(qy.iter()).zip(out.chunks_exact_mut(12)) {
-        let (x, y, z) = crate::attr_codec::oct_decode_unit_one(i32::from(x_q), i32::from(y_q), inv_m);
+        let (x, y, z) =
+            crate::attr_codec::oct_decode_unit_one(i32::from(x_q), i32::from(y_q), inv_m);
         dst[0..4].copy_from_slice(&x.to_le_bytes());
         dst[4..8].copy_from_slice(&y.to_le_bytes());
         dst[8..12].copy_from_slice(&z.to_le_bytes());
@@ -1261,7 +1268,11 @@ pub(crate) fn oct_decode_unit_pairs(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u
     }
 
     #[cfg(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     {
@@ -1284,7 +1295,11 @@ pub(crate) fn oct_decode_unit_pairs(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u
         }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ),
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
@@ -1295,7 +1310,8 @@ pub(crate) fn oct_decode_unit_pairs(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u
 #[allow(dead_code)]
 pub(crate) fn oct_decode_unit_pairs_scalar(pairs: &[[i16; 2]], inv_m: f32, out: &mut [u8]) {
     for (&[x_q, y_q], dst) in pairs.iter().zip(out.chunks_exact_mut(12)) {
-        let (x, y, z) = crate::attr_codec::oct_decode_unit_one(i32::from(x_q), i32::from(y_q), inv_m);
+        let (x, y, z) =
+            crate::attr_codec::oct_decode_unit_one(i32::from(x_q), i32::from(y_q), inv_m);
         dst[0..4].copy_from_slice(&x.to_le_bytes());
         dst[4..8].copy_from_slice(&y.to_le_bytes());
         dst[8..12].copy_from_slice(&z.to_le_bytes());
@@ -1398,14 +1414,13 @@ unsafe fn oct_decode_unit_neon(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8
             let z = vsubq_f32(vsubq_f32(vone, vabsq_f32(x)), vabsq_f32(y));
             let t = vmaxq_f32(vzero, vnegq_f32(z));
             let tu = vreinterpretq_u32_f32(t);
-            let dx = vreinterpretq_f32_u32(vorrq_u32(tu, vandq_u32(vreinterpretq_u32_f32(x), vsign)));
-            let dy = vreinterpretq_f32_u32(vorrq_u32(tu, vandq_u32(vreinterpretq_u32_f32(y), vsign)));
+            let dx =
+                vreinterpretq_f32_u32(vorrq_u32(tu, vandq_u32(vreinterpretq_u32_f32(x), vsign)));
+            let dy =
+                vreinterpretq_f32_u32(vorrq_u32(tu, vandq_u32(vreinterpretq_u32_f32(y), vsign)));
             x = vsubq_f32(x, dx);
             y = vsubq_f32(y, dy);
-            let len2 = vaddq_f32(
-                vaddq_f32(vmulq_f32(x, x), vmulq_f32(y, y)),
-                vmulq_f32(z, z),
-            );
+            let len2 = vaddq_f32(vaddq_f32(vmulq_f32(x, x), vmulq_f32(y, y)), vmulq_f32(z, z));
             let mut r = vrsqrteq_f32(len2);
             r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(len2, r), r));
             r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(len2, r), r));
@@ -1460,10 +1475,7 @@ unsafe fn oct_decode_unit_wasm(qx: &[i16], qy: &[i16], inv_m: f32, out: &mut [u8
             let t = f32x4_pmax(vzero, f32x4_neg(z));
             x = f32x4_sub(x, v128_or(t, v128_and(x, vsign)));
             y = f32x4_sub(y, v128_or(t, v128_and(y, vsign)));
-            let len2 = f32x4_add(
-                f32x4_add(f32x4_mul(x, x), f32x4_mul(y, y)),
-                f32x4_mul(z, z),
-            );
+            let len2 = f32x4_add(f32x4_add(f32x4_mul(x, x), f32x4_mul(y, y)), f32x4_mul(z, z));
             let x2 = f32x4_mul(vhalf, len2);
             let mut r = u32x4_sub(vmagic, u32x4_shr(len2, 1));
             r = f32x4_mul(r, f32x4_sub(vthree_halves, f32x4_mul(x2, f32x4_mul(r, r))));
@@ -1684,7 +1696,9 @@ unsafe fn prefix_sum_u16_wrapping_avx2(vals: &mut [u16], init: u16) -> (usize, u
         return (0, init);
     }
 
-    let shuf_last_128 = _mm_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
+    let shuf_last_128 = _mm_setr_epi8(
+        14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+    );
     let zero = _mm256_setzero_si256();
     let mut carry = _mm256_set1_epi16(init as i16);
     let ptr = vals.as_mut_ptr();
@@ -2016,7 +2030,12 @@ mod tests {
 
                 // N = 2
                 let q2: Vec<[u16; 2]> = (0..count)
-                    .map(|k| [((k * 317 + 19) as u16) & mask, ((k * 733 + 5) as u16) & mask])
+                    .map(|k| {
+                        [
+                            ((k * 317 + 19) as u16) & mask,
+                            ((k * 733 + 5) as u16) & mask,
+                        ]
+                    })
                     .collect();
                 let mut got = vec![0u8; count * 8];
                 let mut exp = vec![0u8; count * 8];
@@ -2086,11 +2105,7 @@ mod tests {
                 let mut exp = vec![0u8; count * 12];
                 oct_decode_unit_pairs(&pairs, inv_m, &mut got);
                 oct_decode_unit_pairs_scalar(&pairs, inv_m, &mut exp);
-                for (i, (g, e)) in got
-                    .chunks_exact(4)
-                    .zip(exp.chunks_exact(4))
-                    .enumerate()
-                {
+                for (i, (g, e)) in got.chunks_exact(4).zip(exp.chunks_exact(4)).enumerate() {
                     let gf = f32::from_le_bytes(g.try_into().unwrap());
                     let ef = f32::from_le_bytes(e.try_into().unwrap());
                     assert!(

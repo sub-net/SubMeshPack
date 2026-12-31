@@ -926,11 +926,7 @@ pub fn decode_gpu_meshlets_cpu(
         let tcount = desc.triangle_count();
         let bits_per_vert = bx + by + bz;
         let pos_words = (vcount * bits_per_vert).div_ceil(32) as usize;
-        let norm_words = if pack.has_normals {
-            vcount as usize
-        } else {
-            0
-        };
+        let norm_words = if pack.has_normals { vcount as usize } else { 0 };
 
         let base_word = desc.payload_word_off as usize;
         let pos_slice = &pack.payload_words[base_word..base_word + pos_words];
@@ -1061,7 +1057,8 @@ pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static 
     for c in &mut grid_step {
         *c = f32::from_bits(read_u32_le(bytes, &mut i)?);
     }
-    let meshlet_count = usize::try_from(read_u32_le(bytes, &mut i)?).map_err(|_| "meshlet count")?;
+    let meshlet_count =
+        usize::try_from(read_u32_le(bytes, &mut i)?).map_err(|_| "meshlet count")?;
     let payload_word_count =
         usize::try_from(read_u32_le(bytes, &mut i)?).map_err(|_| "payload words")?;
     let total_vertices = read_u32_le(bytes, &mut i)?;
@@ -1090,7 +1087,9 @@ pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static 
     };
 
     let mut meshlets = Vec::new();
-    meshlets.try_reserve_exact(meshlet_count).map_err(|_| "oom")?;
+    meshlets
+        .try_reserve_exact(meshlet_count)
+        .map_err(|_| "oom")?;
     for chunk in body[..desc_bytes].chunks_exact(64) {
         let arr: &[u8; 64] = chunk.try_into().unwrap();
         meshlets.push(GpuMeshletDesc::from_le_bytes(arr));
@@ -1241,16 +1240,7 @@ fn add_tri_to_meshlet(
                 let room = MESHLET_MAX_CANDS - cands.len();
                 let cap = MESHLET_HUB_PUSH_CAP.min(room);
                 push_vertex_candidates(
-                    vu,
-                    v_tris,
-                    v_start,
-                    v_end,
-                    v_cursor,
-                    tri_used,
-                    cand_stamp,
-                    stamp,
-                    cands,
-                    cap,
+                    vu, v_tris, v_start, v_end, v_cursor, tri_used, cand_stamp, stamp, cands, cap,
                 );
             }
         }
@@ -1767,7 +1757,10 @@ mod tests {
                 idx_u32.len() as u32,
             ),
             5123 => (
-                idx_u32.iter().flat_map(|&v| (v as u16).to_le_bytes()).collect(),
+                idx_u32
+                    .iter()
+                    .flat_map(|&v| (v as u16).to_le_bytes())
+                    .collect(),
                 vcount as u32,
                 pos,
                 norm,
@@ -1936,13 +1929,18 @@ mod tests {
 
             // Track decoded bit-exact positions per quantized grid key to confirm zero seams
             // among duplicated boundary vertices across different meshlets.
-            let mut seen_by_src_vert: Vec<Option<[u32; 3]>> = vec![None; prim.vertex_count as usize];
+            let mut seen_by_src_vert: Vec<Option<[u32; 3]>> =
+                vec![None; prim.vertex_count as usize];
             let mut boundary_shared_checks = 0usize;
 
             // Match decoded triangles against source positions by checking every vertex against
             // its bounding sphere and checking seam duplication across meshlets.
             for desc in &pack.meshlets {
-                let c = [desc.bound_sphere[0], desc.bound_sphere[1], desc.bound_sphere[2]];
+                let c = [
+                    desc.bound_sphere[0],
+                    desc.bound_sphere[1],
+                    desc.bound_sphere[2],
+                ];
                 let r = desc.bound_sphere[3];
                 let vo = desc.vertex_out_off as usize;
                 let vc = desc.vertex_count() as usize;
@@ -1995,7 +1993,10 @@ mod tests {
                     let iy = (((p[1] + 1.5) / 0.25) + 0.5) as usize;
                     let sv = iy * 25 + ix;
                     let bits = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
-                    assert_eq!(bits, expected_bits[sv], "quantized grid mismatch at sv={sv}");
+                    assert_eq!(
+                        bits, expected_bits[sv],
+                        "quantized grid mismatch at sv={sv}"
+                    );
                     if let Some(prev) = seen_by_src_vert[sv] {
                         assert_eq!(prev, bits, "SEAM CRACK at shared vertex {sv}");
                         boundary_shared_checks += 1;
@@ -2049,7 +2050,10 @@ mod tests {
             }
         }
         assert!(visible > 0, "expected front meshlets visible");
-        assert!(culled > 0, "expected back-facing sphere meshlets cone-culled");
+        assert!(
+            culled > 0,
+            "expected back-facing sphere meshlets cone-culled"
+        );
 
         // Half-space frustum plane `x >= 0` (`[1, 0, 0, 0]`) must cull meshlets strictly in x < 0.
         let half_frustum = [
@@ -2072,7 +2076,10 @@ mod tests {
                 f_culled += 1;
             }
         }
-        assert!(f_vis > 0 && f_culled > 0, "frustum should split sphere meshlets");
+        assert!(
+            f_vis > 0 && f_culled > 0,
+            "frustum should split sphere meshlets"
+        );
     }
 
     #[test]
@@ -2100,7 +2107,10 @@ mod tests {
         let norms = n0.unwrap();
         for n in &norms {
             let len = libm_sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-            assert!((len - 1.0).abs() < 1e-5, "non-unit decoded normal len={len}");
+            assert!(
+                (len - 1.0).abs() < 1e-5,
+                "non-unit decoded normal len={len}"
+            );
         }
     }
 
@@ -2116,18 +2126,30 @@ mod tests {
         // Bad mode
         let mut bad_mode = prim.clone();
         bad_mode.mode = 1;
-        assert_eq!(build_gpu_meshlets(&bad_mode, 14).unwrap_err(), "meshlet mode");
+        assert_eq!(
+            build_gpu_meshlets(&bad_mode, 14).unwrap_err(),
+            "meshlet mode"
+        );
 
         // Bad magic / truncated wire
-        assert_eq!(decode_gpu_meshlet_pack(b"NOPE").unwrap_err(), "meshlet magic");
+        assert_eq!(
+            decode_gpu_meshlet_pack(b"NOPE").unwrap_err(),
+            "meshlet magic"
+        );
         let mut wire = encode_gpu_meshlet_pack(&pack);
         wire[4] = 99;
-        assert_eq!(decode_gpu_meshlet_pack(&wire).unwrap_err(), "meshlet version");
+        assert_eq!(
+            decode_gpu_meshlet_pack(&wire).unwrap_err(),
+            "meshlet version"
+        );
 
         // Corrupt descriptor payload OOB
         let mut bad_pack = pack.clone();
         bad_pack.meshlets[0].payload_word_off = bad_pack.payload_words.len() as u32;
-        assert_eq!(decode_gpu_meshlets_cpu(&bad_pack).unwrap_err(), "payload oob");
+        assert_eq!(
+            decode_gpu_meshlets_cpu(&bad_pack).unwrap_err(),
+            "payload oob"
+        );
 
         // Corrupt vertex count > 64
         let mut bad_vc = pack.clone();
@@ -2139,7 +2161,10 @@ mod tests {
             65,
             bad_vc.meshlets[0].triangle_count(),
         );
-        assert_eq!(decode_gpu_meshlets_cpu(&bad_vc).unwrap_err(), "meshlet vcount");
+        assert_eq!(
+            decode_gpu_meshlets_cpu(&bad_vc).unwrap_err(),
+            "meshlet vcount"
+        );
 
         // Corrupt local index >= vcount (caught by shared validate_gpu_meshlet_pack!)
         let mut bad_idx = pack.clone();
@@ -2147,14 +2172,23 @@ mod tests {
         let pos_w = (d0.vertex_count() * (d0.bx() + d0.by() + d0.bz())).div_ceil(32) as usize;
         let idx_off = d0.payload_word_off as usize + pos_w + d0.vertex_count() as usize;
         bad_idx.payload_words[idx_off] |= 0xFF;
-        assert_eq!(validate_gpu_meshlet_pack(&bad_idx).unwrap_err(), "local idx oob");
-        assert_eq!(decode_gpu_meshlets_cpu(&bad_idx).unwrap_err(), "local idx oob");
+        assert_eq!(
+            validate_gpu_meshlet_pack(&bad_idx).unwrap_err(),
+            "local idx oob"
+        );
+        assert_eq!(
+            decode_gpu_meshlets_cpu(&bad_idx).unwrap_err(),
+            "local idx oob"
+        );
 
         // Corrupt octahedral normal out of [-511, 511] (caught by validate_gpu_meshlet_pack)
         let mut bad_oct = pack.clone();
         let norm_off = d0.payload_word_off as usize + pos_w;
         bad_oct.payload_words[norm_off] = 600u32;
-        assert_eq!(validate_gpu_meshlet_pack(&bad_oct).unwrap_err(), "oct range");
+        assert_eq!(
+            validate_gpu_meshlet_pack(&bad_oct).unwrap_err(),
+            "oct range"
+        );
 
         // Overlapping vertex_out_off / index_out_off across meshlets rejected
         let multi = make_grid_prim(16, 16, true, 5123);
@@ -2162,11 +2196,17 @@ mod tests {
         assert!(multi_pack.meshlets.len() >= 2);
         let mut overlap_v = multi_pack.clone();
         overlap_v.meshlets[1].vertex_out_off = 0;
-        assert_eq!(validate_gpu_meshlet_pack(&overlap_v).unwrap_err(), "vertex out overlap");
+        assert_eq!(
+            validate_gpu_meshlet_pack(&overlap_v).unwrap_err(),
+            "vertex out overlap"
+        );
 
         let mut overlap_i = multi_pack.clone();
         overlap_i.meshlets[1].index_out_off = 0;
-        assert_eq!(validate_gpu_meshlet_pack(&overlap_i).unwrap_err(), "index out overlap");
+        assert_eq!(
+            validate_gpu_meshlet_pack(&overlap_i).unwrap_err(),
+            "index out overlap"
+        );
 
         // Aggregate total mismatch rejected
         let mut bad_total = multi_pack.clone();
@@ -2201,7 +2241,10 @@ mod tests {
         ];
         let tris = [[0u8, 1, 2], [3, 4, 5]];
         let cone = compute_normal_cone(&pts, &tris);
-        assert!(cone[3] >= 1.0, "expected cone culling disabled, got {cone:?}");
+        assert!(
+            cone[3] >= 1.0,
+            "expected cone culling disabled, got {cone:?}"
+        );
     }
 
     #[test]
@@ -2238,7 +2281,10 @@ mod tests {
 
         // Regular SMP4 stream rejected by decode_gpu_meshlets.
         let std_wire = encode(&mesh).expect("encode std");
-        assert_eq!(decode_gpu_meshlets(&std_wire).unwrap_err(), "not gpu meshlets");
+        assert_eq!(
+            decode_gpu_meshlets(&std_wire).unwrap_err(),
+            "not gpu meshlets"
+        );
 
         let packs = decode_gpu_meshlets(&wire).expect("decode_gpu_meshlets");
         assert_eq!(packs.len(), 2);
@@ -2444,10 +2490,7 @@ mod tests {
         let mut exact_culls = 0usize;
         let mut linear_culls = 0usize;
 
-        for prim in [
-            make_sphere_prim(16, 32),
-            make_grid_prim(16, 16, true, 5123),
-        ] {
+        for prim in [make_sphere_prim(16, 32), make_grid_prim(16, 16, true, 5123)] {
             let pack = build_gpu_meshlets(&prim, 14).expect("build");
             let (dec_pos, _, dec_idx) = decode_gpu_meshlets_cpu(&pack).expect("decode");
 

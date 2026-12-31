@@ -893,7 +893,7 @@ fn check_entropy_len_bound(
     max_freq: u32,
 ) -> Result<(), &'static str> {
     let d = u64::from(PROB_SCALE - max_freq); // >= 1 since single_sym already handled
-    // 16 / log2(4096 / (4096 - d)) <= 45_500 / d (exact at d=1 is 45_426.11).
+                                              // 16 / log2(4096 / (4096 - d)) <= 45_500 / d (exact at d=1 is 45_426.11).
     let max_syms_per_word = 45_500u64.div_ceil(d);
     let cap = (total_words as u64)
         .saturating_add(initial_lanes)
@@ -996,9 +996,7 @@ fn parse_recoil_table<'a>(
             r
         };
         let nominal_sym = ((out_len as u64 * k as u64) / num_splits as u64) as i64;
-        let sym_i = nominal_sym
-            .checked_add(sym_resid)
-            .ok_or("rans split sym")?;
+        let sym_i = nominal_sym.checked_add(sym_resid).ok_or("rans split sym")?;
         if sym_i <= prev_sym as i64 || sym_i >= out_len as i64 {
             return Err("rans split sym");
         }
@@ -1142,13 +1140,7 @@ fn read_u64_136_words(src: &[u8; 136], wpos: usize) -> u64 {
 }
 
 #[inline(always)]
-fn refill_4way_u64(
-    word: u64,
-    s0: &mut u32,
-    s1: &mut u32,
-    s2: &mut u32,
-    s3: &mut u32,
-) -> usize {
+fn refill_4way_u64(word: u64, s0: &mut u32, s1: &mut u32, s2: &mut u32, s3: &mut u32) -> usize {
     #[cfg(target_feature = "bmi2")]
     {
         let f0 = u32::from(*s0 < RANS_L);
@@ -1913,8 +1905,7 @@ fn decode_4way_groups(
         let (mut s1, mut b1, mut o1) = (l1.state, l1.bpos, l1.out_pos);
         let (mut s2, mut b2, mut o2) = (l2.state, l2.bpos, l2.out_pos);
         let (mut s3, mut b3, mut o3) = (l3.state, l3.bpos, l3.out_pos);
-        let (end_b0, end_b1, end_b2, end_b3) =
-            (l0.end_bpos, l1.end_bpos, l2.end_bpos, l3.end_bpos);
+        let (end_b0, end_b1, end_b2, end_b3) = (l0.end_bpos, l1.end_bpos, l2.end_bpos, l3.end_bpos);
 
         // Tier 1: zero-bounds-check 64-symbol blocks (16 x 4-step u64 batches = 256 syms/block)
         // staged through a 256-byte stack buffer to avoid 4K aliasing and GPR spills.
@@ -2493,10 +2484,7 @@ mod avx2 {
                             v_zero,
                             v_16_lo,
                         );
-                        p = _mm256_or_si256(
-                            p,
-                            _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)),
-                        );
+                        p = _mm256_or_si256(p, _mm256_slli_epi32::<8>(_mm256_and_si256(e1, v_ff)));
 
                         let e2 = step_8way_avx2_u64::<true>(
                             &mut s,
@@ -2509,10 +2497,7 @@ mod avx2 {
                             v_zero,
                             v_16_lo,
                         );
-                        p = _mm256_or_si256(
-                            p,
-                            _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)),
-                        );
+                        p = _mm256_or_si256(p, _mm256_slli_epi32::<16>(_mm256_and_si256(e2, v_ff)));
 
                         let e3 = step_8way_avx2_u64::<false>(
                             &mut s,
@@ -3003,8 +2988,7 @@ mod avx2 {
                 let mut drained = false;
                 for i in 0..8 {
                     if lanes[i].rem_syms > 0
-                        && (lanes[i].rem_syms < 4
-                            || stream.len().saturating_sub(lanes[i].bpos) < 8)
+                        && (lanes[i].rem_syms < 4 || stream.len().saturating_sub(lanes[i].bpos) < 8)
                     {
                         lanes[i].drain_current_split(stream, lut, outs[i])?;
                         drained = true;
@@ -3086,8 +3070,7 @@ mod avx2 {
                 let mut drained = false;
                 for i in 0..16 {
                     if lanes[i].rem_syms > 0
-                        && (lanes[i].rem_syms < 4
-                            || stream.len().saturating_sub(lanes[i].bpos) < 8)
+                        && (lanes[i].rem_syms < 4 || stream.len().saturating_sub(lanes[i].bpos) < 8)
                     {
                         lanes[i].drain_current_split(stream, lut, outs[i])?;
                         drained = true;
@@ -3133,7 +3116,10 @@ fn decode_group_range_serial(
     mut out: &mut [u8],
 ) -> Result<(), &'static str> {
     let split_range = |g: usize| -> (usize, usize) {
-        ((g * num_splits) / total_groups, ((g + 1) * num_splits) / total_groups)
+        (
+            (g * num_splits) / total_groups,
+            ((g + 1) * num_splits) / total_groups,
+        )
     };
 
     let mut g = grp_start;
@@ -3385,7 +3371,10 @@ fn decode_recoil_internal(
 /// (no internal Rayon fan-out), using AVX2 8/16-way SIMD or 4-way u64-batched scalar ILP.
 /// Used by outer parallel decoders (per-attribute / per-primitive fan-out) to eliminate nested
 /// Rayon oversubscription and keep each thread's 16 KiB rANS LUT hot in L1d.
-pub(crate) fn decode_rans_recoil_serial(src: &[u8], out_len: usize) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn decode_rans_recoil_serial(
+    src: &[u8],
+    out_len: usize,
+) -> Result<Vec<u8>, &'static str> {
     decode_recoil_internal(src, out_len, None, false)
 }
 
@@ -3715,7 +3704,11 @@ mod tests {
         for len in [63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097] {
             let data = gen_skewed(len);
             let enc = encode_rans_recoil(&data, RecoilConfig::auto());
-            assert_eq!(decode_rans_recoil(&enc, len).unwrap(), data, "mode0 len={len}");
+            assert_eq!(
+                decode_rans_recoil(&enc, len).unwrap(),
+                data,
+                "mode0 len={len}"
+            );
             // Also verify Recoil multi-split around the 128-symbol block boundary.
             if len >= 127 {
                 let enc4 = encode_rans_recoil(&data, RecoilConfig::splits(4));
@@ -3773,7 +3766,14 @@ mod tests {
             }
             let parsed = parse_recoil_table(src, body_pos, usize::from(mode), out_len)?;
             let mut out = vec![0u8; out_len];
-            decode_1way_group(parsed.stream, &lut, &parsed.splits, 0, parsed.num_splits, &mut out)?;
+            decode_1way_group(
+                parsed.stream,
+                &lut,
+                &parsed.splits,
+                0,
+                parsed.num_splits,
+                &mut out,
+            )?;
             Ok(out)
         }
 
@@ -3896,7 +3896,10 @@ mod tests {
                 for splits in [1u8, 4, 8, 16] {
                     let enc = encode_rans_recoil(&data, RecoilConfig::splits(splits));
                     let serial = decode_rans_recoil_serial(&enc, len).unwrap();
-                    assert_eq!(serial, data, "serial mismatch kind={kind} len={len} S={splits}");
+                    assert_eq!(
+                        serial, data,
+                        "serial mismatch kind={kind} len={len} S={splits}"
+                    );
                     let default_dec = decode_rans_recoil(&enc, len).unwrap();
                     assert_eq!(
                         default_dec, data,
@@ -3944,7 +3947,18 @@ mod tests {
         // Directly invoke `decode_8way_groups_avx2` and `decode_16way_groups_avx2` across tiny,
         // sub-threshold, high-compression, and above-threshold streams to prove kernel exactness
         // independent of the dispatch threshold.
-        for len in [32usize, 63, 64, 65, 127, 128, 129, 1023, 4097, 32 * 1024 + 3] {
+        for len in [
+            32usize,
+            63,
+            64,
+            65,
+            127,
+            128,
+            129,
+            1023,
+            4097,
+            32 * 1024 + 3,
+        ] {
             let data = gen_skewed(len);
             for splits_req in [8u8, 16] {
                 let enc = encode_rans_recoil(&data, RecoilConfig::splits(splits_req));
@@ -3960,23 +3974,33 @@ mod tests {
                     let mut out8 = vec![0u8; len];
                     let mut ranges = [(0usize, 0usize); 8];
                     for (i, slot) in ranges.iter_mut().enumerate() {
-                        *slot = ((i * parsed.num_splits) / 8, ((i + 1) * parsed.num_splits) / 8);
+                        *slot = (
+                            (i * parsed.num_splits) / 8,
+                            ((i + 1) * parsed.num_splits) / 8,
+                        );
                     }
                     let rest = out8.as_mut_slice();
-                    let (o0, rest) =
-                        rest.split_at_mut(parsed.splits[ranges[0].1].sym - parsed.splits[ranges[0].0].sym);
-                    let (o1, rest) =
-                        rest.split_at_mut(parsed.splits[ranges[1].1].sym - parsed.splits[ranges[1].0].sym);
-                    let (o2, rest) =
-                        rest.split_at_mut(parsed.splits[ranges[2].1].sym - parsed.splits[ranges[2].0].sym);
-                    let (o3, rest) =
-                        rest.split_at_mut(parsed.splits[ranges[3].1].sym - parsed.splits[ranges[3].0].sym);
-                    let (o4, rest) =
-                        rest.split_at_mut(parsed.splits[ranges[4].1].sym - parsed.splits[ranges[4].0].sym);
-                    let (o5, rest) =
-                        rest.split_at_mut(parsed.splits[ranges[5].1].sym - parsed.splits[ranges[5].0].sym);
-                    let (o6, o7) =
-                        rest.split_at_mut(parsed.splits[ranges[6].1].sym - parsed.splits[ranges[6].0].sym);
+                    let (o0, rest) = rest.split_at_mut(
+                        parsed.splits[ranges[0].1].sym - parsed.splits[ranges[0].0].sym,
+                    );
+                    let (o1, rest) = rest.split_at_mut(
+                        parsed.splits[ranges[1].1].sym - parsed.splits[ranges[1].0].sym,
+                    );
+                    let (o2, rest) = rest.split_at_mut(
+                        parsed.splits[ranges[2].1].sym - parsed.splits[ranges[2].0].sym,
+                    );
+                    let (o3, rest) = rest.split_at_mut(
+                        parsed.splits[ranges[3].1].sym - parsed.splits[ranges[3].0].sym,
+                    );
+                    let (o4, rest) = rest.split_at_mut(
+                        parsed.splits[ranges[4].1].sym - parsed.splits[ranges[4].0].sym,
+                    );
+                    let (o5, rest) = rest.split_at_mut(
+                        parsed.splits[ranges[5].1].sym - parsed.splits[ranges[5].0].sym,
+                    );
+                    let (o6, o7) = rest.split_at_mut(
+                        parsed.splits[ranges[6].1].sym - parsed.splits[ranges[6].0].sym,
+                    );
                     let mut outs = [o0, o1, o2, o3, o4, o5, o6, o7];
                     avx2::decode_8way_groups_avx2(
                         parsed.stream,
@@ -3996,24 +4020,15 @@ mod tests {
                         *slot = (i, i + 1);
                     }
                     let rest = out16.as_mut_slice();
-                    let (o0, rest) =
-                        rest.split_at_mut(parsed.splits[1].sym - parsed.splits[0].sym);
-                    let (o1, rest) =
-                        rest.split_at_mut(parsed.splits[2].sym - parsed.splits[1].sym);
-                    let (o2, rest) =
-                        rest.split_at_mut(parsed.splits[3].sym - parsed.splits[2].sym);
-                    let (o3, rest) =
-                        rest.split_at_mut(parsed.splits[4].sym - parsed.splits[3].sym);
-                    let (o4, rest) =
-                        rest.split_at_mut(parsed.splits[5].sym - parsed.splits[4].sym);
-                    let (o5, rest) =
-                        rest.split_at_mut(parsed.splits[6].sym - parsed.splits[5].sym);
-                    let (o6, rest) =
-                        rest.split_at_mut(parsed.splits[7].sym - parsed.splits[6].sym);
-                    let (o7, rest) =
-                        rest.split_at_mut(parsed.splits[8].sym - parsed.splits[7].sym);
-                    let (o8, rest) =
-                        rest.split_at_mut(parsed.splits[9].sym - parsed.splits[8].sym);
+                    let (o0, rest) = rest.split_at_mut(parsed.splits[1].sym - parsed.splits[0].sym);
+                    let (o1, rest) = rest.split_at_mut(parsed.splits[2].sym - parsed.splits[1].sym);
+                    let (o2, rest) = rest.split_at_mut(parsed.splits[3].sym - parsed.splits[2].sym);
+                    let (o3, rest) = rest.split_at_mut(parsed.splits[4].sym - parsed.splits[3].sym);
+                    let (o4, rest) = rest.split_at_mut(parsed.splits[5].sym - parsed.splits[4].sym);
+                    let (o5, rest) = rest.split_at_mut(parsed.splits[6].sym - parsed.splits[5].sym);
+                    let (o6, rest) = rest.split_at_mut(parsed.splits[7].sym - parsed.splits[6].sym);
+                    let (o7, rest) = rest.split_at_mut(parsed.splits[8].sym - parsed.splits[7].sym);
+                    let (o8, rest) = rest.split_at_mut(parsed.splits[9].sym - parsed.splits[8].sym);
                     let (o9, rest) =
                         rest.split_at_mut(parsed.splits[10].sym - parsed.splits[9].sym);
                     let (o10, rest) =
@@ -4050,7 +4065,11 @@ mod tests {
         let lut = build_decode_lut(&hdr.info, &hdr.used[..hdr.n_syms]);
         let info = inspect_recoil(&enc16, len).unwrap();
         let payload_start = hdr.pos + 5 + info.split_table_bytes;
-        for off in [payload_start, (payload_start + enc16.len()) / 2, enc16.len() - 2] {
+        for off in [
+            payload_start,
+            (payload_start + enc16.len()) / 2,
+            enc16.len() - 2,
+        ] {
             let mut bad = enc16.clone();
             bad[off] ^= 0xFF;
             let parsed = parse_recoil_table(&bad, hdr.pos + 1, 16, len).unwrap();

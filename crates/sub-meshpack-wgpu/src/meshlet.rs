@@ -683,16 +683,26 @@ impl GpuMeshletPipeline {
 
         let desc_bytes = (pack.meshlets.len() as u64)
             .checked_mul(size_of::<MeshletDescPod>() as u64)
-            .ok_or(WgpuError::InvalidInput("meshlet descriptor byte size overflow"))?;
-        let payload_bytes = (pack.payload_words.len() as u64)
-            .checked_mul(4)
-            .ok_or(WgpuError::InvalidInput("meshlet payload byte size overflow"))?;
+            .ok_or(WgpuError::InvalidInput(
+                "meshlet descriptor byte size overflow",
+            ))?;
+        let payload_bytes =
+            (pack.payload_words.len() as u64)
+                .checked_mul(4)
+                .ok_or(WgpuError::InvalidInput(
+                    "meshlet payload byte size overflow",
+                ))?;
         let vertex_bytes = u64::from(pack.total_vertices)
             .checked_mul(u64::from(vertex_stride_u32) * 4)
-            .ok_or(WgpuError::InvalidInput("meshlet vertex buffer size overflow"))?;
-        let index_bytes = u64::from(pack.total_indices)
-            .checked_mul(4)
-            .ok_or(WgpuError::InvalidInput("meshlet index buffer size overflow"))?;
+            .ok_or(WgpuError::InvalidInput(
+                "meshlet vertex buffer size overflow",
+            ))?;
+        let index_bytes =
+            u64::from(pack.total_indices)
+                .checked_mul(4)
+                .ok_or(WgpuError::InvalidInput(
+                    "meshlet index buffer size overflow",
+                ))?;
 
         let desc_alloc = desc_bytes.max(size_of::<MeshletDescPod>() as u64);
         let payload_alloc = payload_bytes.max(4);
@@ -948,12 +958,18 @@ mod tests {
 
         // Zero orthographic view_dir rejected when cone culling is enabled.
         let bad_ortho = FrustumCullConfig::orthographic_cone_only([0.0, 0.0, 0.0]);
-        assert!(matches!(bad_ortho.validate(), Err(WgpuError::InvalidInput(_))));
+        assert!(matches!(
+            bad_ortho.validate(),
+            Err(WgpuError::InvalidInput(_))
+        ));
 
         // Unknown flag bit rejected.
         let mut bad_flags = FrustumCullConfig::no_cull();
         bad_flags.cull_flags = 1 << 7;
-        assert!(matches!(bad_flags.validate(), Err(WgpuError::InvalidInput(_))));
+        assert!(matches!(
+            bad_flags.validate(),
+            Err(WgpuError::InvalidInput(_))
+        ));
 
         // Identity view-projection: clip box [-1,1] x [-1,1] x [0,1].
         let ident = [

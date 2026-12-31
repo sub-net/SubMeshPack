@@ -367,21 +367,33 @@ mod tests {
         // Unaligned `out` pointer (offset by 1 byte).
         let unaligned_out = unsafe { base.add(1) }.cast::<*mut u8>();
         let mut out_len = 0usize;
-        let rc = unsafe { sub_meshpack_pack(dummy.as_ptr(), dummy.len(), unaligned_out, &mut out_len) };
+        let rc =
+            unsafe { sub_meshpack_pack(dummy.as_ptr(), dummy.len(), unaligned_out, &mut out_len) };
         assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
         assert_eq!(sub_meshpack_error_code(), SUB_MESHPACK_ERR_ARG);
 
         // Unaligned `out_len` pointer.
         let mut out_ptr: *mut u8 = ptr::null_mut();
         let unaligned_len = unsafe { base.add(1) }.cast::<usize>();
-        let rc = unsafe { sub_meshpack_unpack(dummy.as_ptr(), dummy.len(), &mut out_ptr, unaligned_len) };
+        let rc = unsafe {
+            sub_meshpack_unpack(dummy.as_ptr(), dummy.len(), &mut out_ptr, unaligned_len)
+        };
         assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
 
         // Overlapping `out` and `out_len` (same storage slot).
         let slot_out = base.cast::<*mut u8>();
         let slot_len = base.cast::<usize>();
         let rc = unsafe {
-            sub_meshpack_pack_profile(dummy.as_ptr(), dummy.len(), 16, 10, 0, 0, slot_out, slot_len)
+            sub_meshpack_pack_profile(
+                dummy.as_ptr(),
+                dummy.len(),
+                16,
+                10,
+                0,
+                0,
+                slot_out,
+                slot_len,
+            )
         };
         assert_eq!(rc, SUB_MESHPACK_ERR_ARG);
 

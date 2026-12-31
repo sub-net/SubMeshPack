@@ -26,8 +26,6 @@ pub mod rans;
 pub mod simd;
 
 pub use attr_codec::{AttrEncodeOptions, GlobalGridAabb, NormalPrecision};
-#[cfg(feature = "std")]
-pub use codec::{decode_phase_stats, DecodePhaseStats};
 pub use codec::{
     compare_quant, crc32c, decode, decode_gpu_meshlets, decode_quantized, decode_smp_header,
     decode_smp_prim_buffers, decode_smp_prim_buffers_at, decode_with_scene, encode,
@@ -36,6 +34,8 @@ pub use codec::{
     QuantizedMesh, QuantizedPrim, SmpHeader, FLAG_GLOBAL_GRID, FLAG_GPU_MESHLETS, FLAG_HAS_SCENE,
     FLAG_RECOIL_SPLITS, FLAG_SCENE_JSON_COMPRESSED, HEADER_LEN, MAGIC, MAX_DECODE_BYTES, VERSION,
 };
+#[cfg(feature = "std")]
+pub use codec::{decode_phase_stats, DecodePhaseStats};
 pub use glb::{parse_glb, AttrStream, GlbMesh, PrimBinding, PrimMesh, SceneSkeleton, SceneStats};
 pub use glb_out::write_glb;
 pub use gpu_meshlet::{
@@ -223,8 +223,14 @@ mod tests {
         assert_eq!(reparsed.get("n").and_then(json::Json::as_u32), Some(5126));
 
         assert_eq!(json::parse_json(b"\"\xff\"").unwrap_err(), "utf8");
-        assert_eq!(json::parse_json(br#""\uD800""#).unwrap_err(), "bad surrogate");
-        assert_eq!(json::parse_json(br#""\uDC00""#).unwrap_err(), "bad surrogate");
+        assert_eq!(
+            json::parse_json(br#""\uD800""#).unwrap_err(),
+            "bad surrogate"
+        );
+        assert_eq!(
+            json::parse_json(br#""\uDC00""#).unwrap_err(),
+            "bad surrogate"
+        );
 
         let mut deep_arr = String::new();
         for _ in 0..65 {
@@ -233,7 +239,10 @@ mod tests {
         for _ in 0..65 {
             deep_arr.push(']');
         }
-        assert_eq!(json::parse_json(deep_arr.as_bytes()).unwrap_err(), "json depth");
+        assert_eq!(
+            json::parse_json(deep_arr.as_bytes()).unwrap_err(),
+            "json depth"
+        );
     }
 
     #[test]
@@ -459,7 +468,11 @@ mod tests {
             "oct8 max_normal_deg = {}",
             err8.max_normal_deg
         );
-        assert!(err8.max_pos_m < 5e-4, "pos14 max_pos_m = {}", err8.max_pos_m);
+        assert!(
+            err8.max_pos_m < 5e-4,
+            "pos14 max_pos_m = {}",
+            err8.max_pos_m
+        );
     }
 
     #[test]
@@ -476,9 +489,7 @@ mod tests {
                 ncomp: 3,
                 normalized: false,
                 count: 4,
-                bytes: f32_bytes(&[
-                    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
-                ]),
+                bytes: f32_bytes(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]),
             }],
             indices: [0u16, 1, 2, 0, 2, 3]
                 .iter()
@@ -496,9 +507,7 @@ mod tests {
                 ncomp: 3,
                 normalized: false,
                 count: 4,
-                bytes: f32_bytes(&[
-                    1.0, 0.0, 0.0, 3.3, 0.0, 0.0, 3.3, 2.7, 0.0, 1.0, 1.0, 0.0,
-                ]),
+                bytes: f32_bytes(&[1.0, 0.0, 0.0, 3.3, 0.0, 0.0, 3.3, 2.7, 0.0, 1.0, 1.0, 0.0]),
             }],
             indices: [0u16, 1, 2, 0, 2, 3]
                 .iter()
@@ -690,8 +699,8 @@ mod tests {
         };
         let (tag_g, pay_g) = attr_codec::encode_attr(&gray_attr, None).expect("encode gray");
         assert_eq!(tag_g, attr_codec::ATTR_QUANT16_DELTA_DECORR);
-        let dec_g = attr_codec::decode_attr(tag_g, &pay_g, 5126, 4, n as u32, None)
-            .expect("decode gray");
+        let dec_g =
+            attr_codec::decode_attr(tag_g, &pay_g, 5126, 4, n as u32, None).expect("decode gray");
         let fg = glb::f32s(&dec_g).unwrap();
         for i in 0..n {
             let expected = gray[i * 4];
@@ -795,7 +804,14 @@ mod tests {
         let dec = decode(&smp).expect("decode minimal");
         let glb = write_glb(&dec).expect("write_glb minimal");
         let parsed = parse_glb(&glb).expect("reparse minimal glb");
-        let err = compare_quant(&mesh, &DecodedMesh { prims: parsed.prims, scene: None }).unwrap();
+        let err = compare_quant(
+            &mesh,
+            &DecodedMesh {
+                prims: parsed.prims,
+                scene: None,
+            },
+        )
+        .unwrap();
         assert!(err.counts_ok && err.indices_ok && err.int_attrs_ok);
 
         let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
@@ -931,27 +947,45 @@ mod tests {
         // remapped cleanly, and COLOR_0 view carries byteStride=4 with byteLength=12.
         let jlen = u32::from_le_bytes(rebuilt_glb[12..16].try_into().unwrap()) as usize;
         let root = json::parse_json(&rebuilt_glb[20..20 + jlen]).expect("parse rebuilt json");
-        let bvs = root.get("bufferViews").and_then(json::Json::as_arr).unwrap();
+        let bvs = root
+            .get("bufferViews")
+            .and_then(json::Json::as_arr)
+            .unwrap();
         assert!(
-            bvs.iter()
-                .all(|bv| bv.get("byteLength").and_then(json::Json::as_usize).unwrap_or(0) > 0),
+            bvs.iter().all(|bv| bv
+                .get("byteLength")
+                .and_then(json::Json::as_usize)
+                .unwrap_or(0)
+                > 0),
             "rebuilt GLB must not contain byteLength=0 bufferViews"
         );
         let accs = root.get("accessors").and_then(json::Json::as_arr).unwrap();
-        let col_bv_idx = accs[1].get("bufferView").and_then(json::Json::as_usize).unwrap();
+        let col_bv_idx = accs[1]
+            .get("bufferView")
+            .and_then(json::Json::as_usize)
+            .unwrap();
         assert_eq!(
-            bvs[col_bv_idx].get("byteStride").and_then(json::Json::as_usize),
+            bvs[col_bv_idx]
+                .get("byteStride")
+                .and_then(json::Json::as_usize),
             Some(4)
         );
         assert_eq!(
-            bvs[col_bv_idx].get("byteLength").and_then(json::Json::as_usize),
+            bvs[col_bv_idx]
+                .get("byteLength")
+                .and_then(json::Json::as_usize),
             Some(12)
         );
         // Image bufferView remapped to valid non-zero PNG slice.
         let imgs = root.get("images").and_then(json::Json::as_arr).unwrap();
-        let img_bv_idx = imgs[0].get("bufferView").and_then(json::Json::as_usize).unwrap();
+        let img_bv_idx = imgs[0]
+            .get("bufferView")
+            .and_then(json::Json::as_usize)
+            .unwrap();
         assert_eq!(
-            bvs[img_bv_idx].get("byteLength").and_then(json::Json::as_usize),
+            bvs[img_bv_idx]
+                .get("byteLength")
+                .and_then(json::Json::as_usize),
             Some(8)
         );
 
@@ -969,15 +1003,25 @@ mod tests {
         let min_glb = write_glb(&dec_mesh).expect("write_glb minimal");
         let mjlen = u32::from_le_bytes(min_glb[12..16].try_into().unwrap()) as usize;
         let mroot = json::parse_json(&min_glb[20..20 + mjlen]).expect("parse minimal json");
-        let mbvs = mroot.get("bufferViews").and_then(json::Json::as_arr).unwrap();
+        let mbvs = mroot
+            .get("bufferViews")
+            .and_then(json::Json::as_arr)
+            .unwrap();
         let maccs = mroot.get("accessors").and_then(json::Json::as_arr).unwrap();
-        let mcol_bv = maccs[1].get("bufferView").and_then(json::Json::as_usize).unwrap();
+        let mcol_bv = maccs[1]
+            .get("bufferView")
+            .and_then(json::Json::as_usize)
+            .unwrap();
         assert_eq!(
-            mbvs[mcol_bv].get("byteStride").and_then(json::Json::as_usize),
+            mbvs[mcol_bv]
+                .get("byteStride")
+                .and_then(json::Json::as_usize),
             Some(4)
         );
         assert_eq!(
-            mbvs[mcol_bv].get("byteLength").and_then(json::Json::as_usize),
+            mbvs[mcol_bv]
+                .get("byteLength")
+                .and_then(json::Json::as_usize),
             Some(12)
         );
         let min_reparsed = parse_glb(&min_glb).expect("reparse minimal glb");

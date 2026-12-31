@@ -24,9 +24,7 @@ use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 use sub_meshpack_core::glb::comp_type_size;
-use sub_meshpack_core::{
-    decode_quantized, QuantizedAttr, QuantizedAttrData, QuantizedPrim,
-};
+use sub_meshpack_core::{decode_quantized, QuantizedAttr, QuantizedAttrData, QuantizedPrim};
 
 pub use meshlet::{
     cull_meshlet_with_config, DrawIndexedIndirectArgs, FrustumCullConfig, GpuMeshletBuffers,
@@ -224,9 +222,9 @@ pub fn attr_output_bytes(attr: &QuantizedAttr) -> Result<u32, WgpuError> {
             elem_bytes.div_ceil(4) as u32
         }
     };
-    words
-        .checked_mul(4)
-        .ok_or(WgpuError::InvalidInput("attribute output byte width overflow"))
+    words.checked_mul(4).ok_or(WgpuError::InvalidInput(
+        "attribute output byte width overflow",
+    ))
 }
 
 /// Pack `u16` values two-per-`u32` (little-endian: low 16 bits = `vals[2k]`,
@@ -298,7 +296,9 @@ pub fn pack_raw_attr_words_into(
     out: &mut Vec<u32>,
 ) -> Result<u32, WgpuError> {
     if elem_bytes == 0 {
-        return Err(WgpuError::InvalidInput("raw attribute elem_bytes must be > 0"));
+        return Err(WgpuError::InvalidInput(
+            "raw attribute elem_bytes must be > 0",
+        ));
     }
     let expected = vertex_count
         .checked_mul(elem_bytes)
@@ -519,8 +519,8 @@ fn compute_ring_alloc_caps(
     }
     let new_param_bytes = if need_param_bytes > cur_param_bytes {
         let max_param_usize = usize::try_from(max_buf).unwrap_or(usize::MAX);
-        let rounded = next_pow2_cap(need_param_bytes, size_of::<UnpackParams>())
-            .min(max_param_usize);
+        let rounded =
+            next_pow2_cap(need_param_bytes, size_of::<UnpackParams>()).min(max_param_usize);
         check_buffer_size(
             limits,
             (rounded as u64).max(16),
@@ -577,11 +577,12 @@ fn compute_ring_alloc_caps(
         cur_src_words
     };
 
-    let need_pal_bytes = (need_palette_floats as u64)
-        .checked_mul(4)
-        .ok_or(WgpuError::LimitExceeded(
-            "Tier 1 palette buffer size overflow",
-        ))?;
+    let need_pal_bytes =
+        (need_palette_floats as u64)
+            .checked_mul(4)
+            .ok_or(WgpuError::LimitExceeded(
+                "Tier 1 palette buffer size overflow",
+            ))?;
     if need_pal_bytes.max(16) > max_storage {
         return Err(WgpuError::LimitExceeded(
             "Tier 1 palette buffer exceeds device storage buffer limit",
@@ -787,9 +788,7 @@ impl MeshUnpackRing {
             size_of::<UnpackParams>() as u32,
             device.limits().min_uniform_buffer_offset_alignment.max(1),
         ) as usize;
-        let param_cap_bytes = initial_dispatches
-            .max(1)
-            .saturating_mul(uniform_stride);
+        let param_cap_bytes = initial_dispatches.max(1).saturating_mul(uniform_stride);
         let mut ring_slots = Vec::with_capacity(slot_count);
         for _ in 0..slot_count {
             ring_slots.push(RingSlot::new(
@@ -1036,9 +1035,12 @@ fn plan_prim_dispatches(
             QuantizedAttrData::RawBytes(bytes) => {
                 let csize = comp_type_size(attr.comp_type)
                     .map_err(|_| WgpuError::InvalidInput("unsupported RawBytes component type"))?;
-                let elem_bytes = csize
-                    .checked_mul(usize::from(attr.ncomp))
-                    .ok_or(WgpuError::InvalidInput("raw attribute element size overflow"))?;
+                let elem_bytes =
+                    csize
+                        .checked_mul(usize::from(attr.ncomp))
+                        .ok_or(WgpuError::InvalidInput(
+                            "raw attribute element size overflow",
+                        ))?;
                 let wpv = pack_raw_attr_words_into(bytes, vertex_count, elem_bytes, src_staging)?;
                 (
                     KernelKind::RawWords,
@@ -1296,7 +1298,9 @@ impl MeshUnpackPipeline {
         }
         let required_vbo_bytes = u64::from(prim.vertex_count)
             .checked_mul(u64::from(layout.stride_bytes))
-            .ok_or(WgpuError::InvalidInput("destination VBO byte size overflow"))?;
+            .ok_or(WgpuError::InvalidInput(
+                "destination VBO byte size overflow",
+            ))?;
         if dst_vbo.size() < required_vbo_bytes {
             return Err(WgpuError::InvalidInput(
                 "destination vertex buffer is smaller than vertex_count * stride_bytes",
@@ -1526,7 +1530,12 @@ mod tests {
             pack_i16_pair_words(&[-511, 0, i16::MIN, i16::MAX], &[511, -1, -1, i16::MIN]).unwrap();
         assert_eq!(words.len(), 4);
         // Verify arithmetic shift sign-extension matches WGSL `unpack_oct_normal`.
-        let expected = [(-511i32, 511i32), (0, -1), (i16::MIN as i32, -1), (i16::MAX as i32, i16::MIN as i32)];
+        let expected = [
+            (-511i32, 511i32),
+            (0, -1),
+            (i16::MIN as i32, -1),
+            (i16::MAX as i32, i16::MIN as i32),
+        ];
         for (w, (ex, ey)) in words.into_iter().zip(expected) {
             let qx = ((w << 16) as i32) >> 16;
             let qy = (w as i32) >> 16;
@@ -1556,7 +1565,10 @@ mod tests {
             .collect();
         let (words6, wpv6) = pack_raw_attr_words(&v16x3, 2, 6).unwrap();
         assert_eq!(wpv6, 2);
-        assert_eq!(words6, vec![0x0002_0001, 0x0000_0003, 0x0005_0004, 0x0000_0006]);
+        assert_eq!(
+            words6,
+            vec![0x0002_0001, 0x0000_0003, 0x0005_0004, 0x0000_0006]
+        );
 
         // Mismatched length rejected.
         assert!(pack_raw_attr_words(&[1, 2, 3], 2, 4).is_err());

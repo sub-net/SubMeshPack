@@ -1251,11 +1251,7 @@ pub(crate) fn decode_u16s_at_with_par(
 }
 
 /// Decode a `u16` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
-pub fn decode_u16s_at(
-    data: &[u8],
-    i: &mut usize,
-    count: usize,
-) -> Result<Vec<u16>, &'static str> {
+pub fn decode_u16s_at(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u16>, &'static str> {
     decode_u16s_at_with_par(data, i, count, true)
 }
 
@@ -1321,11 +1317,7 @@ pub(crate) fn decode_u32s_at_with_par(
 }
 
 /// Decode a `u32` stream starting at `data[*i]`, advancing `*i` to the exact end of the stream.
-pub fn decode_u32s_at(
-    data: &[u8],
-    i: &mut usize,
-    count: usize,
-) -> Result<Vec<u32>, &'static str> {
+pub fn decode_u32s_at(data: &[u8], i: &mut usize, count: usize) -> Result<Vec<u32>, &'static str> {
     decode_u32s_at_with_par(data, i, count, true)
 }
 
@@ -1354,7 +1346,19 @@ mod tests {
 
     #[test]
     fn zigzag_roundtrip_extremes() {
-        for v in [0, 1, -1, 2, -2, 127, -128, 32767, -32768, i32::MAX, i32::MIN] {
+        for v in [
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            127,
+            -128,
+            32767,
+            -32768,
+            i32::MAX,
+            i32::MIN,
+        ] {
             let z = zigzag_i32(v);
             assert_eq!(unzigzag_u32(z), v);
         }
@@ -1387,7 +1391,9 @@ mod tests {
         // Test every bit width 0..=16 for u16 and 0..=32 for u32 on partial block length (131).
         for b in 0..=16u32 {
             let max_v = if b == 0 { 0 } else { ((1u32 << b) - 1) as u16 };
-            let v: Vec<u16> = (0..131).map(|k| if k == 7 { max_v } else { max_v & (k as u16) }).collect();
+            let v: Vec<u16> = (0..131)
+                .map(|k| if k == 7 { max_v } else { max_v & (k as u16) })
+                .collect();
             let e = encode_bp128_u16(&v);
             assert_eq!(decode_u16s(&e, v.len()).unwrap(), v, "u16 width {b}");
         }
@@ -1399,7 +1405,9 @@ mod tests {
             } else {
                 (1u32 << b) - 1
             };
-            let v: Vec<u32> = (0..131).map(|k| if k == 7 { max_v } else { max_v & (k as u32) }).collect();
+            let v: Vec<u32> = (0..131)
+                .map(|k| if k == 7 { max_v } else { max_v & (k as u32) })
+                .collect();
             let e = encode_bp128_u32(&v);
             assert_eq!(decode_u32s(&e, v.len()).unwrap(), v, "u32 width {b}");
         }
@@ -1409,7 +1417,13 @@ mod tests {
     fn stream_vbyte_all_byte_lengths_and_tails() {
         for n in [1usize, 2, 3, 4, 5, 7, 8, 15, 16, 17, 63, 257] {
             let v16: Vec<u16> = (0..n)
-                .map(|k| if k.is_multiple_of(3) { (k * 317) as u16 } else { (k & 0x7F) as u16 })
+                .map(|k| {
+                    if k.is_multiple_of(3) {
+                        (k * 317) as u16
+                    } else {
+                        (k & 0x7F) as u16
+                    }
+                })
                 .collect();
             let e16 = encode_svb_u16(&v16);
             assert_eq!(decode_u16s(&e16, n).unwrap(), v16, "svb u16 n={n}");
@@ -1437,7 +1451,13 @@ mod tests {
         assert_eq!(decode_u16s(&e1, u16_1.len()).unwrap(), u16_1);
 
         let u16_2: Vec<u16> = (0usize..512)
-            .map(|k| if k.is_multiple_of(20) { 0x0100 + (k as u16) } else { (k & 0x1F) as u16 })
+            .map(|k| {
+                if k.is_multiple_of(20) {
+                    0x0100 + (k as u16)
+                } else {
+                    (k & 0x1F) as u16
+                }
+            })
             .collect();
         let e2 = encode_lane_rans4_u16(&u16_2, cfg);
         assert_eq!(e2[1], 2);

@@ -20,7 +20,9 @@ struct View {
 
 /// Compute `(packed_elem_bytes, aligned_stride_bytes, optional_byte_stride, view_byte_len)`
 /// for a vertex attribute (`ARRAY_BUFFER`), enforcing glTF 2.0 4-byte vertex element alignment.
-fn attr_view_layout(attr: &AttrStream) -> Result<(usize, usize, Option<usize>, usize), &'static str> {
+fn attr_view_layout(
+    attr: &AttrStream,
+) -> Result<(usize, usize, Option<usize>, usize), &'static str> {
     let csize = comp_type_size(attr.comp_type)?;
     let packed = (attr.ncomp as usize)
         .checked_mul(csize)
@@ -692,7 +694,8 @@ fn component_bounds(
             for chunk in bytes.chunks_exact(16) {
                 for c in 0..4 {
                     let o = c * 4;
-                    let v = f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+                    let v =
+                        f32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
                     if v < min[c] {
                         min[c] = v;
                     }

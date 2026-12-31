@@ -208,8 +208,16 @@ fn gpu_meshlet_unculled_parity_and_crack_free_seams() {
     let pipeline = GpuMeshletPipeline::new(&device);
 
     for (label, prim, pos_bits) in [
-        ("sphere_16b_normals", make_uv_sphere(32, 48, 5.0, true), 16u8),
-        ("sphere_14b_pos_only", make_uv_sphere(24, 36, 3.0, false), 14u8),
+        (
+            "sphere_16b_normals",
+            make_uv_sphere(32, 48, 5.0, true),
+            16u8,
+        ),
+        (
+            "sphere_14b_pos_only",
+            make_uv_sphere(24, 36, 3.0, false),
+            14u8,
+        ),
         ("grid_16b_normals", make_planar_grid(32, 32, true), 16u8),
     ] {
         let pack = build_gpu_meshlets(&prim, pos_bits).expect("build_gpu_meshlets");
@@ -268,7 +276,11 @@ fn gpu_meshlet_unculled_parity_and_crack_free_seams() {
             u64::from(pack.total_indices) * 4,
         );
         let gpu_idx: &[u32] = bytemuck::cast_slice(&idx_bytes);
-        assert_eq!(gpu_idx, cpu_idx.as_slice(), "{label}: index buffer mismatch");
+        assert_eq!(
+            gpu_idx,
+            cpu_idx.as_slice(),
+            "{label}: index buffer mismatch"
+        );
 
         // Verify GPU-decoded positions (bit-exact) and normals (< 1e-5).
         let stride_u32 = bufs.vertex_stride_u32 as usize;
@@ -438,8 +450,7 @@ fn gpu_meshlet_frustum_and_cone_culling() {
     queue.submit(std::iter::once(enc.finish()));
 
     let frustum_indirect_bytes = readback_buffer(&device, &queue, &grid_bufs.indirect_buf, 20);
-    let frustum_indirect: &DrawIndexedIndirectArgs =
-        bytemuck::from_bytes(&frustum_indirect_bytes);
+    let frustum_indirect: &DrawIndexedIndirectArgs = bytemuck::from_bytes(&frustum_indirect_bytes);
     let expected_frustum_indices: u32 = grid_pack
         .meshlets
         .iter()

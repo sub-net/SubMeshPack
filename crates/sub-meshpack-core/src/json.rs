@@ -321,8 +321,8 @@ impl<'a> Parser<'a> {
                                 if !(0xDC00..=0xDFFF).contains(&u2) {
                                     return Err("bad surrogate");
                                 }
-                                let cp = 0x10000
-                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                let cp =
+                                    0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
                                 char::from_u32(cp).ok_or("bad unicode")?
                             } else if (0xDC00..=0xDFFF).contains(&u1) {
                                 return Err("bad surrogate");
