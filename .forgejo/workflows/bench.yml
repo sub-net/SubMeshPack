@@ -29,12 +29,30 @@ jobs:
             echo "CARGO_TARGET_DIR=${bench_root}/target"
             echo "BENCH_WORK_DIR=${bench_root}/work"
           } >> "${GITHUB_ENV}"
-      - name: Build release CLI
+      - name: Build instrumented PGO and scalar CLIs
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-          cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack
-          cp "${CARGO_TARGET_DIR}/release/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-simd"
+          rustc -vV
+          lscpu | awk '/^Model name:|^Flags:/ { print }' || true
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          sysroot="$(rustc --print sysroot)"
+          llvm_profdata="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-profdata"
+          if [[ ! -x "${llvm_profdata}" ]]; then
+            flock "${RUSTUP_HOME:-$HOME/.rustup}/.llvm-tools.lock" \
+              bash -c 'test -x "$1" || rustup component add llvm-tools' _ "${llvm_profdata}"
+          fi
+          test -x "${llvm_profdata}"
+          mkdir -p "${BENCH_ROOT}/pgo"
+          echo "LLVM_PROFDATA=${llvm_profdata}" >> "${GITHUB_ENV}"
+
+          # Instrumented x86-64-v3 + fat LTO + panic=abort CLI for PGO training
+          CARGO_TARGET_DIR="${BENCH_ROOT}/target/pgo-gen" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${BENCH_ROOT}/pgo" \
+            cargo build --locked --profile release-pgo -p sub-meshpack-cli --bin sub-meshpack
+          cp "${BENCH_ROOT}/target/pgo-gen/release-pgo/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-pgo-gen"
+
+          # Scalar comparison baseline
           cargo build --locked --release -p sub-meshpack-cli --bin sub-meshpack --no-default-features
           cp "${CARGO_TARGET_DIR}/release/sub-meshpack" "${CARGO_TARGET_DIR}/sub-meshpack-scalar"
       - name: Generate synthetic GLBs
@@ -345,12 +363,25 @@ jobs:
           print(f"generated {organic} ({os.path.getsize(organic)} bytes)")
           print(f"generated {voxel} ({os.path.getsize(voxel)} bytes)")
           PY
-      - name: Verify and measure release benchmarks
+      - name: Train PGO, verify, and measure release benchmarks
         run: |
           set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          bin_gen="${CARGO_TARGET_DIR}/sub-meshpack-pgo-gen"
           bin_simd="${CARGO_TARGET_DIR}/sub-meshpack-simd"
           bin_scalar="${CARGO_TARGET_DIR}/sub-meshpack-scalar"
           work="${BENCH_WORK_DIR}"
+
+          # Train PGO on both synthetic GLBs and build the PGO-optimized x86-64-v3 CLI
+          "${bin_gen}" verify "${work}/organic_skinned.glb" >/dev/null
+          "${bin_gen}" verify "${work}/voxel_palette.glb" >/dev/null
+          "${bin_gen}" measure "${work}/organic_skinned.glb" "${work}/voxel_palette.glb" >/dev/null
+          "${LLVM_PROFDATA}" merge -o "${BENCH_ROOT}/pgo/merged.profdata" "${BENCH_ROOT}/pgo"
+          CARGO_TARGET_DIR="${BENCH_ROOT}/target/pgo-use" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${BENCH_ROOT}/pgo/merged.profdata" \
+            cargo build --locked --profile release-pgo -p sub-meshpack-cli --bin sub-meshpack
+          cp "${BENCH_ROOT}/target/pgo-use/release-pgo/sub-meshpack" "${bin_simd}"
+
           if command -v zstd >/dev/null 2>&1; then
             zstd --version
           else
