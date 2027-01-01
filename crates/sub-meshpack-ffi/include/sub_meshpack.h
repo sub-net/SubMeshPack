@@ -1,7 +1,7 @@
 /*
  * SubMeshPack C99 API
  * Copyright (c) 2026 Sub-Net e.U. and SubMeshPack contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MITNC-1.1
  */
 
 #ifndef SUB_MESHPACK_H

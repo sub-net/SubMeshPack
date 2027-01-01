@@ -119,6 +119,7 @@ write_copyright() {
     local first_line license_short
     first_line="$(head -n 1 "${ROOT}/LICENSE")"
     case "${first_line}" in
+        *"MITNC-1.1"*) license_short="LicenseRef-MITNC-1.1" ;;
         "MIT-NC"*) license_short="MIT-NC" ;;
         "MIT License"*) license_short="MIT" ;;
         *) license_short="Custom" ;;
