@@ -134,6 +134,34 @@ fn parse_encode_options(args: &[String]) -> Result<(EncodeOptions, Vec<String>),
     Ok((opts, pos))
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "out".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.{}.tmp.{seq}", process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res.map_err(|e| e.to_string())
+}
+
 fn cmd_pack(args: &[String]) -> Result<(), String> {
     let (opts, pos) = parse_encode_options(args)?;
     if pos.len() != 2 {
@@ -141,7 +169,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     }
     let glb = fs::read(&pos[0]).map_err(|e| e.to_string())?;
     let packed = pack_glb_with_options(&glb, &opts).map_err(|e| e.to_string())?;
-    fs::write(&pos[1], packed).map_err(|e| e.to_string())?;
+    write_file_atomic(Path::new(&pos[1]), &packed)?;
     Ok(())
 }
 
@@ -151,7 +179,7 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
     }
     let packed = fs::read(&args[0]).map_err(|e| e.to_string())?;
     let glb = unpack_glb(&packed).map_err(|e| e.to_string())?;
-    fs::write(&args[1], glb).map_err(|e| e.to_string())?;
+    write_file_atomic(Path::new(&args[1]), &glb)?;
     Ok(())
 }
 
@@ -361,20 +389,25 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
         }
     }
 
+    let checked_glb = unpack_glb(&packed).map_err(|e| e.to_string())?;
+    black_box(checked_glb.len());
     let (decode_mesh_ms, unpack_glb_ms) = median_pair_ms(
         || {
-            let d = decode(&packed).expect("decode");
+            let d = decode(&packed).map_err(|e| e.to_string())?;
             black_box(d.prims.len());
+            Ok(())
         },
         || {
-            let g = unpack_glb(&packed).expect("unpack");
+            let g = unpack_glb(&packed).map_err(|e| e.to_string())?;
             black_box(g.len());
+            Ok(())
         },
-    );
+    )?;
     let raw_read_ms = median_ms(|| {
-        let b = fs::read(path).expect("read");
+        let b = fs::read(path).map_err(|e| e.to_string())?;
         black_box(b.len());
-    });
+        Ok(())
+    })?;
     let zstd_mesh = zstd_baseline_bytes(&extracted, "mesh");
     let zstd_glb = zstd_baseline_bytes(&glb, "glb");
     let mesh_packed_bytes = hdr.mesh_len as usize;
@@ -431,16 +464,23 @@ fn measure_one(path: &str, opts: &EncodeOptions) -> Result<(), String> {
     // Report Recoil 1-split vs 16-split decode scaling on extracted stream when >= 64 KiB.
     if extracted.len() >= 65536 {
         let recoil_buf = rans::encode_rans_recoil(&extracted, RecoilConfig::splits(16));
+        let checked_1 = rans::decode_rans_recoil_with_splits(&recoil_buf, extracted.len(), 1)
+            .map_err(|e| e.to_string())?;
+        let checked_16 = rans::decode_rans_recoil_with_splits(&recoil_buf, extracted.len(), 16)
+            .map_err(|e| e.to_string())?;
+        black_box((checked_1.len(), checked_16.len()));
         let recoil_1_ms = median_ms(|| {
             let d = rans::decode_rans_recoil_with_splits(&recoil_buf, extracted.len(), 1)
-                .expect("recoil 1");
+                .map_err(|e| e.to_string())?;
             black_box(d.len());
-        });
+            Ok(())
+        })?;
         let recoil_16_ms = median_ms(|| {
             let d = rans::decode_rans_recoil_with_splits(&recoil_buf, extracted.len(), 16)
-                .expect("recoil 16");
+                .map_err(|e| e.to_string())?;
             black_box(d.len());
-        });
+            Ok(())
+        })?;
         println!("recoil_stream_bytes {}", recoil_buf.len());
         println!("recoil_1split_ms {recoil_1_ms:.4}");
         println!("recoil_16split_ms {recoil_16_ms:.4}");
@@ -634,9 +674,13 @@ fn time_zstd_cli(zstd: &str, zst_path: &Path) -> Option<f64> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .expect("zstd decompress");
-        assert!(status.success(), "zstd decompress failed");
-    });
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("zstd decompress failed".into());
+        }
+        Ok(())
+    })
+    .ok()?;
     Some(ms)
 }
 
@@ -654,50 +698,53 @@ fn which_zstd() -> Option<String> {
     }
 }
 
-fn median_ms(mut f: impl FnMut()) -> f64 {
+fn median_ms(mut f: impl FnMut() -> Result<(), String>) -> Result<f64, String> {
     for _ in 0..WARMUP {
-        f();
+        f()?;
     }
     let mut ts = Vec::with_capacity(ROUNDS);
     for _ in 0..ROUNDS {
         let t0 = Instant::now();
-        f();
+        f()?;
         ts.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    ts[ROUNDS / 2]
+    Ok(ts[ROUNDS / 2])
 }
 
 /// Symmetrically warm up two related closures (e.g. `decode` and `unpack_glb`)
 /// so Rayon worker pools, CPU P-states, and allocator arenas are settled before
 /// timing, then measure them in alternating-order interleaved rounds.
-fn median_pair_ms(mut f_a: impl FnMut(), mut f_b: impl FnMut()) -> (f64, f64) {
+fn median_pair_ms(
+    mut f_a: impl FnMut() -> Result<(), String>,
+    mut f_b: impl FnMut() -> Result<(), String>,
+) -> Result<(f64, f64), String> {
     for _ in 0..WARMUP {
-        f_a();
-        f_b();
+        f_a()?;
+        f_b()?;
     }
     let mut ts_a = Vec::with_capacity(ROUNDS);
     let mut ts_b = Vec::with_capacity(ROUNDS);
     for round in 0..ROUNDS {
         if round % 2 == 0 {
             let t0 = Instant::now();
-            f_a();
+            f_a()?;
             ts_a.push(t0.elapsed().as_secs_f64() * 1000.0);
             let t1 = Instant::now();
-            f_b();
+            f_b()?;
             ts_b.push(t1.elapsed().as_secs_f64() * 1000.0);
         } else {
             let t1 = Instant::now();
-            f_b();
+            f_b()?;
             ts_b.push(t1.elapsed().as_secs_f64() * 1000.0);
             let t0 = Instant::now();
-            f_a();
+            f_a()?;
             ts_a.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
     }
     ts_a.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ts_b.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    (ts_a[ROUNDS / 2], ts_b[ROUNDS / 2])
+    Ok((ts_a[ROUNDS / 2], ts_b[ROUNDS / 2]))
 }
 
 #[cfg(test)]

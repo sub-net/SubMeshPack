@@ -1239,6 +1239,90 @@ fn unwrap_quant_plan_4<const FULL_U16: bool>(
     }
 }
 
+#[inline]
+fn quant_needs_f64(mins: &[f32; 4], maxs: &[f32; 4], ncomp: usize) -> bool {
+    for c in 0..ncomp {
+        let span = (maxs[c] as f64) - (mins[c] as f64);
+        if span.is_finite() && span > (f32::MAX as f64) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn dequant_f64_to_f32(min: f32, max: f32, q: u16, qmax_f: f64) -> f32 {
+    let span = (max as f64) - (min as f64);
+    if span <= 0.0 || !span.is_finite() {
+        min
+    } else {
+        ((min as f64) + (q as f64) * span / qmax_f) as f32
+    }
+}
+
+fn dequantize_aos_to_bytes_f64<const N: usize>(
+    q: &[[u16; N]],
+    mins: &[f32; 4],
+    maxs: &[f32; 4],
+    mask: u16,
+    decorr: bool,
+    qmax_f: f64,
+) -> Vec<u8> {
+    let mut out = vec![0u8; q.len() * N * 4];
+    let stride = N * 4;
+    if decorr && N >= 3 {
+        for (v, dst) in q.iter().zip(out.chunks_exact_mut(stride)) {
+            let q0 = v[0];
+            let q1 = v[1].wrapping_add(q0) & mask;
+            let q2 = v[2].wrapping_add(q0) & mask;
+            dst[0..4].copy_from_slice(&dequant_f64_to_f32(mins[0], maxs[0], q0, qmax_f).to_le_bytes());
+            dst[4..8].copy_from_slice(&dequant_f64_to_f32(mins[1], maxs[1], q1, qmax_f).to_le_bytes());
+            dst[8..12].copy_from_slice(&dequant_f64_to_f32(mins[2], maxs[2], q2, qmax_f).to_le_bytes());
+            if N == 4 {
+                dst[12..16].copy_from_slice(
+                    &dequant_f64_to_f32(mins[3], maxs[3], v[3], qmax_f).to_le_bytes(),
+                );
+            }
+        }
+    } else {
+        for (v, dst) in q.iter().zip(out.chunks_exact_mut(stride)) {
+            for c in 0..N {
+                dst[c * 4..c * 4 + 4].copy_from_slice(
+                    &dequant_f64_to_f32(mins[c], maxs[c], v[c], qmax_f).to_le_bytes(),
+                );
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_interleave_slices_f64(
+    chans: [&[u16]; 4],
+    mins: &[f32; 4],
+    maxs: &[f32; 4],
+    ncomp: usize,
+    count: usize,
+    mask: u16,
+    decorr: bool,
+    qmax_f: f64,
+    out: &mut [u8],
+) {
+    let stride = ncomp * 4;
+    for (idx, dst) in out.chunks_exact_mut(stride).take(count).enumerate() {
+        let q0 = chans[0][idx];
+        dst[0..4].copy_from_slice(&dequant_f64_to_f32(mins[0], maxs[0], q0, qmax_f).to_le_bytes());
+        for c in 1..ncomp {
+            let mut q = chans[c][idx];
+            if decorr && ncomp >= 3 && (c == 1 || c == 2) {
+                q = q.wrapping_add(q0) & mask;
+            }
+            dst[c * 4..c * 4 + 4]
+                .copy_from_slice(&dequant_f64_to_f32(mins[c], maxs[c], q, qmax_f).to_le_bytes());
+        }
+    }
+}
+
 fn dequantize_aos_to_bytes<const N: usize>(
     q: &[[u16; N]],
     mins: &[f32; 4],
@@ -1400,8 +1484,10 @@ fn finish_quant_delta(
 ) -> Result<Vec<u8>, &'static str> {
     let quant_bits = hdr.quant_bits;
     let qmax_u32 = quant_max(quant_bits);
+    let qmax_f = qmax_u32 as f64;
     let mask = qmax_u32 as u16;
     let full_u16 = quant_bits == 16;
+    let use_f64 = quant_needs_f64(&hdr.mins, &hdr.maxs, ncomp);
     let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
 
     const CHUNK: usize = 512;
@@ -1424,21 +1510,40 @@ fn finish_quant_delta(
                 &mut bufs[c][..len],
             );
         }
-        dequantize_interleave_slices(
-            [
-                &bufs[0][..len],
-                &bufs[1][..len],
-                &bufs[2][..len],
-                &bufs[3][..len],
-            ],
-            &hdr.mins,
-            &scales,
-            ncomp,
-            len,
-            mask,
-            decorr,
-            &mut out[offset * ncomp * 4..(offset + len) * ncomp * 4],
-        );
+        if use_f64 {
+            dequantize_interleave_slices_f64(
+                [
+                    &bufs[0][..len],
+                    &bufs[1][..len],
+                    &bufs[2][..len],
+                    &bufs[3][..len],
+                ],
+                &hdr.mins,
+                &hdr.maxs,
+                ncomp,
+                len,
+                mask,
+                decorr,
+                qmax_f,
+                &mut out[offset * ncomp * 4..(offset + len) * ncomp * 4],
+            );
+        } else {
+            dequantize_interleave_slices(
+                [
+                    &bufs[0][..len],
+                    &bufs[1][..len],
+                    &bufs[2][..len],
+                    &bufs[3][..len],
+                ],
+                &hdr.mins,
+                &scales,
+                ncomp,
+                len,
+                mask,
+                decorr,
+                &mut out[offset * ncomp * 4..(offset + len) * ncomp * 4],
+            );
+        }
         offset += len;
     }
 
@@ -1457,8 +1562,11 @@ fn finish_quant_plan(
     decorr: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let quant_bits = hdr.quant_bits;
-    let mask = quant_max(quant_bits) as u16;
+    let qmax_u32 = quant_max(quant_bits);
+    let qmax_f = qmax_u32 as f64;
+    let mask = qmax_u32 as u16;
     let full_u16 = quant_bits == 16;
+    let use_f64 = quant_needs_f64(&hdr.mins, &hdr.maxs, ncomp);
     let scales = quant_scales(&hdr.mins, &hdr.maxs, ncomp, quant_bits);
 
     match ncomp {
@@ -1471,9 +1579,11 @@ fn finish_quant_plan(
             } else {
                 unwrap_quant_plan_3::<false>(r0, r1, r2, count, quant_bits, plan)?
             };
-            Ok(dequantize_aos_to_bytes(
-                &q, &hdr.mins, &scales, mask, decorr,
-            ))
+            Ok(if use_f64 {
+                dequantize_aos_to_bytes_f64(&q, &hdr.mins, &hdr.maxs, mask, decorr, qmax_f)
+            } else {
+                dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, decorr)
+            })
         }
         2 => {
             let r0 = raws[0].as_ref().unwrap();
@@ -1483,7 +1593,11 @@ fn finish_quant_plan(
             } else {
                 unwrap_quant_plan_2::<false>(r0, r1, count, quant_bits, plan)?
             };
-            Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false))
+            Ok(if use_f64 {
+                dequantize_aos_to_bytes_f64(&q, &hdr.mins, &hdr.maxs, mask, false, qmax_f)
+            } else {
+                dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false)
+            })
         }
         4 => {
             let r0 = raws[0].as_ref().unwrap();
@@ -1495,9 +1609,11 @@ fn finish_quant_plan(
             } else {
                 unwrap_quant_plan_4::<false>(r0, r1, r2, r3, count, quant_bits, plan)?
             };
-            Ok(dequantize_aos_to_bytes(
-                &q, &hdr.mins, &scales, mask, decorr,
-            ))
+            Ok(if use_f64 {
+                dequantize_aos_to_bytes_f64(&q, &hdr.mins, &hdr.maxs, mask, decorr, qmax_f)
+            } else {
+                dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, decorr)
+            })
         }
         _ => {
             let r0 = raws[0].as_ref().unwrap();
@@ -1506,7 +1622,11 @@ fn finish_quant_plan(
             } else {
                 unwrap_quant_plan_1::<false, 1>(r0, count, quant_bits, plan)?
             };
-            Ok(dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false))
+            Ok(if use_f64 {
+                dequantize_aos_to_bytes_f64(&q, &hdr.mins, &hdr.maxs, mask, false, qmax_f)
+            } else {
+                dequantize_aos_to_bytes(&q, &hdr.mins, &scales, mask, false)
+            })
         }
     }
 }
@@ -2402,24 +2522,44 @@ fn dequantize_interleave(
     quant_bits: u8,
     decorr: bool,
 ) -> Vec<u8> {
-    let mask = quant_max(quant_bits) as u16;
-    let scales = quant_scales(mins, maxs, ncomp, quant_bits);
+    let qmax_u32 = quant_max(quant_bits);
+    let mask = qmax_u32 as u16;
     let mut out = vec![0u8; count * ncomp * 4];
-    dequantize_interleave_slices(
-        [
-            chans[0].as_slice(),
-            chans[1].as_slice(),
-            chans[2].as_slice(),
-            chans[3].as_slice(),
-        ],
-        mins,
-        &scales,
-        ncomp,
-        count,
-        mask,
-        decorr,
-        &mut out,
-    );
+    if quant_needs_f64(mins, maxs, ncomp) {
+        dequantize_interleave_slices_f64(
+            [
+                chans[0].as_slice(),
+                chans[1].as_slice(),
+                chans[2].as_slice(),
+                chans[3].as_slice(),
+            ],
+            mins,
+            maxs,
+            ncomp,
+            count,
+            mask,
+            decorr,
+            qmax_u32 as f64,
+            &mut out,
+        );
+    } else {
+        let scales = quant_scales(mins, maxs, ncomp, quant_bits);
+        dequantize_interleave_slices(
+            [
+                chans[0].as_slice(),
+                chans[1].as_slice(),
+                chans[2].as_slice(),
+                chans[3].as_slice(),
+            ],
+            mins,
+            &scales,
+            ncomp,
+            count,
+            mask,
+            decorr,
+            &mut out,
+        );
+    }
     out
 }
 
@@ -3227,9 +3367,14 @@ fn finish_int_delta_u8_n<const N: usize>(
     if let Some(plan) = pred_plan {
         let mut last = [0u8; N];
         for op in &plan.ops {
+            let a = op.a as usize;
+            let dst = op.dst() as usize;
+            if a.max(dst) >= count {
+                return cold_err("pred plan range");
+            }
             let mut pred = last;
             if op.has_neighbor() {
-                let a_off = (op.a as usize) * N;
+                let a_off = a * N;
                 pred.copy_from_slice(&out[a_off..a_off + N]);
             }
             let mut cur = [0u8; N];
@@ -3241,7 +3386,7 @@ fn finish_int_delta_u8_n<const N: usize>(
                 let d = unzigzag_u32(u32::from(z)) as i8;
                 cur[c] = pred[c].wrapping_add(d as u8);
             }
-            let d_off = (op.dst() as usize) * N;
+            let d_off = dst * N;
             out[d_off..d_off + N].copy_from_slice(&cur);
             last = cur;
         }
@@ -3316,8 +3461,13 @@ fn finish_int_delta_u8(
                             .iter()
                             .zip(s0.iter().zip(s1.iter()).zip(s2.iter()).zip(s3.iter()))
                         {
+                            let a_idx = op.a as usize;
+                            let d_idx = op.dst() as usize;
+                            if a_idx.max(d_idx) >= count {
+                                return cold_err("pred plan range");
+                            }
                             let pred = if op.has_neighbor() {
-                                let a = (op.a as usize) * 4;
+                                let a = a_idx * 4;
                                 [out[a], out[a + 1], out[a + 2], out[a + 3]]
                             } else {
                                 last
@@ -3328,7 +3478,7 @@ fn finish_int_delta_u8(
                                 pred[2].wrapping_add((unzigzag_u32(u32::from(z2)) as i8) as u8),
                                 pred[3].wrapping_add((unzigzag_u32(u32::from(z3)) as i8) as u8),
                             ];
-                            let d = (op.dst() as usize) * 4;
+                            let d = d_idx * 4;
                             out[d..d + 4].copy_from_slice(&cur);
                             last = cur;
                         }
@@ -3360,7 +3510,7 @@ fn finish_int_delta_u16_n<const N: usize>(
     raws: &[Option<DecodedU16s<'_>>; 4],
     count: usize,
     pred_plan: Option<&PredPlan>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     let mut iters: [Option<RawU16Iter<'_>>; 4] = [None, None, None, None];
     for c in 0..N {
         iters[c] = Some(raw_u16_iter(raws[c].as_ref().unwrap()));
@@ -3369,14 +3519,19 @@ fn finish_int_delta_u16_n<const N: usize>(
     if let Some(plan) = pred_plan {
         let mut last = [0u16; N];
         for op in &plan.ops {
+            let a = op.a as usize;
+            let dst = op.dst() as usize;
+            if a.max(dst) >= count {
+                return cold_err("pred plan range");
+            }
             let mut pred = last;
             if op.has_neighbor() {
-                let a_off = (op.a as usize) * (N * 2);
+                let a_off = a * (N * 2);
                 for c in 0..N {
                     pred[c] = u16::from_le_bytes([out[a_off + c * 2], out[a_off + c * 2 + 1]]);
                 }
             }
-            let d_off = (op.dst() as usize) * (N * 2);
+            let d_off = dst * (N * 2);
             let mut cur = [0u16; N];
             for c in 0..N {
                 let z = iters[c].as_mut().unwrap().next().unwrap();
@@ -3397,7 +3552,7 @@ fn finish_int_delta_u16_n<const N: usize>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn finish_int_delta_u16(
@@ -3405,7 +3560,7 @@ fn finish_int_delta_u16(
     ncomp: usize,
     count: usize,
     pred_plan: Option<&PredPlan>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     match ncomp {
         4 => finish_int_delta_u16_n::<4>(raws, count, pred_plan),
         3 => finish_int_delta_u16_n::<3>(raws, count, pred_plan),
@@ -3418,21 +3573,26 @@ fn finish_int_delta_u32_n<const N: usize>(
     raws: &[Option<Vec<u32>>; 4],
     count: usize,
     pred_plan: Option<&PredPlan>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     let mut out = vec![0u8; count * N * 4];
     if let Some(plan) = pred_plan {
         let mut last = [0u32; N];
         for (k, op) in plan.ops.iter().enumerate() {
+            let a = op.a as usize;
+            let dst = op.dst() as usize;
+            if a.max(dst) >= count {
+                return cold_err("pred plan range");
+            }
             let mut pred = last;
             if op.has_neighbor() {
-                let a_off = (op.a as usize) * (N * 4);
+                let a_off = a * (N * 4);
                 for c in 0..N {
                     pred[c] = u32::from_le_bytes(
                         out[a_off + c * 4..a_off + c * 4 + 4].try_into().unwrap(),
                     );
                 }
             }
-            let d_off = (op.dst() as usize) * (N * 4);
+            let d_off = dst * (N * 4);
             let mut cur = [0u32; N];
             for c in 0..N {
                 let z = raws[c].as_ref().unwrap()[k];
@@ -3453,7 +3613,7 @@ fn finish_int_delta_u32_n<const N: usize>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn finish_int_delta_u32(
@@ -3461,7 +3621,7 @@ fn finish_int_delta_u32(
     ncomp: usize,
     count: usize,
     pred_plan: Option<&PredPlan>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     match ncomp {
         4 => finish_int_delta_u32_n::<4>(raws, count, pred_plan),
         3 => finish_int_delta_u32_n::<3>(raws, count, pred_plan),
@@ -3502,7 +3662,7 @@ fn decode_int_delta(
             if i != payload.len() {
                 return Err("int attr trailing");
             }
-            Ok(finish_int_delta_u16(&raws, ncomp, count, pred_plan))
+            finish_int_delta_u16(&raws, ncomp, count, pred_plan)
         }
         5125 => {
             let mut raws: [Option<Vec<u32>>; 4] = [None, None, None, None];
@@ -3512,7 +3672,7 @@ fn decode_int_delta(
             if i != payload.len() {
                 return Err("int attr trailing");
             }
-            Ok(finish_int_delta_u32(&raws, ncomp, count, pred_plan))
+            finish_int_delta_u32(&raws, ncomp, count, pred_plan)
         }
         _ => Err("ctype"),
     }
@@ -3788,10 +3948,10 @@ pub(crate) fn finish_attr_decode(
             finish_int_delta_u8(&raws, ncomp, count_u, pred_plan)
         }
         PreparedAttr::IntDeltaU16 { ncomp, raws } => {
-            Ok(finish_int_delta_u16(&raws, ncomp, count_u, pred_plan))
+            finish_int_delta_u16(&raws, ncomp, count_u, pred_plan)
         }
         PreparedAttr::IntDeltaU32 { ncomp, raws } => {
-            Ok(finish_int_delta_u32(&raws, ncomp, count_u, pred_plan))
+            finish_int_delta_u32(&raws, ncomp, count_u, pred_plan)
         }
         PreparedAttr::IntRaw(bytes) => Ok(bytes),
     }
@@ -3868,10 +4028,10 @@ pub(crate) fn finish_attr_decode_quantized(
             finish_int_delta_u8(&raws, ncomp, count_u, pred_plan)?,
         )),
         PreparedAttr::IntDeltaU16 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
-            finish_int_delta_u16(&raws, ncomp, count_u, pred_plan),
+            finish_int_delta_u16(&raws, ncomp, count_u, pred_plan)?,
         )),
         PreparedAttr::IntDeltaU32 { ncomp, raws } => Ok(QuantizedAttrData::RawBytes(
-            finish_int_delta_u32(&raws, ncomp, count_u, pred_plan),
+            finish_int_delta_u32(&raws, ncomp, count_u, pred_plan)?,
         )),
         PreparedAttr::IntRaw(bytes) => Ok(QuantizedAttrData::RawBytes(bytes)),
     }

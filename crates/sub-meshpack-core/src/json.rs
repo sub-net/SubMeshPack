@@ -95,8 +95,18 @@ impl Json {
 
     pub fn as_usize(&self) -> Option<usize> {
         match self {
-            Json::Num(n) if n.is_finite() && *n >= 0.0 && *n <= (usize::MAX as f64) => {
-                Some(*n as usize)
+            Json::Num(n) if n.is_finite() && *n >= 0.0 => {
+                #[cfg(target_pointer_width = "64")]
+                let in_range = *n < 18_446_744_073_709_551_616.0;
+                #[cfg(not(target_pointer_width = "64"))]
+                let in_range = *n <= (usize::MAX as f64);
+                if in_range {
+                    let u = *n as usize;
+                    if (u as f64) == *n {
+                        return Some(u);
+                    }
+                }
+                None
             }
             _ => None,
         }

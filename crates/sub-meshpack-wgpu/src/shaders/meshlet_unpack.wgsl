@@ -55,6 +55,18 @@ struct DrawIndexedIndirectArgs {
 var<workgroup> wg_visible: u32;
 var<workgroup> wg_idx_base: u32;
 
+fn dequant_pos(base: f32, q: u32, step: f32) -> f32 {
+    let qf = f32(q);
+    // Split multiplication when `q * step` can overflow f32::MAX.
+    let qtr = (qf * 0.25) * step;
+    let split = clamp(
+        (((base + qtr) + qtr) + qtr) + qtr,
+        -3.4028234663852886e+38,
+        3.4028234663852886e+38,
+    );
+    return select(base + qf * step, split, step > 5.1920705e+33);
+}
+
 fn read_bits(base_word: u32, bit_off: u32, bit_count: u32) -> u32 {
     if (bit_count == 0u) {
         return 0u;
@@ -176,9 +188,9 @@ fn meshlet_cull_and_unpack(
         let qy = desc.base_qpos_y + dy;
         let qz = desc.base_qpos_z + dz;
 
-        let px = params.grid_min.x + f32(qx) * params.grid_step.x;
-        let py = params.grid_min.y + f32(qy) * params.grid_step.y;
-        let pz = params.grid_min.z + f32(qz) * params.grid_step.z;
+        let px = dequant_pos(params.grid_min.x, qx, params.grid_step.x);
+        let py = dequant_pos(params.grid_min.y, qy, params.grid_step.y);
+        let pz = dequant_pos(params.grid_min.z, qz, params.grid_step.z);
 
         let dst_v = (desc.vertex_out_off + lid) * params.vertex_stride_u32;
         dst_vertices[dst_v] = bitcast<u32>(px);

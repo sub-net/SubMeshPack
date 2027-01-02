@@ -773,6 +773,12 @@ pub fn validate_gpu_meshlet_pack(pack: &GpuMeshletPack) -> Result<(), &'static s
         return Err("meshlet count");
     }
     let max_q = (1u32 << pack.pos_bits) - 1;
+    for c in 0..3 {
+        let max_coord = f64::from(pack.grid_min[c]) + f64::from(max_q) * f64::from(pack.grid_step[c]);
+        if !max_coord.is_finite() || max_coord.abs() > f64::from(f32::MAX) {
+            return Err("grid bounds");
+        }
+    }
     let mut cur_v_off = 0u32;
     let mut cur_i_off = 0u32;
 
@@ -917,6 +923,7 @@ pub fn decode_gpu_meshlets_cpu(
     let mut indices = vec![0u32; total_i];
 
     let max_q = (1u32 << pack.pos_bits) - 1;
+    let use_f64 = [0, 1, 2].map(|c| !((max_q as f32) * pack.grid_step[c]).is_finite());
 
     for desc in &pack.meshlets {
         let bx = desc.bx();
@@ -949,9 +956,24 @@ pub fn decode_gpu_meshlets_cpu(
             }
 
             positions[v_out + v as usize] = [
-                pack.grid_min[0] + (qx as f32) * pack.grid_step[0],
-                pack.grid_min[1] + (qy as f32) * pack.grid_step[1],
-                pack.grid_min[2] + (qz as f32) * pack.grid_step[2],
+                if use_f64[0] {
+                    (f64::from(pack.grid_min[0]) + f64::from(qx) * f64::from(pack.grid_step[0]))
+                        as f32
+                } else {
+                    pack.grid_min[0] + (qx as f32) * pack.grid_step[0]
+                },
+                if use_f64[1] {
+                    (f64::from(pack.grid_min[1]) + f64::from(qy) * f64::from(pack.grid_step[1]))
+                        as f32
+                } else {
+                    pack.grid_min[1] + (qy as f32) * pack.grid_step[1]
+                },
+                if use_f64[2] {
+                    (f64::from(pack.grid_min[2]) + f64::from(qz) * f64::from(pack.grid_step[2]))
+                        as f32
+                } else {
+                    pack.grid_min[2] + (qz as f32) * pack.grid_step[2]
+                },
             ];
 
             if let Some(ref mut n_out) = normals {
@@ -1027,6 +1049,14 @@ pub fn encode_gpu_meshlet_pack(pack: &GpuMeshletPack) -> Vec<u8> {
 
 /// Deserialize and validate a [`GpuMeshletPack`] from bytes written by [`encode_gpu_meshlet_pack`].
 pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static str> {
+    let (pack, _) = decode_gpu_meshlet_pack_with_budget(bytes, crate::codec::MAX_DECODE_BYTES)?;
+    Ok(pack)
+}
+
+pub(crate) fn decode_gpu_meshlet_pack_with_budget(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(GpuMeshletPack, usize), &'static str> {
     if bytes.len() < PACK_HDR_LEN || &bytes[0..4] != GPU_MESHLET_PACK_MAGIC {
         return Err("meshlet magic");
     }
@@ -1057,6 +1087,16 @@ pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static 
     for c in &mut grid_step {
         *c = f32::from_bits(read_u32_le(bytes, &mut i)?);
     }
+    let max_q = (1u32 << pos_bits) - 1;
+    for c in 0..3 {
+        if !grid_min[c].is_finite() || !grid_step[c].is_finite() || grid_step[c] < 0.0 {
+            return Err("grid bounds");
+        }
+        let max_coord = f64::from(grid_min[c]) + f64::from(max_q) * f64::from(grid_step[c]);
+        if !max_coord.is_finite() || max_coord.abs() > f64::from(f32::MAX) {
+            return Err("grid bounds");
+        }
+    }
     let meshlet_count =
         usize::try_from(read_u32_le(bytes, &mut i)?).map_err(|_| "meshlet count")?;
     let payload_word_count =
@@ -1064,15 +1104,26 @@ pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static 
     let total_vertices = read_u32_le(bytes, &mut i)?;
     let total_indices = read_u32_le(bytes, &mut i)?;
 
-    if meshlet_count > MAX_GPU_MESHLETS {
+    let total_v_u = usize::try_from(total_vertices).map_err(|_| "total verts")?;
+    let total_i_u = usize::try_from(total_indices).map_err(|_| "total indices")?;
+    if total_v_u > MAX_ELEMS || total_i_u > MAX_ELEMS || total_indices % 3 != 0 {
+        return Err("pack limits");
+    }
+    if meshlet_count > MAX_GPU_MESHLETS
+        || meshlet_count > total_v_u
+        || meshlet_count.checked_mul(3).is_none_or(|n| n > total_i_u)
+    {
         return Err("meshlet count");
     }
-    if payload_word_count > MAX_ELEMS {
+    if payload_word_count > MAX_ELEMS || (meshlet_count == 0 && payload_word_count != 0) {
         return Err("payload words");
     }
     let desc_bytes = meshlet_count.checked_mul(64).ok_or("meshlet bytes")?;
     let pay_bytes = payload_word_count.checked_mul(4).ok_or("payload bytes")?;
     let raw_len = desc_bytes.checked_add(pay_bytes).ok_or("body bytes")?;
+    if raw_len > max_bytes {
+        return Err("decode budget");
+    }
 
     let body_src = &bytes[PACK_HDR_LEN..];
     let decoded_storage: Vec<u8>;
@@ -1114,7 +1165,7 @@ pub fn decode_gpu_meshlet_pack(bytes: &[u8]) -> Result<GpuMeshletPack, &'static 
         payload_words,
     };
     validate_gpu_meshlet_pack(&pack)?;
-    Ok(pack)
+    Ok((pack, raw_len))
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,12 +1450,52 @@ fn read_bits_lsb(words: &[u32], bit_off: u32, width: u32) -> u32 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn dist_sq_3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn dist_sq_3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn sqrt_f64(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        if x <= 0.0 {
+            return 0.0;
+        }
+        if x.is_infinite() {
+            return f64::INFINITY;
+        }
+        let mut s = x;
+        let mut post = 1.0f64;
+        if s < f64::MIN_POSITIVE {
+            s *= 1.801_439_850_948_198_4e16;
+            post = 1.0 / 134_217_728.0;
+        }
+        let mut g = f64::from_bits((s.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+        for _ in 0..8 {
+            g = 0.5 * (g + s / g);
+        }
+        g * post
+    }
 }
 
 /// Tight bounding sphere covering all `pts` (compares Ritter sphere vs AABB-center sphere,
@@ -1417,73 +1508,80 @@ fn compute_bounding_sphere(pts: &[[f32; 3]]) -> [f32; 4] {
         return [pts[0][0], pts[0][1], pts[0][2], 0.0];
     }
 
-    // Candidate 1: AABB center.
-    let mut mn = pts[0];
-    let mut mx = pts[0];
+    // Candidate 1: AABB center computed in f64 to avoid f32 midpoint/distance overflow.
+    let mut mn = [f64::from(pts[0][0]), f64::from(pts[0][1]), f64::from(pts[0][2])];
+    let mut mx = mn;
     for &p in &pts[1..] {
         for c in 0..3 {
-            if p[c] < mn[c] {
-                mn[c] = p[c];
+            let v = f64::from(p[c]);
+            if v < mn[c] {
+                mn[c] = v;
             }
-            if p[c] > mx[c] {
-                mx[c] = p[c];
+            if v > mx[c] {
+                mx[c] = v;
             }
         }
     }
     let aabb_center = [
-        0.5 * (mn[0] + mx[0]),
-        0.5 * (mn[1] + mx[1]),
-        0.5 * (mn[2] + mx[2]),
+        mn[0] + 0.5 * (mx[0] - mn[0]),
+        mn[1] + 0.5 * (mx[1] - mn[1]),
+        mn[2] + 0.5 * (mx[2] - mn[2]),
     ];
-    let mut aabb_r2 = 0.0f32;
+    let mut aabb_r2 = 0.0f64;
     for &p in pts {
-        let d2 = dist_sq_3(aabb_center, p);
+        let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        let d2 = dist_sq_3_f64(aabb_center, pf);
         if d2 > aabb_r2 {
             aabb_r2 = d2;
         }
     }
 
-    // Candidate 2: Ritter's bounding sphere.
-    let mut p1 = pts[0];
-    let mut best_d2 = -1.0f32;
+    // Candidate 2: Ritter's bounding sphere in f64.
+    let p0 = [f64::from(pts[0][0]), f64::from(pts[0][1]), f64::from(pts[0][2])];
+    let mut p1 = p0;
+    let mut best_d2 = -1.0f64;
     for &p in pts {
-        let d2 = dist_sq_3(pts[0], p);
+        let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        let d2 = dist_sq_3_f64(p0, pf);
         if d2 > best_d2 {
             best_d2 = d2;
-            p1 = p;
+            p1 = pf;
         }
     }
     let mut p2 = p1;
-    best_d2 = -1.0f32;
+    best_d2 = -1.0f64;
     for &p in pts {
-        let d2 = dist_sq_3(p1, p);
+        let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        let d2 = dist_sq_3_f64(p1, pf);
         if d2 > best_d2 {
             best_d2 = d2;
-            p2 = p;
+            p2 = pf;
         }
     }
     let mut rc = [
-        0.5 * (p1[0] + p2[0]),
-        0.5 * (p1[1] + p2[1]),
-        0.5 * (p1[2] + p2[2]),
+        p1[0] + 0.5 * (p2[0] - p1[0]),
+        p1[1] + 0.5 * (p2[1] - p1[1]),
+        p1[2] + 0.5 * (p2[2] - p1[2]),
     ];
-    let mut rr = 0.5 * libm_sqrt(dist_sq_3(p1, p2));
+    let mut rr = 0.5 * sqrt_f64(dist_sq_3_f64(p1, p2));
     for &p in pts {
-        let d2 = dist_sq_3(rc, p);
+        let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        let d2 = dist_sq_3_f64(rc, pf);
         if d2 > rr * rr {
-            let d = libm_sqrt(d2);
+            let d = sqrt_f64(d2);
             let new_r = 0.5 * (rr + d);
             let k = if d > 0.0 { (new_r - rr) / d } else { 0.0 };
-            rc[0] += (p[0] - rc[0]) * k;
-            rc[1] += (p[1] - rc[1]) * k;
-            rc[2] += (p[2] - rc[2]) * k;
+            rc[0] += (pf[0] - rc[0]) * k;
+            rc[1] += (pf[1] - rc[1]) * k;
+            rc[2] += (pf[2] - rc[2]) * k;
             rr = new_r;
         }
     }
     // Exact enclosing radius for Ritter center so no point ever falls outside due to rounding.
-    let mut ritter_r2 = 0.0f32;
+    let mut ritter_r2 = 0.0f64;
     for &p in pts {
-        let d2 = dist_sq_3(rc, p);
+        let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+        let d2 = dist_sq_3_f64(rc, pf);
         if d2 > ritter_r2 {
             ritter_r2 = d2;
         }
@@ -1494,14 +1592,19 @@ fn compute_bounding_sphere(pts: &[[f32; 3]]) -> [f32; 4] {
     } else {
         (aabb_center, aabb_r2)
     };
-    let radius = libm_sqrt(r2);
+    let radius = sqrt_f64(r2);
     // Tiny conservative bump for float rounding when non-degenerate.
     let safe_radius = if radius > 0.0 {
         radius * (1.0 + 1e-5)
     } else {
         0.0
     };
-    [center[0], center[1], center[2], safe_radius]
+    [
+        center[0] as f32,
+        center[1] as f32,
+        center[2] as f32,
+        safe_radius as f32,
+    ]
 }
 
 /// Compute backface normal cone `[nx, ny, nz, cutoff]` from decoded quantized triangle faces.

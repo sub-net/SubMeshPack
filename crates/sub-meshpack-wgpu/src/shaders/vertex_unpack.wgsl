@@ -32,6 +32,18 @@ struct UnpackParams {
 @group(0) @binding(2) var<storage, read> palette_f32: array<f32>;
 @group(0) @binding(3) var<storage, read_write> dst_vbo: array<u32>;
 
+fn dequant_f32(base: f32, q: u32, scale: f32) -> f32 {
+    let qf = f32(q);
+    // Split multiplication when `q * scale` can overflow f32::MAX (e.g. `max - min > f32::MAX`).
+    let qtr = (qf * 0.25) * scale;
+    let split = clamp(
+        (((base + qtr) + qtr) + qtr) + qtr,
+        -3.4028234663852886e+38,
+        3.4028234663852886e+38,
+    );
+    return select(base + qf * scale, split, scale > 5.1920705e+33);
+}
+
 @compute @workgroup_size(256)
 fn unpack_quant16(@builtin(global_invocation_id) gid: vec3<u32>) {
     let v = gid.y * params.dispatch_row_stride + gid.x;
@@ -46,7 +58,7 @@ fn unpack_quant16(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dst_base = v * params.vertex_stride_u32 + params.attr_offset_u32;
 
     let q0 = (src_words[base_src + word_idx] >> shift) & 0xffffu;
-    dst_vbo[dst_base] = bitcast<u32>(params.mins.x + f32(q0) * params.scales.x);
+    dst_vbo[dst_base] = bitcast<u32>(dequant_f32(params.mins.x, q0, params.scales.x));
 
     if (params.ncomp == 1u) {
         return;
@@ -54,7 +66,7 @@ fn unpack_quant16(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var q1 = (src_words[base_src + ch_stride + word_idx] >> shift) & 0xffffu;
     if (params.ncomp == 2u) {
-        dst_vbo[dst_base + 1u] = bitcast<u32>(params.mins.y + f32(q1) * params.scales.y);
+        dst_vbo[dst_base + 1u] = bitcast<u32>(dequant_f32(params.mins.y, q1, params.scales.y));
         return;
     }
 
@@ -63,12 +75,12 @@ fn unpack_quant16(@builtin(global_invocation_id) gid: vec3<u32>) {
         q1 = (q1 + q0) & params.qmask;
         q2 = (q2 + q0) & params.qmask;
     }
-    dst_vbo[dst_base + 1u] = bitcast<u32>(params.mins.y + f32(q1) * params.scales.y);
-    dst_vbo[dst_base + 2u] = bitcast<u32>(params.mins.z + f32(q2) * params.scales.z);
+    dst_vbo[dst_base + 1u] = bitcast<u32>(dequant_f32(params.mins.y, q1, params.scales.y));
+    dst_vbo[dst_base + 2u] = bitcast<u32>(dequant_f32(params.mins.z, q2, params.scales.z));
 
     if (params.ncomp >= 4u) {
         let q3 = (src_words[base_src + ch_stride * 3u + word_idx] >> shift) & 0xffffu;
-        dst_vbo[dst_base + 3u] = bitcast<u32>(params.mins.w + f32(q3) * params.scales.w);
+        dst_vbo[dst_base + 3u] = bitcast<u32>(dequant_f32(params.mins.w, q3, params.scales.w));
     }
 }
 

@@ -325,20 +325,25 @@ impl FrustumCullConfig {
                         "FrustumCullConfig view_dir must be finite",
                     ));
                 }
-                let len = (self.view_dir[0] * self.view_dir[0]
-                    + self.view_dir[1] * self.view_dir[1]
-                    + self.view_dir[2] * self.view_dir[2])
-                    .sqrt();
-                if len <= 1e-20 {
+                let max_abs = self.view_dir[0]
+                    .abs()
+                    .max(self.view_dir[1].abs())
+                    .max(self.view_dir[2].abs());
+                if max_abs <= 1e-20 {
                     return Err(WgpuError::InvalidInput(
                         "FrustumCullConfig view_dir must be non-zero for orthographic cone culling",
                     ));
                 }
-                norm_view_dir = [
-                    self.view_dir[0] / len,
-                    self.view_dir[1] / len,
-                    self.view_dir[2] / len,
-                ];
+                let sx = self.view_dir[0] / max_abs;
+                let sy = self.view_dir[1] / max_abs;
+                let sz = self.view_dir[2] / max_abs;
+                let len = (sx * sx + sy * sy + sz * sz).sqrt();
+                if !len.is_finite() || len <= 1e-20 {
+                    return Err(WgpuError::InvalidInput(
+                        "FrustumCullConfig view_dir must be non-zero for orthographic cone culling",
+                    ));
+                }
+                norm_view_dir = [sx / len, sy / len, sz / len];
             } else if self.camera_pos.iter().any(|v| !v.is_finite()) {
                 return Err(WgpuError::InvalidInput(
                     "FrustumCullConfig camera_pos must be finite",

@@ -16,7 +16,8 @@ use crate::glb::{
     SceneSkeleton,
 };
 use crate::gpu_meshlet::{
-    build_gpu_meshlets, decode_gpu_meshlet_pack, encode_gpu_meshlet_pack, GpuMeshletPack,
+    build_gpu_meshlets, decode_gpu_meshlet_pack_with_budget, encode_gpu_meshlet_pack,
+    GpuMeshletPack,
 };
 use crate::index_codec::{
     build_pred_plan, encode_indices_with_options, finish_indices_with_plan,
@@ -611,6 +612,7 @@ pub fn decode_gpu_meshlets(bytes: &[u8]) -> Result<Vec<GpuMeshletPack>, &'static
     }
 
     let mut i = 0usize;
+    let mut remaining_budget = MAX_DECODE_BYTES;
     let mut packs = Vec::with_capacity(nprims);
     for _ in 0..nprims {
         let len = usize::try_from(read_u32_le(mesh_bytes, &mut i)?).map_err(|_| "meshlet len")?;
@@ -618,7 +620,10 @@ pub fn decode_gpu_meshlets(bytes: &[u8]) -> Result<Vec<GpuMeshletPack>, &'static
         if end > mesh_bytes.len() {
             return Err("meshlet trunc");
         }
-        packs.push(decode_gpu_meshlet_pack(&mesh_bytes[i..end])?);
+        let (pack, used) =
+            decode_gpu_meshlet_pack_with_budget(&mesh_bytes[i..end], remaining_budget)?;
+        remaining_budget = remaining_budget.saturating_sub(used);
+        packs.push(pack);
         i = end;
     }
     if i != mesh_bytes.len() {
@@ -2024,12 +2029,23 @@ fn decode_scene_lz_recoil(comp: &[u8], raw_len: usize) -> Result<Vec<u8>, &'stat
     let n_matches = read_u32_le(comp, &mut i)? as usize;
     let extra_len = read_u32_le(comp, &mut i)? as usize;
 
-    // Strict pre-decode bounds against raw_len to prevent allocation bombs.
+    // Strict pre-decode bounds against raw_len (individual and aggregate) to prevent allocation bombs.
     if n_tokens > raw_len
         || n_literals > raw_len
         || n_matches > raw_len / LZ_MIN_MATCH
         || extra_len > raw_len
     {
+        return Err("lz bounds");
+    }
+    let substream_total = n_tokens
+        .checked_add(n_literals)
+        .and_then(|v| v.checked_add(n_matches.checked_mul(2)?))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or("lz bounds")?;
+    let max_substreams = raw_len
+        .saturating_add(16)
+        .min(MAX_SCENE_BYTES.saturating_add(16));
+    if substream_total > max_substreams {
         return Err("lz bounds");
     }
 
